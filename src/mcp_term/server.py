@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from fastmcp import FastMCP
 from fastmcp.server.auth import AuthProvider
 from fastmcp.server.dependencies import get_access_token
+from pydantic import Field
 
 from mcp_term.audit import log_audit
 from mcp_term.auth import AllowlistedGoogleProvider, setup_log_hygiene
@@ -21,6 +22,16 @@ logger = logging.getLogger("mcp_term.server")
 
 FORBIDDEN_SUDO_COMMANDS = {"sudo", "su", "doas", "pkexec"}
 
+SERVER_INSTRUCTIONS = """
+mcp-term provides a stateful persistent terminal (bash) session on Arch Linux.
+
+Key behaviors:
+1. Statefulness: The shell session is persistent across tool calls. Commands like 'cd <path>' or 'export VAR=value' remain active in subsequent calls. You do not need to re-enter directories on every turn.
+2. Non-interactive only: Do not execute interactive TUIs, pagers, or commands that require terminal prompts (e.g., use 'git --no-pager', avoid 'nano'/'vim'/'less').
+3. Structured Output: The tool returns exit_code, cwd, output, and policy validation status.
+4. Session Reset: If a command hangs or you need a clean environment, pass reset=True to restart the shell.
+""".strip()
+
 
 def create_mcp_server(
     auth_provider: AuthProvider | None = None,
@@ -29,25 +40,48 @@ def create_mcp_server(
     allowed_email: str | None = None,
 ) -> FastMCP:
     """Factory function creating the FastMCP server instance and registering the run_command tool."""
-    mcp = FastMCP("mcp-term", auth=auth_provider)
+    mcp = FastMCP("mcp-term", instructions=SERVER_INSTRUCTIONS, auth=auth_provider)
     cm = config_manager or ConfigManager()
     sm = shell_manager or StatefulShellManager(config_manager=cm)
 
     expected_email = (allowed_email or "").strip().lower()
 
     @mcp.tool(
+        name="run_command",
+        description=(
+            "Executes a bash command in a stateful persistent terminal session on Linux. "
+            "Working directory changes ('cd') and environment variables persist across calls. "
+            "Always run non-interactive commands. Returns exit code, current directory (cwd), and output."
+        ),
         annotations={
             "title": "Run Terminal Command",
             "readOnlyHint": False,
             "destructiveHint": True,
             "idempotentHint": False,
             "openWorldHint": True,
-        }
+        },
     )
     async def run_command(
-        command: str,
-        timeout_seconds: int = 30,
-        reset: bool = False,
+        command: Annotated[
+            str,
+            Field(
+                description="The shell command string to execute. Must be non-interactive (e.g. 'git --no-pager log')."
+            ),
+        ],
+        timeout_seconds: Annotated[
+            int,
+            Field(
+                default=30,
+                description="Seconds to wait before interrupting the command with SIGINT. Default 30, max 120.",
+            ),
+        ] = 30,
+        reset: Annotated[
+            bool,
+            Field(
+                default=False,
+                description="If True, terminates the active shell and starts a fresh session before running the command.",
+            ),
+        ] = False,
     ) -> dict[str, Any]:
         """Runs a stateful command in the persistent terminal session."""
         # 1. Second belt-and-suspenders token validation
