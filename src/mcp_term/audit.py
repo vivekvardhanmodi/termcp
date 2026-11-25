@@ -26,6 +26,9 @@ def log_audit(
     command: str,
     mode: str,
     allowed: bool,
+    session_id: str = "sess_unknown",
+    duration_ms: float | None = None,
+    output: str = "",
     exit_code: int | None = None,
     cwd: str = "",
     timed_out: bool = False,
@@ -42,13 +45,21 @@ def log_audit(
     except OSError:
         pass
 
+    # Cap audit output string to 16 KB max to prevent log bloating
+    audit_output = output
+    if len(audit_output) > 16384:
+        audit_output = audit_output[:8192] + f"\n[... audit truncated {len(audit_output) - 16384} chars ...]\n" + audit_output[-8192:]
+
     record: dict[str, Any] = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
+        "session_id": session_id,
         "command": command,
         "mode": mode,
         "allowed": allowed,
         "exit_code": exit_code,
         "cwd": cwd,
+        "duration_ms": duration_ms,
+        "output": audit_output,
         "timed_out": timed_out,
         "session_reset": session_reset,
         "error": error,

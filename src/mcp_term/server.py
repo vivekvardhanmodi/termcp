@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
+import time
 from typing import Annotated, Any
 
 from fastmcp import FastMCP
@@ -84,6 +85,8 @@ def create_mcp_server(
         ] = False,
     ) -> dict[str, Any]:
         """Runs a stateful command in the persistent terminal session."""
+        start_time = time.perf_counter()
+
         # 1. Second belt-and-suspenders token validation
         user_email: str | None = None
         try:
@@ -115,10 +118,14 @@ def create_mcp_server(
         # 3. Handle standalone reset
         if reset and not command.strip():
             res = await sm.execute("", reset=True)
+            duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
             log_audit(
                 command="<reset>",
                 mode=current_mode,
                 allowed=True,
+                session_id=res.session_id,
+                duration_ms=duration_ms,
+                output="",
                 exit_code=0,
                 cwd=res.cwd,
                 timed_out=False,
@@ -143,10 +150,14 @@ def create_mcp_server(
                 command, config, cwd=sm.cwd
             )
             if not allowed:
+                duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
                 log_audit(
                     command=command,
                     mode=current_mode,
                     allowed=False,
+                    session_id=sm.session_id,
+                    duration_ms=duration_ms,
+                    output="",
                     exit_code=None,
                     cwd=sm.cwd,
                     timed_out=False,
@@ -176,10 +187,14 @@ def create_mcp_server(
             cmd_basename = Path(first_word).name
             if cmd_basename in FORBIDDEN_SUDO_COMMANDS:
                 reason = f"Privilege escalation is blocked by configuration: '{first_word}'"
+                duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
                 log_audit(
                     command=command,
                     mode=current_mode,
                     allowed=False,
+                    session_id=sm.session_id,
+                    duration_ms=duration_ms,
+                    output="",
                     exit_code=None,
                     cwd=sm.cwd,
                     timed_out=False,
@@ -202,12 +217,16 @@ def create_mcp_server(
         res = await sm.execute(
             command, timeout_seconds=timeout_seconds, reset=reset
         )
+        duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
 
         # 7. Audit log
         log_audit(
             command=command,
             mode=current_mode,
             allowed=True,
+            session_id=res.session_id,
+            duration_ms=duration_ms,
+            output=res.output,
             exit_code=res.exit_code,
             cwd=res.cwd,
             timed_out=res.timed_out,

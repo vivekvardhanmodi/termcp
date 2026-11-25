@@ -321,18 +321,23 @@ def status() -> None:
     if records:
         audit_table = Table(title="Recent Audit Records (Last 5)")
         audit_table.add_column("Time", style="dim")
+        audit_table.add_column("Session", style="magenta")
         audit_table.add_column("Mode", style="cyan")
         audit_table.add_column("Command", style="white")
         audit_table.add_column("Allowed", style="green")
         audit_table.add_column("Exit", style="yellow")
+        audit_table.add_column("Duration", style="blue")
         for r in records:
             allowed_str = "[green]Yes[/green]" if r.get("allowed") else "[red]Blocked[/red]"
+            dur = f"{r.get('duration_ms')}ms" if r.get("duration_ms") is not None else "-"
             audit_table.add_row(
                 r.get("timestamp", "")[:19],
+                r.get("session_id", "-")[:12],
                 r.get("mode", ""),
-                r.get("command", "")[:40],
+                r.get("command", "")[:35],
                 allowed_str,
                 str(r.get("exit_code", "-")),
+                dur,
             )
         console.print(audit_table)
     else:
@@ -341,20 +346,28 @@ def status() -> None:
 
 @app.command()
 def audit(
-    tail: int = typer.Option(20, help="Number of recent records to display")
+    tail: int = typer.Option(20, help="Number of recent records to display"),
+    show_output: bool = typer.Option(False, "--output", "-o", help="Show full stdout/stderr output for each command"),
+    session: str | None = typer.Option(None, "--session", "-s", help="Filter by specific session ID"),
 ) -> None:
-    """Pretty-prints recent JSONL audit records."""
-    records = read_audit_records(tail=tail)
+    """Pretty-prints recent JSONL audit records with session separation and execution metrics."""
+    records = read_audit_records(tail=tail * 2 if session else tail)
+    if session:
+        records = [r for r in records if r.get("session_id", "").startswith(session)]
+        records = records[-tail:]
+
     if not records:
-        console.print(f"[dim]No records found in {get_audit_path()}[/dim]")
+        console.print(f"[dim]No matching records found in {get_audit_path()}[/dim]")
         return
 
     table = Table(title=f"mcp-term Audit Log (Last {len(records)} entries)")
     table.add_column("Time", style="dim")
+    table.add_column("Session", style="magenta")
     table.add_column("Mode", style="cyan")
     table.add_column("Command", style="white")
     table.add_column("Allowed", style="bold")
     table.add_column("Exit", style="yellow")
+    table.add_column("Duration", style="blue")
     table.add_column("CWD", style="dim")
     table.add_column("Note", style="red")
 
@@ -363,16 +376,29 @@ def audit(
         note = r.get("error") or ""
         if r.get("timed_out"):
             note += " (timed out)"
+        dur = f"{r.get('duration_ms')}ms" if r.get("duration_ms") is not None else "-"
         table.add_row(
             r.get("timestamp", "")[:19],
+            r.get("session_id", "-")[:12],
             r.get("mode", ""),
-            r.get("command", "")[:50],
+            r.get("command", "")[:40],
             allowed_str,
             str(r.get("exit_code", "-")),
+            dur,
             str(r.get("cwd", "")),
-            note[:40],
+            note[:30],
         )
     console.print(table)
+
+    if show_output:
+        console.print("\n[bold]Command Outputs:[/bold]")
+        for i, r in enumerate(records, 1):
+            cmd = r.get("command", "")
+            out = r.get("output", "") or "[No output or blocked]"
+            sess = r.get("session_id", "unknown")
+            ts = r.get("timestamp", "")[:19]
+            panel_title = f"[{i}] {sess} | {ts} | $ {cmd}"
+            console.print(Panel(out.strip() or "[Empty output]", title=panel_title, border_style="cyan"))
 
 
 @tunnel_app.command(name="up")

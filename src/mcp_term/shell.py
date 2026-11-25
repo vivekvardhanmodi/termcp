@@ -74,6 +74,7 @@ class ExecutionResult:
     output: str
     timed_out: bool
     session_reset: bool
+    session_id: str
 
 
 class StatefulShellManager:
@@ -86,6 +87,7 @@ class StatefulShellManager:
         self.master_fd: int | None = None
         self.cwd: str = str(Path.home())
         self.spawned_state: Tuple[str, str, bool] | None = None
+        self.session_id: str = f"sess_{secrets.token_hex(6)}"
 
     def _build_bwrap_command(self, workspace_dir: str, share_net: bool) -> list[str]:
         """Constructs bubblewrap invocation arguments for Arch Linux."""
@@ -254,6 +256,7 @@ class StatefulShellManager:
                     break
 
         self.cwd = initial_cwd
+        self.session_id = f"sess_{secrets.token_hex(6)}"
         self.spawned_state = (
             config.mode,
             config.sandbox.workspace_dir,
@@ -300,6 +303,7 @@ class StatefulShellManager:
                         output="",
                         timed_out=False,
                         session_reset=session_reset,
+                        session_id=self.session_id,
                     )
 
             if not command.strip():
@@ -309,6 +313,7 @@ class StatefulShellManager:
                     output="",
                     timed_out=False,
                     session_reset=session_reset,
+                    session_id=self.session_id,
                 )
 
             assert self.master_fd is not None
@@ -361,6 +366,7 @@ class StatefulShellManager:
                             output=output_str,
                             timed_out=False,
                             session_reset=session_reset,
+                            session_id=self.session_id,
                         )
             else:
                 timed_out = True
@@ -415,6 +421,7 @@ class StatefulShellManager:
                     output=partial_str,
                     timed_out=True,
                     session_reset=False,
+                    session_id=self.session_id,
                 )
 
             # Shell remains wedged: force kill and respawn
@@ -425,6 +432,7 @@ class StatefulShellManager:
                 output=partial_str,
                 timed_out=True,
                 session_reset=True,
+                session_id=self.session_id,
             )
 
     def close(self) -> None:
