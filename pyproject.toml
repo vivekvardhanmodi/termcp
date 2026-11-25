@@ -1,0 +1,38 @@
+[project]
+name = "mcp-term"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Vivek", email = "vivekvardhanmodi@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "cryptography>=50.0.2",
+    "fastmcp>=4.2.6",
+    "httpx>=0.28.1",
+    "pydantic>=2.14.4",
+    "rich>=15.0.0",
+    "tomli-w>=1.2.0",
+    "tree-sitter>=0.27.0",
+    "tree-sitter-bash>=0.25.1",
+    "typer>=0.29.2",
+]
+
+[project.scripts]
+mcp-term = "mcp_term.cli:app"
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"
+
+
