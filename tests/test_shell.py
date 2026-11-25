@@ -103,19 +103,21 @@ async def test_mode_switch_respawn(shell_manager: StatefulShellManager, tmp_path
 def test_get_sanitized_env(monkeypatch):
     from mcp_term.shell import get_sanitized_env
 
-    monkeypatch.setenv("SSH_CONNECTION", "127.0.0.1 1234 127.0.0.1 22")
-    monkeypatch.setenv("SSH_CLIENT", "127.0.0.1 1234 22")
-    monkeypatch.setenv("SSH_TTY", "/dev/pts/9")
-    monkeypatch.setenv("AGY_ACP_FORCE_FILE_STORAGE", "1")
+    # Pre-existing color forcing and secret variables
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    monkeypatch.setenv("CLICOLOR_FORCE", "1")
+    monkeypatch.setenv("COLORTERM", "truecolor")
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setenv("NO_COLOR", "0")
+    monkeypatch.setenv("CLICOLOR", "1")
     monkeypatch.setenv("MY_SECRET_KEY", "super_secret")
     monkeypatch.setenv("USER_TOKEN", "bearer_token")
     monkeypatch.setenv("NORMAL_VAR", "visible")
 
     env = get_sanitized_env()
-    assert "SSH_CONNECTION" not in env
-    assert "SSH_CLIENT" not in env
-    assert "SSH_TTY" not in env
-    assert "AGY_ACP_FORCE_FILE_STORAGE" not in env
+    assert "FORCE_COLOR" not in env
+    assert "CLICOLOR_FORCE" not in env
+    assert "COLORTERM" not in env
     assert "MY_SECRET_KEY" not in env
     assert "USER_TOKEN" not in env
     assert env.get("NORMAL_VAR") == "visible"

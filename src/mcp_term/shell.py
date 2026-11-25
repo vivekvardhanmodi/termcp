@@ -27,8 +27,9 @@ SENSITIVE_ENV_PATTERNS = [
     "*_SECRET*",
     "*_TOKEN*",
     "*_KEY*",
-    "SSH_*",
-    "AGY_ACP_*",
+    "FORCE_COLOR*",
+    "CLICOLOR_FORCE*",
+    "COLORTERM*",
 ]
 
 
@@ -41,7 +42,7 @@ def _is_env_sensitive(key: str) -> bool:
 
 
 def get_sanitized_env() -> dict[str, str]:
-    """Builds a sanitized copy of os.environ with secret tokens and session-forcing variables removed."""
+    """Builds a sanitized copy of os.environ with secret tokens and color-forcing overrides removed."""
     sanitized: dict[str, str] = {}
     for k, v in os.environ.items():
         if not _is_env_sensitive(k):
