@@ -27,6 +27,8 @@ SENSITIVE_ENV_PATTERNS = [
     "*_SECRET*",
     "*_TOKEN*",
     "*_KEY*",
+    "SSH_*",
+    "AGY_ACP_*",
 ]
 
 
@@ -39,12 +41,14 @@ def _is_env_sensitive(key: str) -> bool:
 
 
 def get_sanitized_env() -> dict[str, str]:
-    """Builds a sanitized copy of os.environ with secret tokens removed."""
+    """Builds a sanitized copy of os.environ with secret tokens and session-forcing variables removed."""
     sanitized: dict[str, str] = {}
     for k, v in os.environ.items():
         if not _is_env_sensitive(k):
             sanitized[k] = v
     sanitized["TERM"] = "dumb"
+    sanitized["NO_COLOR"] = "1"
+    sanitized["CLICOLOR"] = "0"
     return sanitized
 
 
@@ -161,6 +165,12 @@ class StatefulShellManager:
             "--setenv",
             "TERM",
             "dumb",
+            "--setenv",
+            "NO_COLOR",
+            "1",
+            "--setenv",
+            "CLICOLOR",
+            "0",
             "/bin/bash",
             "--noprofile",
             "--norc",
@@ -234,7 +244,7 @@ class StatefulShellManager:
         # Initialize PTY: clear prompt variables and drain startup banner
         init_token = secrets.token_hex(16)
         init_cmd = (
-            f"stty -echo 2>/dev/null; PS1=''; PS2=''; PROMPT_COMMAND=''; export TERM=dumb\n"
+            f"stty -echo 2>/dev/null; PS1=''; PS2=''; PROMPT_COMMAND=''; export TERM=dumb NO_COLOR=1 CLICOLOR=0\n"
             f"printf '\\n__MCP_INIT_%s__\\n' '{init_token}'\n"
         )
         os.write(self.master_fd, init_cmd.encode("utf-8"))
