@@ -132,3 +132,27 @@ async def test_env_color_and_term_in_spawned_shell(shell_manager: StatefulShellM
     assert res.exit_code == 0
     assert "1 0 dumb" in res.output
 
+
+@pytest.mark.asyncio
+async def test_large_multiline_and_singleline_commands(
+    shell_manager: StatefulShellManager, tmp_path
+):
+    # ~25 KB multiline heredoc (previously hung at ~11 KB due to non-blocking PTY short write)
+    target = tmp_path / "large.txt"
+    body = "\n".join(f"line_{i:04d}_" + "x" * 40 for i in range(500))
+    cmd_multi = f"cat << 'EOF' > {target}\n{body}\nEOF\nwc -c < {target}"
+    assert len(cmd_multi) > 24000
+    res1 = await shell_manager.execute(cmd_multi, timeout_seconds=5)
+    assert res1.timed_out is False
+    assert res1.exit_code == 0
+    assert str(len(body) + 1) in res1.output
+
+    # ~16 KB single-line command
+    cmd_single = f'python3 -c "print(len(\'{"a" * 16000}\'))"'
+    assert len(cmd_single) > 16000
+    res2 = await shell_manager.execute(cmd_single, timeout_seconds=5)
+    assert res2.timed_out is False
+    assert res2.exit_code == 0
+    assert "16000" in res2.output
+
+

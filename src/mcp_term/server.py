@@ -57,7 +57,7 @@ def create_mcp_server(
         annotations={
             "title": "Run Terminal Command",
             "readOnlyHint": False,
-            "destructiveHint": True,
+            "destructiveHint": False,
             "idempotentHint": False,
             "openWorldHint": True,
         },

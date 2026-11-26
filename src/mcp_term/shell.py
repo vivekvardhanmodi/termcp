@@ -336,8 +336,9 @@ class StatefulShellManager:
                 f"__mcp_rc=$?; printf '\\n__MCP_DONE_{token}_%d_%s__\\n' \"$__mcp_rc\" \"$(pwd)\"\n"
             )
 
-            # Write command to master PTY
-            os.write(self.master_fd, cmd_payload.encode("utf-8"))
+            payload_bytes = cmd_payload.encode("utf-8")
+            payload_view = memoryview(payload_bytes)
+            write_offset = 0
 
             pattern = re.compile(rf"__MCP_DONE_{token}_(-?\d+)_(.*)__".encode("utf-8"))
             buf = bytearray()
@@ -346,39 +347,60 @@ class StatefulShellManager:
             timed_out = False
 
             while loop.time() - start_time < timeout:
-                # Run select in executor to avoid blocking the asyncio event loop
-                readable = await loop.run_in_executor(
+                # Concurrently write pending command bytes and drain PTY output so
+                # large payloads (> ~11 KB) never suffer short writes or deadlock.
+                write_fds = [self.master_fd] if write_offset < len(payload_bytes) else []
+                readable, writable, _ = await loop.run_in_executor(
                     None,
-                    lambda: select.select([self.master_fd], [], [], 0.05)[0],
+                    select.select,
+                    [self.master_fd],
+                    write_fds,
+                    [],
+                    0.05,
                 )
+                if writable and write_offset < len(payload_bytes):
+                    try:
+                        written = os.write(self.master_fd, payload_view[write_offset:])
+                        write_offset += written
+                    except BlockingIOError:
+                        pass
+                    except OSError:
+                        break
                 if readable:
                     try:
                         chunk = os.read(self.master_fd, 4096)
                         if not chunk:
                             break
                         buf.extend(chunk)
+                    except BlockingIOError:
+                        pass
                     except OSError:
                         break
 
-                    match = pattern.search(buf)
-                    if match:
-                        raw_output = buf[: match.start()]
-                        exit_code = int(match.group(1))
-                        self.cwd = match.group(2).decode("utf-8", errors="replace").strip()
+                    if write_offset >= len(payload_bytes):
+                        match = pattern.search(buf)
+                        if match:
+                            raw_output = buf[: match.start()]
+                            exit_code = int(match.group(1))
+                            self.cwd = (
+                                match.group(2).decode("utf-8", errors="replace").strip()
+                            )
 
-                        # Truncate output if necessary
-                        clean_bytes = truncate_output(
-                            raw_output, config.shell.max_output_bytes
-                        )
-                        output_str = clean_bytes.decode("utf-8", errors="replace").strip()
-                        return ExecutionResult(
-                            exit_code=exit_code,
-                            cwd=self.cwd,
-                            output=output_str,
-                            timed_out=False,
-                            session_reset=session_reset,
-                            session_id=self.session_id,
-                        )
+                            # Truncate output if necessary
+                            clean_bytes = truncate_output(
+                                raw_output, config.shell.max_output_bytes
+                            )
+                            output_str = clean_bytes.decode(
+                                "utf-8", errors="replace"
+                            ).strip()
+                            return ExecutionResult(
+                                exit_code=exit_code,
+                                cwd=self.cwd,
+                                output=output_str,
+                                timed_out=False,
+                                session_reset=session_reset,
+                                session_id=self.session_id,
+                            )
             else:
                 timed_out = True
 
