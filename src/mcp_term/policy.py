@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 from pathlib import Path
 from typing import Tuple
 
@@ -215,7 +216,7 @@ def validate_mode1_command(
             target_arg = None
             after_double_dash = False
             for arg in args:
-                cleaned_arg = _strip_quotes(arg)
+                cleaned_arg = _unquote_shell_token(arg)
                 if not after_double_dash and cleaned_arg == "--":
                     after_double_dash = True
                     continue
@@ -345,25 +346,109 @@ def check_sudo_blocked(command: str) -> tuple[bool, str | None]:
         if base in FORBIDDEN_COMMAND_NAMES:
             return True, f"Privilege escalation is blocked by configuration: '{raw_name}'"
 
-        # Inspect wrapper commands (e.g., env -u FOO sudo ..., nice -n 10 sudo ..., nohup env FOO=1 sudo ...)
         if base in SUDO_WRAPPER_COMMANDS:
             args = [
                 _unquote_shell_token(c.text.decode("utf-8", errors="replace").strip())
                 for c in node.children
                 if c != cmd_name_node
-                and c.type in ("word", "string", "raw_string", "concatenation")
+                and c.type in ("word", "number", "string", "raw_string", "concatenation")
             ]
-            current_wrapper = base
-            for arg in args:
-                if not arg or arg.startswith("-"):
-                    continue
-                wrapped_base = Path(arg).name
-                if wrapped_base in FORBIDDEN_COMMAND_NAMES:
-                    return (
-                        True,
-                        f"Privilege escalation via wrapper '{current_wrapper}' is blocked by configuration: '{arg}'",
-                    )
-                if wrapped_base in SUDO_WRAPPER_COMMANDS:
-                    current_wrapper = wrapped_base
+            blocked_w, reason_w = _inspect_wrapper_tokens(base, args)
+            if blocked_w:
+                return True, reason_w
+
+    return False, None
+
+
+_WRAPPER_OPTS_WITH_VALUE: dict[str, set[str]] = {
+    "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-P", "--default-signal", "--ignore-signal", "--block-signal"},
+    "nice": {"-n", "--adjustment"},
+    "exec": {"-a"},
+    "timeout": {"-k", "--kill-after", "-s", "--signal"},
+    "stdbuf": {"-i", "--input", "-o", "--output", "-e", "--error"},
+    "ionice": {"-c", "--class", "-n", "--classdata", "-p", "-P", "-u"},
+    "chrt": {"-p", "--pid"},
+}
+_WRAPPER_POSITIONAL_PRE_ARGS: dict[str, int] = {
+    "timeout": 1,
+    "chrt": 1,
+}
+
+
+def _inspect_wrapper_tokens(wrapper: str, args: list[str], depth: int = 0) -> tuple[bool, str | None]:
+    """Steps through wrapper flags/options to identify the actual wrapped command without false positives."""
+    if depth > 8:
+        return False, None
+
+    current_wrapper = wrapper
+    skip_positional = _WRAPPER_POSITIONAL_PRE_ARGS.get(current_wrapper, 0)
+    opts_with_val = _WRAPPER_OPTS_WITH_VALUE.get(current_wrapper, set())
+
+    i = 0
+    end_of_opts = False
+    while i < len(args):
+        arg = args[i]
+        if not arg:
+            i += 1
+            continue
+
+        if current_wrapper == "env" and not end_of_opts:
+            split_payload: str | None = None
+            if arg in ("-S", "--split-string") and i + 1 < len(args):
+                split_payload = args[i + 1]
+                i += 2
+            elif arg.startswith("--split-string="):
+                split_payload = arg.split("=", 1)[1]
+                i += 1
+            elif arg.startswith("-S") and len(arg) > 2:
+                split_payload = arg[2:]
+                i += 1
+            if split_payload is not None:
+                try:
+                    split_tokens = shlex.split(split_payload)
+                except ValueError:
+                    split_tokens = split_payload.split()
+                if split_tokens:
+                    b_sub, r_sub = _inspect_wrapper_tokens("env", split_tokens, depth + 1)
+                    if b_sub:
+                        return True, r_sub
+                continue
+
+        if not end_of_opts and arg == "--":
+            end_of_opts = True
+            i += 1
+            continue
+
+        if not end_of_opts and arg.startswith("-"):
+            if arg in opts_with_val:
+                i += 2
+            else:
+                i += 1
+            continue
+
+        if current_wrapper == "env" and "=" in arg and not arg.startswith("/"):
+            i += 1
+            continue
+
+        if skip_positional > 0:
+            skip_positional -= 1
+            i += 1
+            continue
+
+        wrapped_base = Path(arg).name
+        if wrapped_base in FORBIDDEN_COMMAND_NAMES:
+            return (
+                True,
+                f"Privilege escalation via wrapper '{current_wrapper}' is blocked by configuration: '{arg}'",
+            )
+        if wrapped_base in SUDO_WRAPPER_COMMANDS:
+            current_wrapper = wrapped_base
+            skip_positional = _WRAPPER_POSITIONAL_PRE_ARGS.get(current_wrapper, 0)
+            opts_with_val = _WRAPPER_OPTS_WITH_VALUE.get(current_wrapper, set())
+            end_of_opts = False
+            i += 1
+            continue
+
+        break
 
     return False, None

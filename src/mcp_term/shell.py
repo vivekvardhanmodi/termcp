@@ -426,8 +426,13 @@ class StatefulShellManager:
         # Drain any already-buffered PTY output BEFORE writing payload_bytes so we never write
         # stdin to an idle bash prompt if the yielded command already finished naturally.
         if not session.closed:
-            while True:
-                r_pre, _, _ = select.select([session.master_fd], [], [], 0.0)
+            for _ in range(16):
+                if loop.time() - start_time >= wait_seconds or session.closed:
+                    break
+                try:
+                    r_pre, _, _ = select.select([session.master_fd], [], [], 0.0)
+                except (OSError, ValueError):
+                    break
                 if not r_pre:
                     break
                 try:
@@ -459,15 +464,20 @@ class StatefulShellManager:
                 break
             remaining = max(0.01, min(0.05, wait_seconds - elapsed))
 
+            if session.closed:
+                break
             write_fds = [session.master_fd] if write_offset < len(payload_bytes) else []
-            readable, writable, _ = await loop.run_in_executor(
-                None,
-                select.select,
-                [session.master_fd],
-                write_fds,
-                [],
-                remaining,
-            )
+            try:
+                readable, writable, _ = await loop.run_in_executor(
+                    None,
+                    select.select,
+                    [session.master_fd],
+                    write_fds,
+                    [],
+                    remaining,
+                )
+            except (OSError, ValueError):
+                break
             if writable and write_offset < len(payload_bytes):
                 try:
                     written = os.write(session.master_fd, payload_view[write_offset:])
@@ -639,6 +649,12 @@ class StatefulShellManager:
 
         # Perform PTY I/O under per-session lock so concurrent sessions aren't blocked
         async with session.io_lock:
+            async with self.lock:
+                if self.sessions.get(session.session_id) is not session or session.closed:
+                    raise RuntimeError(
+                        f"Session '{session.session_id}' was terminated before command execution."
+                    )
+
             completed, raw_output, exit_code, new_cwd, dropped = (
                 await self._write_and_read_until_done(
                     session,
@@ -661,7 +677,7 @@ class StatefulShellManager:
                     session.pending_pattern = None
                     session.carry_buf.clear()
                     session.cwd = new_cwd
-                    if session.is_primary:
+                    if self.primary_session is session:
                         self.cwd = new_cwd
                     else:
                         session.terminate()
@@ -684,7 +700,7 @@ class StatefulShellManager:
                     session.running = False
                     session.pending_token = None
                     session.pending_pattern = None
-                    if session.is_primary:
+                    if self.primary_session is session:
                         await loop.run_in_executor(None, self._spawn_shell, config)
                         return ExecutionResult(
                             exit_code=rc,
@@ -824,7 +840,7 @@ class StatefulShellManager:
                     session.pending_pattern = None
                     session.carry_buf.clear()
                     session.cwd = new_cwd
-                    if session.is_primary:
+                    if self.primary_session is session:
                         self.cwd = new_cwd
                     else:
                         session.terminate()
@@ -852,7 +868,7 @@ class StatefulShellManager:
                     session.pending_pattern = None
                     session.carry_buf.clear()
                     if recovered:
-                        if not session.is_primary:
+                        if self.primary_session is not session:
                             session.terminate()
                             self.sessions.pop(session.session_id, None)
                         return ExecutionResult(
@@ -865,7 +881,7 @@ class StatefulShellManager:
                             running=False,
                         )
                     # Wedged after Ctrl+C: kill & respawn primary or terminate secondary
-                    if session.is_primary:
+                    if self.primary_session is session:
                         await loop.run_in_executor(None, self._spawn_shell, config)
                         return ExecutionResult(
                             exit_code=None,
@@ -896,7 +912,7 @@ class StatefulShellManager:
                     session.running = False
                     session.pending_token = None
                     session.pending_pattern = None
-                    if session.is_primary:
+                    if self.primary_session is session:
                         await loop.run_in_executor(None, self._spawn_shell, config)
                         return ExecutionResult(
                             exit_code=rc,

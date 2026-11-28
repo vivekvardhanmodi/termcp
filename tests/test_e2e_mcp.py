@@ -585,3 +585,67 @@ async def test_diff_review_hardening_regressions(test_environment):
         r_s = await mcp.call_tool("exec_command", {"command": cmd})
         d_s = getattr(r_s, "structured_content", None) or r_s
         assert d_s["allowed"] is False, f"Expected wrapper sudo blocked: {cmd}"
+
+
+@pytest.mark.asyncio
+async def test_final_review_quote_concat_env_s_and_benign_wrappers(test_environment):
+    config_file = test_environment["config_file"]
+    cm = test_environment["config_manager"]
+    sm = test_environment["shell_manager"]
+    ch = test_environment["context_harness"]
+    tmp_path = test_environment["tmp_path"]
+
+    allowed_dir = tmp_path / "safe_root"
+    allowed_dir.mkdir()
+    cfg = cm.get_config()[0]
+    cfg.mode = "allowlist"
+    cfg.allowlist.commands = ["pwd", "echo"]
+    cfg.allowlist.allowed_roots = [str(allowed_dir)]
+    save_config(cfg, config_file)
+
+    mcp = create_mcp_server(
+        auth_provider=None,
+        config_manager=cm,
+        shell_manager=sm,
+        allowed_email="owner@example.com",
+        context_harness=ch,
+    )
+
+    # 1. Quote-concatenation bypasses of cd - and allowed_roots must be blocked
+    for cmd in ["cd ''-", 'cd ""-', "cd '/'etc"]:
+        r = await mcp.call_tool("exec_command", {"command": cmd})
+        d = getattr(r, "structured_content", None) or r
+        assert d["allowed"] is False, f"Expected quote-concat cd blocked: {cmd}"
+
+    # 2. Unrestricted: env -S 'sudo id' blocked, while benign `timeout 5 grep sudo /dev/null` allowed
+    cfg.mode = "unrestricted"
+    cfg.unrestricted.block_sudo = True
+    save_config(cfg, config_file)
+
+    for blocked_cmd in [
+        "env -S 'sudo id'",
+        "env --split-string='FOO=1 sudo id'",
+        "env -S'sudo id'",
+    ]:
+        r_b = await mcp.call_tool("exec_command", {"command": blocked_cmd})
+        d_b = getattr(r_b, "structured_content", None) or r_b
+        assert d_b["allowed"] is False, f"Expected env -S sudo blocked: {blocked_cmd}"
+
+    r_ok = await mcp.call_tool("exec_command", {"command": "timeout 5 grep sudo /dev/null"})
+    d_ok = getattr(r_ok, "structured_content", None) or r_ok
+    assert d_ok["allowed"] is True
+
+    # 3. Unrestricted: write_stdin with \x03 + trailing chars returns allowed=False
+    r_y = await mcp.call_tool("exec_command", {"command": "sleep 5", "yield_time_ms": 150})
+    d_y = getattr(r_y, "structured_content", None) or r_y
+    if d_y["running"]:
+        r_bad = await mcp.call_tool(
+            "write_stdin",
+            {"session_id": d_y["session_id"], "chars": "\x03\necho x\n", "yield_time_ms": 500},
+        )
+        d_bad = getattr(r_bad, "structured_content", None) or r_bad
+        assert d_bad["allowed"] is False
+        await mcp.call_tool(
+            "write_stdin",
+            {"session_id": d_y["session_id"], "chars": "\x03", "yield_time_ms": 1500},
+        )

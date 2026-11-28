@@ -503,11 +503,12 @@ def create_mcp_server(
                 "error": str(exc),
             }
         except (KeyError, RuntimeError, ValueError) as exc:
+            is_blocked = isinstance(exc, ValueError)
             duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
             log_audit(
                 command=f"<write_stdin:{session_id}> {chars!r}",
                 mode=current_mode,
-                allowed=True,
+                allowed=not is_blocked,
                 session_id=session_id,
                 duration_ms=duration_ms,
                 output="",
@@ -520,7 +521,7 @@ def create_mcp_server(
             )
             return {
                 "mode": current_mode,
-                "allowed": True,
+                "allowed": not is_blocked,
                 "session_id": session_id,
                 "running": False,
                 "exit_code": None,
