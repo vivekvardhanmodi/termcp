@@ -12,7 +12,7 @@ from typing import Annotated, Any, Sequence
 
 from fastmcp import FastMCP
 from fastmcp.server.auth import AuthProvider
-from fastmcp.server.dependencies import get_access_token, get_http_headers
+from fastmcp.server.dependencies import get_access_token
 from pydantic import Field
 
 from mcp_term.audit import log_audit
@@ -30,28 +30,16 @@ SERVER_INSTRUCTIONS = """
 mcp-term provides a stateful persistent terminal (bash), atomic file patching, and delta-only project context/skill loading on Arch Linux.
 
 Operating Contract:
-1. Context & Rules: Tool responses automatically inject `project_rules` (AGENTS.md, CLAUDE.md, .agents/rules/*.md) and `available_skills` (name + description catalog) on first entry to a directory/repo or when they change, and omit them when unchanged. Whenever `project_rules` are returned, follow them strictly before modifying files.
-2. Lazy Skill Loading: When a task matches an entry in `available_skills`, call `load_skill(name)` to load its full SKILL.md instructions. Skills are deduplicated per session by SHA-256; pass `force=True` only if you need to re-read an already-loaded skill.
-3. Unified Shell Execution: Use `exec_command` to run commands in a persistent PTY (cd and env vars persist across completed calls). If a command does not finish within `yield_time_ms` (default 15000ms), it stays alive and returns `running: true` + `session_id` + partial output instead of killing it. Use `write_stdin(session_id, chars="", yield_time_ms=15000)` to poll remaining output or send input (e.g. `\\n` or `\\x03` for Ctrl+C). Use `max_output_bytes` to cap verbose logs per call.
-4. Atomic File Edits: Use `apply_patch` with unified patch format (`*** Begin Patch` / `*** Update File:` / `*** Add File:` / `*** Delete File:` / `*** End Patch`) for multi-line file edits instead of fragile bash heredocs or sed. Keep using `exec_command` (`rg`, `nl -ba`, `sed -n`, `git`) for reading and searching files.
-5. Session Reset: Pass `reset=True` to `exec_command` to terminate all active PTY sessions, reset shell state, and re-emit project rules/skills.
-6. Multi-Workspace Isolation: Every tool response returns a `workspace_id` (`ws_<8hex>`). Omit `workspace_id` on your first call to create an isolated workspace, then pass the returned `workspace_id` on subsequent `exec_command`, `write_stdin`, `apply_patch`, and `load_skill` calls to keep your shell `cwd`, env vars, and skill cache isolated across clients and reconnects.
+1. Workspace Isolation (ALWAYS pass `workspace_id` after your first call): Every tool response returns a `workspace_id` (e.g. `ws_1a2b3c4d`) that isolates your shell `cwd`, env vars, PTYs, and loaded-skill cache from all other clients/tabs.
+   - Omit `workspace_id` ONLY on your very first tool call to create a fresh workspace.
+   - Pass that returned `workspace_id` on EVERY subsequent `exec_command`, `write_stdin`, `apply_patch`, and `load_skill` call.
+   - Omitting `workspace_id` always creates a brand-new workspace in `$HOME` (resetting `cwd`, env vars, and skill cache). Never pass an empty string (`""`).
+2. Context & Rules: Tool responses automatically inject `project_rules` (AGENTS.md, CLAUDE.md, .agents/rules/*.md) and `available_skills` (name + description catalog) on first entry to a directory/repo or when they change, and omit them when unchanged. Whenever `project_rules` are returned, follow them strictly before modifying files.
+3. Lazy Skill Loading: When a task matches an entry in `available_skills`, call `load_skill(name, workspace_id=...)` to load its full SKILL.md instructions. Skills are deduplicated per workspace by SHA-256; pass `force=True` only if you need to re-read an already-loaded skill.
+4. Unified Shell Execution: Use `exec_command` to run commands in a persistent PTY (`cd` and env vars persist across completed calls). If a command does not finish within `yield_time_ms` (default 15000ms), it stays alive and returns `running: true` + `session_id` + partial output instead of killing it. Use `write_stdin(session_id, chars="", yield_time_ms=15000, workspace_id=...)` to poll remaining output or send input (e.g. `\\n` or `\\x03` for Ctrl+C). Use `max_output_bytes` to cap verbose logs per call.
+5. Atomic File Edits: Use `apply_patch` with unified patch format (`*** Begin Patch` / `*** Update File:` / `*** Add File:` / `*** Delete File:` / `*** End Patch`) for multi-line file edits instead of fragile bash heredocs or sed. Keep using `exec_command` (`rg`, `nl -ba`, `sed -n`, `git`) for reading and searching files.
+6. Session Reset: Pass `reset=True` (along with your `workspace_id`) to `exec_command` to terminate active PTY sessions in that workspace, reset shell state, and re-emit project rules/skills.
 """.strip()
-
-
-def _get_mcp_session_id() -> str | None:
-    """Extracts the real HTTP mcp-session-id header when inside a Streamable HTTP request."""
-    try:
-        headers = get_http_headers(include_all=True)
-    except Exception:
-        return None
-    if not headers:
-        return None
-    for key, val in headers.items():
-        if key.lower() == "mcp-session-id":
-            cleaned = val.strip()
-            return cleaned or None
-    return None
 
 
 def _verify_request_token(
@@ -185,8 +173,9 @@ def create_mcp_server(
             Field(
                 default=None,
                 description=(
-                    "Optional workspace_id (ws_<8hex>) returned by a prior tool call. "
-                    "Omit on your first call to create an isolated workspace; pass it back on subsequent calls."
+                    "Your workspace_id (ws_<8hex>) returned by a prior tool call. "
+                    "Omit ONLY on your first call to create a fresh isolated workspace; "
+                    "ALWAYS pass it back on every subsequent call so cwd, env vars, and skill cache persist."
                 ),
             ),
         ] = None,
@@ -201,7 +190,7 @@ def create_mcp_server(
         )
 
         try:
-            ws = wm.resolve(workspace_id, mcp_session_id=_get_mcp_session_id())
+            ws = wm.resolve(workspace_id)
         except WorkspaceNotFoundError as exc:
             duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
             log_audit(
@@ -515,8 +504,8 @@ def create_mcp_server(
             Field(
                 default=None,
                 description=(
-                    "Optional workspace_id (ws_<8hex>). If omitted, routes automatically to the workspace "
-                    "owning session_id; if provided, must match the owning workspace."
+                    "Your workspace_id (ws_<8hex>) returned by a prior tool call. "
+                    "Pass it back to enforce workspace isolation; if omitted, routes to the workspace owning session_id."
                 ),
             ),
         ] = None,
@@ -531,11 +520,7 @@ def create_mcp_server(
         )
 
         try:
-            ws = wm.resolve_for_stdin(
-                session_id,
-                workspace_id,
-                mcp_session_id=_get_mcp_session_id(),
-            )
+            ws = wm.resolve_for_stdin(session_id, workspace_id)
         except (WorkspaceNotFoundError, CrossWorkspaceError) as exc:
             duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
             log_audit(
@@ -778,8 +763,9 @@ def create_mcp_server(
             Field(
                 default=None,
                 description=(
-                    "Optional workspace_id (ws_<8hex>) returned by a prior tool call. "
-                    "Pass it back so relative patch paths resolve against your workspace's cwd."
+                    "Your workspace_id (ws_<8hex>) returned by a prior tool call. "
+                    "ALWAYS pass it back so relative patch paths resolve against your workspace's cwd; "
+                    "omitting it creates a brand-new workspace in $HOME."
                 ),
             ),
         ] = None,
@@ -794,7 +780,7 @@ def create_mcp_server(
         )
 
         try:
-            ws = wm.resolve(workspace_id, mcp_session_id=_get_mcp_session_id())
+            ws = wm.resolve(workspace_id)
         except WorkspaceNotFoundError as exc:
             duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
             log_audit(
@@ -924,8 +910,9 @@ def create_mcp_server(
             Field(
                 default=None,
                 description=(
-                    "Optional workspace_id (ws_<8hex>) returned by a prior tool call. "
-                    "Scopes skill deduplication and repo skill discovery to your workspace."
+                    "Your workspace_id (ws_<8hex>) returned by a prior tool call. "
+                    "ALWAYS pass it back to scope skill deduplication and repo skill discovery to your workspace; "
+                    "omitting it creates a brand-new workspace."
                 ),
             ),
         ] = None,
@@ -940,7 +927,7 @@ def create_mcp_server(
         )
 
         try:
-            ws = wm.resolve(workspace_id, mcp_session_id=_get_mcp_session_id())
+            ws = wm.resolve(workspace_id)
         except WorkspaceNotFoundError as exc:
             duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
             log_audit(

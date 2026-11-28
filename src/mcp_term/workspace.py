@@ -1,4 +1,4 @@
-"""Multi-workspace isolation manager: per-workspace shell, context harness, TTL reaping, and session fallback."""
+"""Multi-workspace isolation manager: per-workspace shell, context harness, and TTL reaping."""
 
 from __future__ import annotations
 
@@ -54,9 +54,8 @@ class WorkspaceManager:
     """Manages isolated (StatefulShellManager, ContextHarness) pairs keyed by workspace_id.
 
     Supports:
-    - Lazy mint-on-first-call (`ws_<8hex>`).
-    - Hybrid fallback keyed on the real HTTP `mcp-session-id` header.
-    - Fail-safe rejection of unknown/expired explicit `workspace_id`s.
+    - Always minting a fresh workspace (`ws_<8hex>`) when `workspace_id` is omitted.
+    - Fail-safe rejection of unknown, expired, or empty explicit `workspace_id`s.
     - PTY `session_id` lookup and cross-workspace write blocking for `write_stdin`.
     - Idle TTL reaping, max workspace cap with oldest-idle eviction, and clean shutdown.
     - Pinned default workspace when an explicit `shell_manager` is supplied (test compatibility).
@@ -79,7 +78,6 @@ class WorkspaceManager:
         self._clock = clock
 
         self._workspaces: dict[str, Workspace] = {}
-        self._mcp_session_map: dict[str, str] = {}
         self._default_workspace_id: str | None = None
 
         if default_shell_manager is not None:
@@ -114,9 +112,6 @@ class WorkspaceManager:
         ws = self._workspaces.pop(workspace_id, None)
         if ws is None:
             return
-        for sid, wid in list(self._mcp_session_map.items()):
-            if wid == workspace_id:
-                self._mcp_session_map.pop(sid, None)
         ws.close()
 
     def reap_expired(self) -> list[str]:
@@ -147,7 +142,7 @@ class WorkspaceManager:
             logger.info("Evicting oldest workspace %s (cap=%d)", victim.workspace_id, self.max_workspaces)
             self._remove_workspace(victim.workspace_id)
 
-    def _mint_workspace(self, mcp_session_id: str | None = None) -> Workspace:
+    def _mint_workspace(self) -> Workspace:
         self._evict_if_full()
         ws_id = self._generate_id()
         ws = Workspace(
@@ -158,53 +153,40 @@ class WorkspaceManager:
             pinned=False,
         )
         self._workspaces[ws_id] = ws
-        if mcp_session_id:
-            self._mcp_session_map[mcp_session_id] = ws_id
         return ws
 
-    def resolve(
-        self,
-        workspace_id: str | None = None,
-        *,
-        mcp_session_id: str | None = None,
-    ) -> Workspace:
-        """Resolves an existing workspace or lazily mints a new one on first call.
+    def _get_explicit_workspace(self, workspace_id: str, now: float) -> Workspace:
+        cleaned_id = workspace_id.strip() if isinstance(workspace_id, str) else ""
+        if not cleaned_id:
+            raise WorkspaceNotFoundError(
+                "Invalid empty workspace_id. Omit workspace_id to start a fresh workspace."
+            )
+        ws = self._workspaces.get(cleaned_id)
+        if ws is None:
+            raise WorkspaceNotFoundError(
+                f"Unknown or expired workspace_id '{cleaned_id}'. "
+                "Omit workspace_id to start a fresh workspace."
+            )
+        ws.last_used = now
+        return ws
 
-        Raises WorkspaceNotFoundError if an explicit workspace_id is unknown or expired.
+    def resolve(self, workspace_id: str | None = None) -> Workspace:
+        """Resolves an explicit workspace_id or mints a fresh workspace when omitted.
+
+        Raises WorkspaceNotFoundError if an explicit workspace_id is empty, unknown, or expired.
         """
         self.reap_expired()
         now = self._clock()
-        cleaned_id = workspace_id.strip() if isinstance(workspace_id, str) else None
-        if cleaned_id:
-            ws = self._workspaces.get(cleaned_id)
-            if ws is None:
-                raise WorkspaceNotFoundError(
-                    f"Unknown or expired workspace_id '{cleaned_id}'. "
-                    "Omit workspace_id to start a fresh workspace."
-                )
-            ws.last_used = now
-            if mcp_session_id:
-                self._mcp_session_map[mcp_session_id] = ws.workspace_id
-            return ws
+        if workspace_id is not None:
+            return self._get_explicit_workspace(workspace_id, now)
 
-        # workspace_id omitted: check real mcp-session-id fallback first
-        if mcp_session_id:
-            mapped_id = self._mcp_session_map.get(mcp_session_id)
-            if mapped_id:
-                ws = self._workspaces.get(mapped_id)
-                if ws is not None:
-                    ws.last_used = now
-                    return ws
-                self._mcp_session_map.pop(mcp_session_id, None)
-            return self._mint_workspace(mcp_session_id=mcp_session_id)
-
-        # No workspace_id and no mcp_session_id: reuse pinned default if present (test compatibility)
+        # workspace_id omitted: reuse pinned default if present (test compatibility)
         if self._default_workspace_id and self._default_workspace_id in self._workspaces:
             ws = self._workspaces[self._default_workspace_id]
             ws.last_used = now
             return ws
 
-        return self._mint_workspace(mcp_session_id=None)
+        return self._mint_workspace()
 
     def find_workspace_by_pty_session(self, session_id: str) -> Workspace | None:
         """Finds the active workspace that currently owns a PTY session_id."""
@@ -217,45 +199,26 @@ class WorkspaceManager:
         self,
         session_id: str,
         workspace_id: str | None = None,
-        *,
-        mcp_session_id: str | None = None,
     ) -> Workspace:
         """Resolves the owning workspace for write_stdin, blocking cross-workspace writes."""
         self.reap_expired()
         now = self._clock()
         owner_ws = self.find_workspace_by_pty_session(session_id)
-        cleaned_id = workspace_id.strip() if isinstance(workspace_id, str) else None
 
-        if cleaned_id:
-            ws = self._workspaces.get(cleaned_id)
-            if ws is None:
-                raise WorkspaceNotFoundError(
-                    f"Unknown or expired workspace_id '{cleaned_id}'. "
-                    "Omit workspace_id to start a fresh workspace."
-                )
+        if workspace_id is not None:
+            ws = self._get_explicit_workspace(workspace_id, now)
             if owner_ws is not None and owner_ws.workspace_id != ws.workspace_id:
                 raise CrossWorkspaceError(
-                    f"Blocked: PTY session '{session_id}' does not belong to workspace '{cleaned_id}'."
+                    f"Blocked: PTY session '{session_id}' does not belong to workspace '{ws.workspace_id}'."
                 )
-            ws.last_used = now
-            if mcp_session_id:
-                self._mcp_session_map[mcp_session_id] = ws.workspace_id
             return ws
 
         # workspace_id omitted: route directly to the PTY session's owning workspace
         if owner_ws is not None:
             owner_ws.last_used = now
-            if mcp_session_id:
-                self._mcp_session_map[mcp_session_id] = owner_ws.workspace_id
             return owner_ws
 
         # PTY session_id not found in any active workspace; avoid minting a zombie workspace
-        if mcp_session_id:
-            mapped_id = self._mcp_session_map.get(mcp_session_id)
-            if mapped_id and mapped_id in self._workspaces:
-                ws = self._workspaces[mapped_id]
-                ws.last_used = now
-                return ws
         if self._default_workspace_id and self._default_workspace_id in self._workspaces:
             ws = self._workspaces[self._default_workspace_id]
             ws.last_used = now
@@ -268,7 +231,6 @@ class WorkspaceManager:
         return list(self._workspaces.keys())
 
     def close_all(self) -> None:
-        """Closes all managed workspaces and clears session mappings."""
+        """Closes all managed workspaces."""
         for wid in list(self._workspaces.keys()):
             self._remove_workspace(wid)
-        self._mcp_session_map.clear()

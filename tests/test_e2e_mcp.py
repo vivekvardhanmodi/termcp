@@ -904,9 +904,12 @@ async def test_workspace_expiry_eviction_and_unknown_rejection(test_environment)
 
 
 @pytest.mark.asyncio
-async def test_mcp_session_id_header_fallback_and_rebind(test_environment, monkeypatch):
-    """Verifies hybrid fallback keyed strictly off the HTTP mcp-session-id header and sticky rebind."""
-    import mcp_term.server as server_mod
+async def test_omitted_workspace_id_always_mints_and_empty_rejected_and_close_called(
+    test_environment, monkeypatch
+):
+    """Verifies omitting workspace_id always mints a fresh workspace, empty/whitespace
+    workspace_id is rejected, and .close() / close_all() runs on eviction and shutdown."""
+    from mcp_term.shell import StatefulShellManager
 
     config_file = test_environment["config_file"]
     cm = test_environment["config_manager"]
@@ -917,17 +920,25 @@ async def test_mcp_session_id_header_fallback_and_rebind(test_environment, monke
     cfg.mode = "unrestricted"
     save_config(cfg, config_file)
 
-    dir_a = tmp_path / "sess_dir_a"
+    dir_a = tmp_path / "mint_dir_a"
     dir_a.mkdir()
 
-    current_headers: dict[str, str] = {}
-    monkeypatch.setattr(
-        server_mod,
-        "get_http_headers",
-        lambda include_all=False: dict(current_headers),
-    )
+    closed_ids: list[str] = []
+    orig_close = StatefulShellManager.close
 
-    wm = WorkspaceManager(config_manager=cm, default_context_harness=ch)
+    def tracked_close(self):
+        closed_ids.append(self.session_id)
+        return orig_close(self)
+
+    monkeypatch.setattr(StatefulShellManager, "close", tracked_close)
+
+    now = [1000.0]
+    wm = WorkspaceManager(
+        config_manager=cm,
+        default_context_harness=ch,
+        max_workspaces=2,
+        clock=lambda: now[0],
+    )
     mcp = create_mcp_server(
         auth_provider=None,
         config_manager=cm,
@@ -936,36 +947,79 @@ async def test_mcp_session_id_header_fallback_and_rebind(test_environment, monke
     )
 
     try:
-        # Client 1 connects with mcp-session-id: http-1 and omits workspace_id
-        current_headers["mcp-session-id"] = "http-1"
+        # 1. Omitting workspace_id on consecutive calls always mints distinct workspaces
         d1 = (
             await mcp.call_tool("exec_command", {"command": "pwd", "workdir": str(dir_a)})
         ).structured_content
         ws_1 = d1["workspace_id"]
         assert d1["cwd"] == str(dir_a.resolve())
 
-        # Client 1 forgets workspace_id on turn 2 -> quietly reuses ws_1
+        now[0] += 1.0
         d2 = (await mcp.call_tool("exec_command", {"command": "pwd"})).structured_content
-        assert d2["workspace_id"] == ws_1
-        assert d2["cwd"] == str(dir_a.resolve())
-
-        # Client 2 connects with mcp-session-id: http-2 -> gets a distinct workspace
-        current_headers["mcp-session-id"] = "http-2"
-        d3 = (await mcp.call_tool("exec_command", {"command": "pwd"})).structured_content
-        ws_2 = d3["workspace_id"]
+        ws_2 = d2["workspace_id"]
         assert ws_2 != ws_1
+        assert d2["cwd"] != str(dir_a.resolve())
 
-        # Client 1 reconnects with a new HTTP mcp-session-id: http-3 and passes ws_1 -> rebinds http-3 -> ws_1
-        current_headers["mcp-session-id"] = "http-3"
-        d4 = (
+        # Passing ws_1 returns to dir_a
+        now[0] += 1.0
+        d3 = (
             await mcp.call_tool("exec_command", {"command": "pwd", "workspace_id": ws_1})
         ).structured_content
-        assert d4["workspace_id"] == ws_1
-        assert d4["cwd"] == str(dir_a.resolve())
+        assert d3["workspace_id"] == ws_1
+        assert d3["cwd"] == str(dir_a.resolve())
 
-        # Client 1 omits workspace_id again on http-3 -> stays bound to ws_1
-        d5 = (await mcp.call_tool("exec_command", {"command": "pwd"})).structured_content
-        assert d5["workspace_id"] == ws_1
-        assert d5["cwd"] == str(dir_a.resolve())
+        # 2. Empty and whitespace-only workspace_id are rejected across tools (not treated as omitted)
+        for bad_id in ("", "   "):
+            r_exec = (
+                await mcp.call_tool("exec_command", {"command": "pwd", "workspace_id": bad_id})
+            ).structured_content
+            assert r_exec["allowed"] is False
+            assert "Invalid empty workspace_id" in r_exec["error"]
+
+            r_patch = (
+                await mcp.call_tool(
+                    "apply_patch",
+                    {"patch": "*** Begin Patch\n*** End Patch", "workspace_id": bad_id},
+                )
+            ).structured_content
+            assert r_patch["allowed"] is False
+            assert r_patch["applied"] is False
+
+            r_skill = (
+                await mcp.call_tool(
+                    "load_skill", {"name": "demo-skill", "workspace_id": bad_id}
+                )
+            ).structured_content
+            assert r_skill["status"] == "error"
+
+            r_stdin = (
+                await mcp.call_tool(
+                    "write_stdin", {"session_id": "sess_nope", "workspace_id": bad_id}
+                )
+            ).structured_content
+            assert r_stdin["allowed"] is False
+
+        # 3. Cap eviction prefers idle workspace (ws_2) over workspace with a running PTY (ws_1)
+        #    and invokes .close() on the evicted workspace's shell_manager
+        r_run = (
+            await mcp.call_tool(
+                "exec_command",
+                {"command": "sleep 5", "yield_time_ms": 150, "workspace_id": ws_1},
+            )
+        ).structured_content
+        assert r_run["running"] is True
+        now[0] += 1.0
+        # Mint ws_3 while ws_1 is older or newer? Make ws_1 older than ws_2 so idle preference is tested
+        wm._workspaces[ws_1].last_used = 900.0
+        closed_before = len(closed_ids)
+        d4 = (await mcp.call_tool("exec_command", {"command": "echo 3"})).structured_content
+        ws_3 = d4["workspace_id"]
+        assert ws_1 in wm.workspace_ids  # active running PTY spared
+        assert ws_2 not in wm.workspace_ids  # idle workspace evicted
+        assert ws_3 in wm.workspace_ids
+        assert len(closed_ids) == closed_before + 1
     finally:
+        closed_before_shutdown = len(closed_ids)
         wm.close_all()
+        # Both remaining workspaces (ws_1 and ws_3) had .close() invoked
+        assert len(closed_ids) == closed_before_shutdown + 2
