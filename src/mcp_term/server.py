@@ -27,6 +27,7 @@ from mcp_term.workspace import (
     WorkspaceCapacityError,
     WorkspaceManager,
     WorkspaceNotFoundError,
+    validate_active_workspace_cwd,
     validate_workspace_path,
 )
 
@@ -364,7 +365,35 @@ def create_mcp_server(
 
                 # Standalone reset
                 if reset and not command.strip():
-                    res = await sm.exec_command("", reset=True)
+                    cwd_ok, cwd_err = validate_active_workspace_cwd(
+                        sm.initial_cwd or sm.cwd, ws.root_path, config
+                    )
+                    if not cwd_ok:
+                        return _shell_error_response(
+                            start_time=start_time,
+                            command="<reset>",
+                            mode=current_mode,
+                            allowed=False,
+                            workspace_id=ws.workspace_id,
+                            session_id=sm.session_id,
+                            cwd=sm.cwd,
+                            error=cwd_err,
+                            user=user_email,
+                        )
+                    try:
+                        res = await sm.exec_command("", reset=True)
+                    except RuntimeError as exc:
+                        return _shell_error_response(
+                            start_time=start_time,
+                            command="<reset>",
+                            mode=current_mode,
+                            allowed=True,
+                            workspace_id=ws.workspace_id,
+                            session_id=sm.session_id,
+                            cwd=sm.cwd,
+                            error=str(exc),
+                            user=user_email,
+                        )
                     ch.reset()
                     delta = ch.get_delta_context(
                         cwd=res.cwd,
@@ -404,12 +433,32 @@ def create_mcp_server(
                     payload.update(delta)
                     return payload
 
-                # Mode 1 (Allowlist) validation — use post-reset cwd when reset=True
-                if current_mode == "allowlist":
-                    will_respawn = reset or (
-                        sm.spawned_state is not None and sm.spawned_state[0] != current_mode
+                will_respawn = (
+                    reset
+                    or (sm.spawned_state is not None and sm.spawned_state[0] != current_mode)
+                    or sm.primary_session is None
+                    or sm.primary_session.proc.poll() is not None
+                )
+                base_cwd = (sm.initial_cwd or str(Path.home())) if will_respawn else sm.cwd
+
+                cwd_ok, cwd_err = validate_active_workspace_cwd(
+                    base_cwd, ws.root_path, config
+                )
+                if not cwd_ok:
+                    return _shell_error_response(
+                        start_time=start_time,
+                        command=command,
+                        mode=current_mode,
+                        allowed=False,
+                        workspace_id=ws.workspace_id,
+                        session_id=sm.session_id,
+                        cwd=sm.cwd,
+                        error=cwd_err,
+                        user=user_email,
                     )
-                    base_cwd = (sm.initial_cwd or str(Path.home())) if will_respawn else sm.cwd
+
+                # Mode 1 (Allowlist) validation — use post-reset/respawn cwd
+                if current_mode == "allowlist":
                     validation_cwd = base_cwd
                     if workdir and workdir.strip():
                         cd_cmd = f"cd -- {shlex.quote(workdir.strip())}"
@@ -730,7 +779,7 @@ def create_mcp_server(
                 command=f"<write_stdin:{session_id}> {chars!r}",
                 mode=current_mode,
                 allowed=False,
-                workspace_id=workspace_id,
+                workspace_id=workspace_id.strip(),
                 session_id=session_id,
                 cwd=None,
                 error=str(exc),
@@ -794,6 +843,39 @@ def create_mcp_server(
         try:
             with wm.use_workspace(workspace_id) as ws:
                 sm = ws.shell_manager
+
+                cwd_ok, cwd_err = validate_active_workspace_cwd(
+                    sm.cwd, ws.root_path, config
+                )
+                if not cwd_ok:
+                    duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
+                    log_audit(
+                        command="<apply_patch>",
+                        mode=current_mode,
+                        allowed=False,
+                        session_id=sm.session_id,
+                        workspace_id=ws.workspace_id,
+                        duration_ms=duration_ms,
+                        output="",
+                        exit_code=None,
+                        cwd=sm.cwd,
+                        timed_out=False,
+                        session_reset=False,
+                        error=cwd_err,
+                        user=user_email,
+                    )
+                    return {
+                        "mode": current_mode,
+                        "allowed": False,
+                        "applied": False,
+                        "workspace_id": ws.workspace_id,
+                        "cwd": sm.cwd,
+                        "added": [],
+                        "updated": [],
+                        "deleted": [],
+                        "moved": [],
+                        "error": cwd_err,
+                    }
 
                 try:
                     result = _apply_patch(patch, cwd=sm.cwd, config=config)
@@ -939,6 +1021,33 @@ def create_mcp_server(
             with wm.use_workspace(workspace_id) as ws:
                 sm = ws.shell_manager
                 ch = ws.context_harness
+
+                cwd_ok, cwd_err = validate_active_workspace_cwd(
+                    sm.cwd, ws.root_path, config
+                )
+                if not cwd_ok:
+                    duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
+                    log_audit(
+                        command=f"<load_skill:{name} force={force}>",
+                        mode=current_mode,
+                        allowed=False,
+                        session_id=sm.session_id,
+                        workspace_id=ws.workspace_id,
+                        duration_ms=duration_ms,
+                        output="error",
+                        exit_code=1,
+                        cwd=sm.cwd,
+                        timed_out=False,
+                        session_reset=False,
+                        error=cwd_err,
+                        user=user_email,
+                    )
+                    return {
+                        "status": "error",
+                        "name": name,
+                        "workspace_id": ws.workspace_id,
+                        "error": cwd_err,
+                    }
 
                 result = ch.load_skill(
                     name,

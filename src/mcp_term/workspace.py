@@ -70,6 +70,55 @@ def _is_protected_host_path(candidate: Path) -> bool:
     return any(_is_within(resolved, protected) for protected in _protected_host_dirs())
 
 
+def _validate_sandbox_candidate(
+    raw_candidate: Path,
+    ws_root: Path,
+    cleaned: str,
+) -> tuple[bool, str | None, str | None]:
+    """Resolves a candidate path inside sandbox ws_root before touching exists/is_dir (prevents host probing)."""
+    lexical = Path(os.path.normpath(str(raw_candidate)))
+    if not _is_within(lexical, ws_root):
+        return (
+            False,
+            None,
+            f"Blocked: path '{cleaned}' escapes sandbox workspace '/workspace'.",
+        )
+    try:
+        resolved = lexical.resolve()
+    except OSError:
+        return False, None, f"Invalid workspace path: '{cleaned}'."
+
+    if not _is_within(resolved, ws_root):
+        return (
+            False,
+            None,
+            f"Blocked: path '{cleaned}' escapes sandbox workspace '/workspace'.",
+        )
+    if _is_protected_host_path(resolved):
+        return (
+            False,
+            None,
+            f"Blocked: access to mcp-term configuration or data directory '{cleaned}' is forbidden.",
+        )
+
+    if resolved == ws_root:
+        if resolved.exists() and not resolved.is_dir():
+            return False, None, f"Sandbox workspace path is not a directory: '{cleaned}'."
+        try:
+            ws_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        except OSError as exc:
+            return False, None, f"Cannot initialize sandbox workspace directory: {exc}"
+        return True, "/workspace", None
+
+    if not resolved.exists():
+        return False, None, f"Directory does not exist inside sandbox: '{cleaned}'."
+    if not resolved.is_dir():
+        return False, None, f"Path is not a directory: '{cleaned}'."
+
+    rel_posix = resolved.relative_to(ws_root).as_posix()
+    return True, "/workspace" if rel_posix == "." else f"/workspace/{rel_posix}", None
+
+
 def validate_workspace_path(
     raw_path: str, config: Config
 ) -> tuple[bool, str | None, str | None]:
@@ -86,55 +135,21 @@ def validate_workspace_path(
         )
 
     if config.mode == "sandbox":
-        ws_root = Path(config.sandbox.workspace_dir).expanduser().resolve()
+        try:
+            ws_root = Path(config.sandbox.workspace_dir).expanduser().resolve()
+        except OSError as exc:
+            return False, None, f"Invalid sandbox workspace configuration: {exc}"
+
         if cleaned == "/workspace" or cleaned.startswith("/workspace/"):
-            rel = "" if cleaned == "/workspace" else cleaned[len("/workspace/") :]
+            rel = "" if cleaned == "/workspace" else cleaned[len("/workspace/") :].lstrip("/")
             raw_candidate = ws_root / rel if rel else ws_root
-            lexical = Path(os.path.normpath(str(raw_candidate)))
-            if not _is_within(lexical, ws_root):
-                return (
-                    False,
-                    None,
-                    f"Blocked: path '{cleaned}' escapes sandbox workspace '/workspace'.",
-                )
-            if lexical == ws_root:
-                if _is_protected_host_path(ws_root):
-                    return (
-                        False,
-                        None,
-                        "Blocked: sandbox workspace points to a protected mcp-term directory.",
-                    )
-                ws_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-                return True, "/workspace", None
-            if not lexical.exists():
-                return (
-                    False,
-                    None,
-                    f"Directory does not exist inside sandbox: '{cleaned}'.",
-                )
-            if not lexical.is_dir():
-                return False, None, f"Path is not a directory: '{cleaned}'."
-            resolved = lexical.resolve()
-            if not _is_within(resolved, ws_root):
-                return (
-                    False,
-                    None,
-                    f"Blocked: path '{cleaned}' escapes sandbox workspace '/workspace'.",
-                )
-            if _is_protected_host_path(resolved):
-                return (
-                    False,
-                    None,
-                    f"Blocked: access to mcp-term configuration or data directory '{cleaned}' is forbidden.",
-                )
-            rel_posix = resolved.relative_to(ws_root).as_posix()
-            return True, "/workspace" if rel_posix == "." else f"/workspace/{rel_posix}", None
+            return _validate_sandbox_candidate(raw_candidate, ws_root, cleaned)
 
         if not (cleaned.startswith("/") or cleaned == "~" or cleaned.startswith("~/")):
             return (
                 False,
                 None,
-                "Invalid relative workspace path. In sandbox mode, provide '/workspace' or an absolute path inside the sandbox directory.",
+                "Invalid relative workspace path. In sandbox mode, provide '/workspace' or an absolute path inside the configured sandbox.workspace_dir.",
             )
 
         lexical = Path(os.path.normpath(str(Path(cleaned).expanduser())))
@@ -142,38 +157,11 @@ def validate_workspace_path(
             return (
                 False,
                 None,
-                f"Blocked: path '{cleaned}' is outside sandbox workspace. In sandbox mode, provide '/workspace' or a path inside '{ws_root}'.",
+                f"Blocked: path '{cleaned}' is outside sandbox workspace. In sandbox mode, provide '/workspace' or a path inside the configured sandbox.workspace_dir.",
             )
-        if lexical == ws_root:
-            if _is_protected_host_path(ws_root):
-                return (
-                    False,
-                    None,
-                    "Blocked: sandbox workspace points to a protected mcp-term directory.",
-                )
-            ws_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-            return True, "/workspace", None
-        if not lexical.exists():
-            return False, None, f"Directory does not exist: '{cleaned}'."
-        if not lexical.is_dir():
-            return False, None, f"Path is not a directory: '{cleaned}'."
-        resolved = lexical.resolve()
-        if not _is_within(resolved, ws_root):
-            return (
-                False,
-                None,
-                f"Blocked: path '{cleaned}' escapes sandbox workspace '{ws_root}'.",
-            )
-        if _is_protected_host_path(resolved):
-            return (
-                False,
-                None,
-                f"Blocked: access to mcp-term configuration or data directory '{cleaned}' is forbidden.",
-            )
-        rel_posix = resolved.relative_to(ws_root).as_posix()
-        return True, "/workspace" if rel_posix == "." else f"/workspace/{rel_posix}", None
+        return _validate_sandbox_candidate(lexical, ws_root, cleaned)
 
-    # Mode 1 (allowlist) & Mode 3 (unrestricted)
+    # Mode 1 (allowlist) & Mode 3 (unrestricted): resolve & check boundaries BEFORE exists/is_dir
     if not (cleaned.startswith("/") or cleaned == "~" or cleaned.startswith("~/")):
         return (
             False,
@@ -181,13 +169,11 @@ def validate_workspace_path(
             "Invalid relative workspace path. Provide an absolute directory path (e.g. '/home/user/project').",
         )
 
-    expanded = Path(cleaned).expanduser()
-    if not expanded.exists():
-        return False, None, f"Directory does not exist: '{cleaned}'."
-    if not expanded.is_dir():
-        return False, None, f"Path is not a directory: '{cleaned}'."
+    try:
+        resolved = Path(cleaned).expanduser().resolve()
+    except OSError:
+        return False, None, f"Invalid workspace path: '{cleaned}'."
 
-    resolved = expanded.resolve()
     if _is_protected_host_path(resolved):
         return (
             False,
@@ -206,7 +192,51 @@ def validate_workspace_path(
                 f"Blocked: Directory boundary violation: '{cleaned}' is outside allowed_roots.",
             )
 
+    if not resolved.exists():
+        return False, None, f"Directory does not exist: '{cleaned}'."
+    if not resolved.is_dir():
+        return False, None, f"Path is not a directory: '{cleaned}'."
+
     return True, str(resolved), None
+
+
+def validate_active_workspace_cwd(
+    cwd: str, root_path: str, config: Config
+) -> tuple[bool, str | None]:
+    """Re-verifies an existing workspace's cwd/root_path against the current active config after hot-reload."""
+    if config.mode != "sandbox" and (
+        root_path == "/workspace"
+        or root_path.startswith("/workspace/")
+        or cwd == "/workspace"
+        or cwd.startswith("/workspace/")
+    ):
+        return (
+            False,
+            "Workspace was created in sandbox mode ('/workspace'), which is not valid after switching modes. "
+            "Call create_workspace(path=...) to create a new workspace.",
+        )
+
+    if config.mode == "allowlist":
+        try:
+            resolved = Path(cwd).expanduser().resolve()
+        except OSError:
+            return False, f"Invalid workspace cwd '{cwd}'."
+        if _is_protected_host_path(resolved):
+            return (
+                False,
+                f"Blocked: workspace cwd '{cwd}' is inside a protected mcp-term directory.",
+            )
+        if config.allowlist.allowed_roots:
+            canonical_roots = [
+                Path(r).expanduser().resolve() for r in config.allowlist.allowed_roots
+            ]
+            if not any(_is_within(resolved, root) for root in canonical_roots):
+                return (
+                    False,
+                    f"Blocked: Directory boundary violation: workspace cwd '{cwd}' is outside allowed_roots.",
+                )
+
+    return True, None
 
 
 @dataclass

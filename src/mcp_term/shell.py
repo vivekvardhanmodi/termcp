@@ -303,6 +303,8 @@ class StatefulShellManager:
         is_primary: bool,
         start_cwd: str | None = None,
     ) -> PtySession:
+        if self._closed:
+            raise RuntimeError("Workspace shell has been closed.")
         master, slave = pty.openpty()
 
         try:
@@ -387,6 +389,10 @@ class StatefulShellManager:
             is_primary=is_primary,
         )
         self.sessions[sess_id] = session
+        if self._closed:
+            session.terminate()
+            self.sessions.pop(sess_id, None)
+            raise RuntimeError("Workspace shell has been closed.")
         return session
 
     def _spawn_shell(self, config: Config) -> PtySession:

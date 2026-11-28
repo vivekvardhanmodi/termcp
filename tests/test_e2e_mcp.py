@@ -1204,7 +1204,7 @@ async def test_create_workspace_validation_modes_sandbox_and_inflight(
         config_manager=cm,
         default_context_harness=ch,
         idle_ttl_seconds=30.0,
-        max_workspaces=2,
+        max_workspaces=4,
         clock=lambda: now[0],
     )
     mcp = create_mcp_server(
@@ -1257,10 +1257,28 @@ async def test_create_workspace_validation_modes_sandbox_and_inflight(
         cfg.sandbox.workspace_dir = str(sb_dir)
         save_config(cfg, config_file)
 
-        # Outside sandbox rejected
+        # Outside sandbox rejected without disclosing host ws_root path
         d_sb_out = _unwrap(await mcp.call_tool("create_workspace", {"path": str(outside_dir)}))
         assert d_sb_out["allowed"] is False
         assert "sandbox workspace" in d_sb_out["error"]
+        assert str(sb_dir) not in d_sb_out["error"]
+
+        # Symlink probe inside sandbox cannot oracle host file existence or type
+        probe_link = sb_dir / "probe"
+        probe_link.symlink_to("/")
+        d_probe_exist = _unwrap(
+            await mcp.call_tool("create_workspace", {"path": "/workspace/probe/etc/passwd"})
+        )
+        d_probe_missing = _unwrap(
+            await mcp.call_tool(
+                "create_workspace", {"path": "/workspace/probe/definitely_missing_xyz_999"}
+            )
+        )
+        assert d_probe_exist["allowed"] is False
+        assert d_probe_missing["allowed"] is False
+        assert "escapes sandbox workspace" in d_probe_exist["error"]
+        assert "escapes sandbox workspace" in d_probe_missing["error"]
+        probe_link.unlink()
 
         # Missing /workspace/missing rejected
         d_sb_miss = _unwrap(await mcp.call_tool("create_workspace", {"path": "/workspace/missing"}))
@@ -1286,11 +1304,38 @@ async def test_create_workspace_validation_modes_sandbox_and_inflight(
         assert d_sb_patch["cwd"] == "/workspace"
         assert (sb_dir / "sb.txt").read_text(encoding="utf-8").strip() == "ok"
 
-        # Host path inside sandbox.workspace_dir normalizes to /workspace/proj_sub
+        # /workspace//proj_sub normalizes cleanly, and host path inside sandbox.workspace_dir normalizes too
+        d_sb_slash = await _create_ws(mcp, "/workspace//proj_sub")
+        assert d_sb_slash["cwd"] == "/workspace/proj_sub"
         d_sb_host = await _create_ws(mcp, sb_sub)
         assert d_sb_host["cwd"] == "/workspace/proj_sub"
 
-        # 4. in_flight protection prevents reaping while a call is active
+        # 4. Hot-reload mode changes reject stale virtual /workspace and out-of-bounds allowed_roots
+        cfg.mode = "unrestricted"
+        save_config(cfg, config_file)
+        d_stale_sb = _unwrap(
+            await mcp.call_tool(
+                "exec_command",
+                {"command": "pwd", "workspace_id": d_sb_root["workspace_id"]},
+            )
+        )
+        assert d_stale_sb["allowed"] is False
+        assert "sandbox mode" in d_stale_sb["error"]
+
+        ws_out = (await _create_ws(mcp, outside_dir))["workspace_id"]
+        cfg.mode = "allowlist"
+        cfg.allowlist.commands = ["pwd", "echo"]
+        cfg.allowlist.allowed_roots = [str(allowed_root)]
+        save_config(cfg, config_file)
+        d_hot_allow = _unwrap(
+            await mcp.call_tool(
+                "exec_command", {"command": "pwd", "workspace_id": ws_out}
+            )
+        )
+        assert d_hot_allow["allowed"] is False
+        assert "outside allowed_roots" in d_hot_allow["error"]
+
+        # 5. in_flight protection prevents reaping while a call is active
         ws_active_id = d_sb_host["workspace_id"]
         wm._workspaces[ws_active_id].in_flight = 1
         now[0] += 120.0
