@@ -123,6 +123,8 @@ class PtySession:
     closed: bool = False
 
     def terminate(self) -> None:
+        if self.closed:
+            return
         self.closed = True
         try:
             os.killpg(self.proc.pid, signal.SIGKILL)
@@ -164,14 +166,29 @@ def _split_for_partial_marker(
 class StatefulShellManager:
     """Manages persistent PTY sessions for bash (host or bwrap sandbox) with non-blocking yield support."""
 
-    def __init__(self, config_manager: ConfigManager | None = None):
+    def __init__(
+        self,
+        config_manager: ConfigManager | None = None,
+        *,
+        initial_cwd: str | None = None,
+    ):
         self.config_manager = config_manager or ConfigManager()
         self.lock = asyncio.Lock()
         self.primary_session: PtySession | None = None
         self.sessions: dict[str, PtySession] = {}
-        self.cwd: str = str(Path.home())
+        self.initial_cwd: str | None = initial_cwd
+        self.cwd: str = initial_cwd or str(Path.home())
         self.spawned_state: Tuple[str, str, bool] | None = None
         self.session_id: str = f"sess_{secrets.token_hex(6)}"
+        self._closed: bool = False
+
+    def has_session(self, session_id: str) -> bool:
+        """Returns True if session_id is currently tracked by this shell manager."""
+        return session_id in self.sessions
+
+    def has_running_sessions(self) -> bool:
+        """Returns True if any managed PTY session is actively running a command."""
+        return any(sess.running for sess in self.sessions.values())
 
     # Legacy attribute accessors for backward compatibility with existing tests
     @property
@@ -297,10 +314,11 @@ class StatefulShellManager:
 
         sanitized_env = get_sanitized_env()
 
+        effective_start = start_cwd or self.initial_cwd
         if config.mode == "sandbox":
             sb_cwd = (
-                start_cwd
-                if (start_cwd and (start_cwd == "/workspace" or start_cwd.startswith("/workspace/")))
+                effective_start
+                if (effective_start and (effective_start == "/workspace" or effective_start.startswith("/workspace/")))
                 else "/workspace"
             )
             cmd = self._build_bwrap_command(
@@ -310,7 +328,7 @@ class StatefulShellManager:
             popen_cwd = None
         else:
             cmd = ["/bin/bash", "--noprofile", "--norc"]
-            initial_cwd = start_cwd or str(Path.home())
+            initial_cwd = effective_start or str(Path.home())
             if not Path(initial_cwd).is_dir():
                 initial_cwd = str(Path.home())
             popen_cwd = initial_cwd
@@ -373,8 +391,14 @@ class StatefulShellManager:
 
     def _spawn_shell(self, config: Config) -> PtySession:
         """Terminates all sessions and spawns a fresh primary persistent PTY-backed bash session."""
+        if self._closed:
+            raise RuntimeError("Workspace shell has been closed.")
         self._terminate_all_sessions()
         session = self._create_pty_session(config, is_primary=True)
+        if self._closed:
+            session.terminate()
+            self.sessions.pop(session.session_id, None)
+            raise RuntimeError("Workspace shell has been closed.")
         self.primary_session = session
         self.cwd = session.cwd
         self.session_id = session.session_id
@@ -581,7 +605,8 @@ class StatefulShellManager:
             )
 
             session_reset = False
-            mode_changed = self.spawned_state != target_state
+            was_initialized = self.spawned_state is not None or self.primary_session is not None
+            mode_changed = self.spawned_state is not None and self.spawned_state != target_state
             primary_dead = (
                 self.primary_session is None
                 or self.primary_session.proc.poll() is not None
@@ -589,7 +614,7 @@ class StatefulShellManager:
 
             if reset or mode_changed or primary_dead:
                 await loop.run_in_executor(None, self._spawn_shell, config)
-                session_reset = True
+                session_reset = reset or was_initialized
                 if not command.strip():
                     return ExecutionResult(
                         exit_code=0,
@@ -1070,4 +1095,5 @@ class StatefulShellManager:
 
     def close(self) -> None:
         """Terminates all active shell processes and closes resources."""
+        self._closed = True
         self._terminate_all_sessions()

@@ -21,24 +21,31 @@ from mcp_term.config import Config, ConfigManager, load_secrets
 from mcp_term.context import ContextHarness
 from mcp_term.patch import PatchError, apply_patch as _apply_patch
 from mcp_term.policy import check_sudo_blocked, validate_mode1_command
-from mcp_term.shell import ModeSwitchError, StatefulShellManager
-from mcp_term.workspace import CrossWorkspaceError, WorkspaceManager, WorkspaceNotFoundError
+from mcp_term.shell import ModeSwitchError
+from mcp_term.workspace import (
+    CrossWorkspaceError,
+    WorkspaceCapacityError,
+    WorkspaceManager,
+    WorkspaceNotFoundError,
+    validate_workspace_path,
+)
 
 logger = logging.getLogger("mcp_term.server")
 
 SERVER_INSTRUCTIONS = """
-mcp-term provides a stateful persistent terminal (bash), atomic file patching, and delta-only project context/skill loading on Arch Linux.
+mcp-term provides isolated stateful persistent terminals (bash), atomic file patching, and delta-only project context/skill loading on Linux.
 
 Operating Contract:
-1. Workspace Isolation (ALWAYS pass `workspace_id` after your first call): Every tool response returns a `workspace_id` (e.g. `ws_1a2b3c4d`) that isolates your shell `cwd`, env vars, PTYs, and loaded-skill cache from all other clients/tabs.
-   - Omit `workspace_id` ONLY on your very first tool call to create a fresh workspace.
-   - Pass that returned `workspace_id` on EVERY subsequent `exec_command`, `write_stdin`, `apply_patch`, and `load_skill` call.
-   - Omitting `workspace_id` always creates a brand-new workspace in `$HOME` (resetting `cwd`, env vars, and skill cache). Never pass an empty string (`""`).
-2. Context & Rules: Tool responses automatically inject `project_rules` (AGENTS.md, CLAUDE.md, .agents/rules/*.md) and `available_skills` (name + description catalog) on first entry to a directory/repo or when they change, and omit them when unchanged. Whenever `project_rules` are returned, follow them strictly before modifying files.
-3. Lazy Skill Loading: When a task matches an entry in `available_skills`, call `load_skill(name, workspace_id=...)` to load its full SKILL.md instructions. Skills are deduplicated per workspace by SHA-256; pass `force=True` only if you need to re-read an already-loaded skill.
-4. Unified Shell Execution: Use `exec_command` to run commands in a persistent PTY (`cd` and env vars persist across completed calls). If a command does not finish within `yield_time_ms` (default 15000ms), it stays alive and returns `running: true` + `session_id` + partial output instead of killing it. Use `write_stdin(session_id, chars="", yield_time_ms=15000, workspace_id=...)` to poll remaining output or send input (e.g. `\\n` or `\\x03` for Ctrl+C). Use `max_output_bytes` to cap verbose logs per call.
-5. Atomic File Edits: Use `apply_patch` with unified patch format (`*** Begin Patch` / `*** Update File:` / `*** Add File:` / `*** Delete File:` / `*** End Patch`) for multi-line file edits instead of fragile bash heredocs or sed. Keep using `exec_command` (`rg`, `nl -ba`, `sed -n`, `git`) for reading and searching files.
-6. Session Reset: Pass `reset=True` (along with your `workspace_id`) to `exec_command` to terminate active PTY sessions in that workspace, reset shell state, and re-emit project rules/skills.
+1. Workspace Lifecycle (call `create_workspace` first — there is NO default workspace):
+   - Start every task by calling `create_workspace(path="<absolute_dir>")` with the existing project/working directory path (or `"/workspace"` / `"/workspace/<subdir>"` in `sandbox` mode).
+   - `create_workspace` returns `workspace_id` (e.g. `ws_1a2b3c4d`), `cwd`, and initial `project_rules`, `available_skills`, and `git_branch`.
+   - `workspace_id` is REQUIRED on EVERY `exec_command`, `write_stdin`, `apply_patch`, and `load_skill` call. It isolates your shell `cwd`, env vars, PTYs, and loaded-skill cache from all other workspaces.
+   - If a `workspace_id` is unknown or expired (idle TTL), the server rejects the call—create a new one with `create_workspace(path=...)`.
+2. Context & Rules: Tool responses automatically inject `project_rules` (AGENTS.md, CLAUDE.md, GEMINI.md, .agents/rules/*.md) and `available_skills` (name + description catalog) when entering a directory/repo or when they change, and omit them when unchanged. Whenever `project_rules` are returned, follow them strictly before modifying files.
+3. Lazy Skill Loading: When a task matches an entry in `available_skills`, call `load_skill(name, workspace_id=...)` to load its full SKILL.md instructions. Skills are deduplicated per workspace by SHA-256; pass `force=True` only to re-read an already-loaded skill.
+4. Unified Shell Execution: Use `exec_command(command, workspace_id=...)` to run commands in a persistent PTY (`cd` and env vars persist across completed calls). If a command does not finish within `yield_time_ms` (default 15000ms), it stays alive and returns `running: true` + a PTY `session_id` (`sess_...`, distinct from `workspace_id` `ws_...`) + partial output. Use `write_stdin(session_id, workspace_id=..., chars="", yield_time_ms=15000)` to poll remaining output or send input (e.g. `\\n` or `\\x03` for Ctrl+C). Note: in `allowlist` mode, `write_stdin` only permits `chars=""` or standalone `chars="\\x03"` (no trailing chars). Use `max_output_bytes` to cap verbose logs per call.
+5. Atomic File Edits: Use `apply_patch(patch, workspace_id=...)` with unified patch format (`*** Begin Patch` / `*** Update File:` / `*** Move to:` / `*** Add File:` / `*** Delete File:` / `*** End of File` / `*** End Patch`) for multi-line file edits instead of fragile bash heredocs or sed. Keep using `exec_command` (`rg`, `nl -ba`, `sed -n`, `git`) for reading and searching files.
+6. Workspace Reset: Pass `reset=True` (along with `workspace_id`) to `exec_command` to terminate active PTY sessions in that workspace, reset shell `cwd` back to the workspace's initial `path`, and re-emit project rules/skills.
 """.strip()
 
 
@@ -52,7 +59,6 @@ def _verify_request_token(
     expected_emails = configured_allowed_emails | parse_allowed_emails(
         config.allowed_emails
     )
-    user_email: str | None = None
     try:
         token = get_access_token()
     except RuntimeError:
@@ -79,23 +85,66 @@ def _verify_request_token(
             raise PermissionError(
                 f"Access denied: email '{token_email}' is not in allowed emails"
             )
-    user_email = token_email
-    return user_email
+    return token_email
+
+
+def _shell_error_response(
+    *,
+    start_time: float,
+    command: str,
+    mode: str,
+    allowed: bool,
+    workspace_id: str | None,
+    session_id: str | None,
+    cwd: str | None,
+    error: str | None,
+    user: str | None,
+    session_reset: bool = False,
+    audit_session_id: str | None = None,
+) -> dict[str, Any]:
+    """Logs a failed shell/stdin audit event and builds the standard shell error payload."""
+    duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
+    log_audit(
+        command=command,
+        mode=mode,
+        allowed=allowed,
+        session_id=audit_session_id if audit_session_id is not None else (session_id or ""),
+        workspace_id=workspace_id,
+        duration_ms=duration_ms,
+        output="",
+        exit_code=None,
+        cwd=cwd or "",
+        timed_out=False,
+        session_reset=session_reset,
+        error=error,
+        user=user,
+    )
+    return {
+        "mode": mode,
+        "allowed": allowed,
+        "workspace_id": workspace_id,
+        "session_id": session_id,
+        "running": False,
+        "exit_code": None,
+        "cwd": cwd,
+        "output": "",
+        "timed_out": False,
+        "session_reset": session_reset,
+        "error": error,
+    }
 
 
 def create_mcp_server(
     auth_provider: AuthProvider | None = None,
     config_manager: ConfigManager | None = None,
-    shell_manager: StatefulShellManager | None = None,
     allowed_email: str | Sequence[str] | None = None,
     context_harness: ContextHarness | None = None,
     workspace_manager: WorkspaceManager | None = None,
 ) -> FastMCP:
-    """Factory function creating the FastMCP server instance and registering the 4 v2 tools."""
+    """Factory function creating the FastMCP server instance and registering the 5 tools."""
     cm = config_manager or ConfigManager()
     wm = workspace_manager or WorkspaceManager(
         config_manager=cm,
-        default_shell_manager=shell_manager,
         default_context_harness=context_harness,
     )
 
@@ -117,13 +166,134 @@ def create_mcp_server(
     configured_allowed_emails = parse_allowed_emails(allowed_email)
 
     @mcp.tool(
+        name="create_workspace",
+        description=(
+            "Creates an isolated workspace (ws_<8hex>) anchored at an existing directory path and returns "
+            "workspace_id, cwd, git_branch, project_rules, and available_skills. "
+            "Must be called before using exec_command, write_stdin, apply_patch, or load_skill."
+        ),
+        annotations={
+            "title": "Create Isolated Workspace",
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        },
+    )
+    async def create_workspace(
+        path: Annotated[
+            str,
+            Field(
+                description=(
+                    "Existing absolute directory path for this workspace (e.g. '/home/user/project'). "
+                    "In sandbox mode, pass '/workspace', '/workspace/<subdir>', or a path inside sandbox.workspace_dir."
+                )
+            ),
+        ],
+    ) -> dict[str, Any]:
+        """Creates a new isolated workspace anchored at the validated directory path."""
+        start_time = time.perf_counter()
+
+        config, _ = cm.get_config()
+        current_mode = config.mode
+        user_email = _verify_request_token(
+            config, configured_allowed_emails, auth_required=auth_required
+        )
+
+        allowed, resolved_cwd, err_msg = validate_workspace_path(path, config)
+        if not allowed or resolved_cwd is None:
+            duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
+            log_audit(
+                command=f"<create_workspace:{path}>",
+                mode=current_mode,
+                allowed=False,
+                session_id="",
+                workspace_id=None,
+                duration_ms=duration_ms,
+                output="",
+                exit_code=None,
+                cwd="",
+                timed_out=False,
+                session_reset=False,
+                error=err_msg,
+                user=user_email,
+            )
+            return {
+                "mode": current_mode,
+                "allowed": False,
+                "workspace_id": None,
+                "cwd": None,
+                "error": err_msg,
+            }
+
+        try:
+            ws = wm.create_workspace(resolved_cwd)
+        except WorkspaceCapacityError as exc:
+            duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
+            log_audit(
+                command=f"<create_workspace:{resolved_cwd}>",
+                mode=current_mode,
+                allowed=False,
+                session_id="",
+                workspace_id=None,
+                duration_ms=duration_ms,
+                output="",
+                exit_code=None,
+                cwd="",
+                timed_out=False,
+                session_reset=False,
+                error=str(exc),
+                user=user_email,
+            )
+            return {
+                "mode": current_mode,
+                "allowed": False,
+                "workspace_id": None,
+                "cwd": None,
+                "error": str(exc),
+            }
+
+        delta = ws.context_harness.get_delta_context(
+            cwd=resolved_cwd,
+            mode=current_mode,
+            sandbox_workspace_dir=config.sandbox.workspace_dir,
+            force=True,
+        )
+        duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
+        log_audit(
+            command=f"<create_workspace:{resolved_cwd}>",
+            mode=current_mode,
+            allowed=True,
+            session_id=ws.shell_manager.session_id,
+            workspace_id=ws.workspace_id,
+            duration_ms=duration_ms,
+            output="",
+            exit_code=0,
+            cwd=resolved_cwd,
+            timed_out=False,
+            session_reset=False,
+            error=None,
+            user=user_email,
+        )
+
+        payload: dict[str, Any] = {
+            "mode": current_mode,
+            "allowed": True,
+            "workspace_id": ws.workspace_id,
+            "cwd": resolved_cwd,
+            "error": None,
+        }
+        payload.update(delta)
+        return payload
+
+    @mcp.tool(
         name="exec_command",
         description=(
-            "Runs a bash command in a persistent PTY session on Linux. Working directory ('cd') and env vars persist. "
-            "If the command is still running after yield_time_ms, returns running=true, partial output, and session_id "
-            "without killing it—call write_stdin(session_id) to poll or interact. "
+            "Runs a bash command in a workspace's persistent PTY session on Linux. Working directory ('cd') and env vars persist. "
+            "If the command is still running after yield_time_ms, returns running=true, partial output, and session_id (sess_...) "
+            "without killing it—call write_stdin(session_id, workspace_id=...) to poll or interact. "
             "When project_rules or available_skills are returned in the response, follow project_rules strictly before "
-            "modifying files and use load_skill(name) when a task matches a skill."
+            "modifying files and use load_skill(name, workspace_id=...) when a task matches a skill."
         ),
         annotations={
             "title": "Execute Terminal Command",
@@ -138,6 +308,12 @@ def create_mcp_server(
             str,
             Field(
                 description="The bash command string to execute (e.g. 'rg pattern src/' or 'pytest -v')."
+            ),
+        ],
+        workspace_id: Annotated[
+            str,
+            Field(
+                description="Required workspace_id (ws_<8hex>) returned by create_workspace."
             ),
         ],
         workdir: Annotated[
@@ -165,20 +341,12 @@ def create_mcp_server(
             bool,
             Field(
                 default=False,
-                description="If True, terminates all active PTY sessions, spawns a fresh shell, and clears context hashes.",
-            ),
-        ] = False,
-        workspace_id: Annotated[
-            str | None,
-            Field(
-                default=None,
                 description=(
-                    "Your workspace_id (ws_<8hex>) returned by a prior tool call. "
-                    "Omit ONLY on your first call to create a fresh isolated workspace; "
-                    "ALWAYS pass it back on every subsequent call so cwd, env vars, and skill cache persist."
+                    "If True, terminates all active PTY sessions in this workspace, "
+                    "spawns a fresh shell at the workspace root path, and clears context hashes."
                 ),
             ),
-        ] = None,
+        ] = False,
     ) -> dict[str, Any]:
         """Executes a stateful command in the persistent PTY with non-blocking yield and delta context injection."""
         start_time = time.perf_counter()
@@ -190,274 +358,191 @@ def create_mcp_server(
         )
 
         try:
-            ws = wm.resolve(workspace_id)
+            with wm.use_workspace(workspace_id) as ws:
+                sm = ws.shell_manager
+                ch = ws.context_harness
+
+                # Standalone reset
+                if reset and not command.strip():
+                    res = await sm.exec_command("", reset=True)
+                    ch.reset()
+                    delta = ch.get_delta_context(
+                        cwd=res.cwd,
+                        mode=current_mode,
+                        sandbox_workspace_dir=config.sandbox.workspace_dir,
+                        force=True,
+                    )
+                    duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
+                    log_audit(
+                        command="<reset>",
+                        mode=current_mode,
+                        allowed=True,
+                        session_id=res.session_id,
+                        workspace_id=ws.workspace_id,
+                        duration_ms=duration_ms,
+                        output="",
+                        exit_code=0,
+                        cwd=res.cwd,
+                        timed_out=False,
+                        session_reset=True,
+                        error=None,
+                        user=user_email,
+                    )
+                    payload: dict[str, Any] = {
+                        "mode": current_mode,
+                        "allowed": True,
+                        "workspace_id": ws.workspace_id,
+                        "session_id": res.session_id,
+                        "running": False,
+                        "exit_code": 0,
+                        "cwd": res.cwd,
+                        "output": "",
+                        "timed_out": False,
+                        "session_reset": True,
+                        "error": None,
+                    }
+                    payload.update(delta)
+                    return payload
+
+                # Mode 1 (Allowlist) validation — use post-reset cwd when reset=True
+                if current_mode == "allowlist":
+                    will_respawn = reset or (
+                        sm.spawned_state is not None and sm.spawned_state[0] != current_mode
+                    )
+                    base_cwd = (sm.initial_cwd or str(Path.home())) if will_respawn else sm.cwd
+                    validation_cwd = base_cwd
+                    if workdir and workdir.strip():
+                        cd_cmd = f"cd -- {shlex.quote(workdir.strip())}"
+                        cd_ok, cd_err = validate_mode1_command(cd_cmd, config, cwd=base_cwd)
+                        if not cd_ok:
+                            return _shell_error_response(
+                                start_time=start_time,
+                                command=f"[workdir={workdir}] {command}",
+                                mode=current_mode,
+                                allowed=False,
+                                workspace_id=ws.workspace_id,
+                                session_id=sm.session_id,
+                                cwd=sm.cwd,
+                                error=cd_err,
+                                user=user_email,
+                            )
+                        wd_path = Path(workdir.strip()).expanduser()
+                        if not wd_path.is_absolute():
+                            wd_path = Path(base_cwd) / wd_path
+                        validation_cwd = str(wd_path.resolve())
+
+                    allowed, error_reason = validate_mode1_command(
+                        command, config, cwd=validation_cwd
+                    )
+                    if not allowed:
+                        return _shell_error_response(
+                            start_time=start_time,
+                            command=command,
+                            mode=current_mode,
+                            allowed=False,
+                            workspace_id=ws.workspace_id,
+                            session_id=sm.session_id,
+                            cwd=sm.cwd,
+                            error=error_reason,
+                            user=user_email,
+                        )
+
+                # AST-based block_sudo check for sandbox and unrestricted modes
+                block_sudo = (
+                    (current_mode == "sandbox" and config.sandbox.block_sudo)
+                    or (current_mode == "unrestricted" and config.unrestricted.block_sudo)
+                )
+                if block_sudo:
+                    is_blocked, reason = check_sudo_blocked(command)
+                    if is_blocked:
+                        return _shell_error_response(
+                            start_time=start_time,
+                            command=command,
+                            mode=current_mode,
+                            allowed=False,
+                            workspace_id=ws.workspace_id,
+                            session_id=sm.session_id,
+                            cwd=sm.cwd,
+                            error=reason,
+                            user=user_email,
+                        )
+
+                # Execute command
+                try:
+                    res = await sm.exec_command(
+                        command,
+                        workdir=workdir,
+                        yield_time_ms=yield_time_ms,
+                        max_output_bytes=max_output_bytes,
+                        reset=reset,
+                    )
+                except RuntimeError as exc:
+                    return _shell_error_response(
+                        start_time=start_time,
+                        command=command,
+                        mode=current_mode,
+                        allowed=True,
+                        workspace_id=ws.workspace_id,
+                        session_id=sm.session_id,
+                        cwd=sm.cwd,
+                        error=str(exc),
+                        user=user_email,
+                    )
+
+                duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
+                log_audit(
+                    command=command,
+                    mode=current_mode,
+                    allowed=True,
+                    session_id=res.session_id,
+                    workspace_id=ws.workspace_id,
+                    duration_ms=duration_ms,
+                    output=res.output,
+                    exit_code=res.exit_code,
+                    cwd=res.cwd,
+                    timed_out=res.timed_out,
+                    session_reset=res.session_reset,
+                    error=None,
+                    user=user_email,
+                )
+
+                if res.session_reset:
+                    ch.reset()
+                delta = ch.get_delta_context(
+                    cwd=res.cwd,
+                    mode=current_mode,
+                    sandbox_workspace_dir=config.sandbox.workspace_dir,
+                    force=res.session_reset,
+                )
+
+                response: dict[str, Any] = {
+                    "mode": current_mode,
+                    "allowed": True,
+                    "workspace_id": ws.workspace_id,
+                    "session_id": res.session_id,
+                    "running": res.running,
+                    "exit_code": res.exit_code,
+                    "cwd": res.cwd,
+                    "output": res.output,
+                    "timed_out": res.timed_out,
+                    "session_reset": res.session_reset,
+                    "error": None,
+                }
+                response.update(delta)
+                return response
         except WorkspaceNotFoundError as exc:
-            duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
-            log_audit(
+            return _shell_error_response(
+                start_time=start_time,
                 command=command,
                 mode=current_mode,
                 allowed=False,
-                session_id=workspace_id or "",
-                duration_ms=duration_ms,
-                output="",
-                exit_code=None,
-                cwd="",
-                timed_out=False,
-                session_reset=False,
+                workspace_id=None,
+                session_id=None,
+                cwd=None,
                 error=str(exc),
                 user=user_email,
+                audit_session_id="",
             )
-            return {
-                "mode": current_mode,
-                "allowed": False,
-                "workspace_id": workspace_id,
-                "session_id": None,
-                "running": False,
-                "exit_code": None,
-                "cwd": None,
-                "output": "",
-                "timed_out": False,
-                "session_reset": False,
-                "error": str(exc),
-            }
-
-        sm = ws.shell_manager
-        ch = ws.context_harness
-
-        # Standalone reset
-        if reset and not command.strip():
-            res = await sm.exec_command("", reset=True)
-            ch.reset()
-            delta = ch.get_delta_context(
-                cwd=res.cwd,
-                mode=current_mode,
-                sandbox_workspace_dir=config.sandbox.workspace_dir,
-                force=True,
-            )
-            duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
-            log_audit(
-                command="<reset>",
-                mode=current_mode,
-                allowed=True,
-                session_id=res.session_id,
-                duration_ms=duration_ms,
-                output="",
-                exit_code=0,
-                cwd=res.cwd,
-                timed_out=False,
-                session_reset=True,
-                error=None,
-                user=user_email,
-            )
-            payload: dict[str, Any] = {
-                "mode": current_mode,
-                "allowed": True,
-                "workspace_id": ws.workspace_id,
-                "session_id": res.session_id,
-                "running": False,
-                "exit_code": 0,
-                "cwd": res.cwd,
-                "output": "",
-                "timed_out": False,
-                "session_reset": True,
-                "error": None,
-            }
-            payload.update(delta)
-            return payload
-
-        # Mode 1 (Allowlist) validation — use post-reset cwd when reset=True
-        if current_mode == "allowlist":
-            will_respawn = reset or (
-                sm.spawned_state is not None and sm.spawned_state[0] != current_mode
-            )
-            base_cwd = str(Path.home()) if will_respawn else sm.cwd
-            validation_cwd = base_cwd
-            if workdir and workdir.strip():
-                cd_cmd = f"cd -- {shlex.quote(workdir.strip())}"
-                cd_ok, cd_err = validate_mode1_command(cd_cmd, config, cwd=base_cwd)
-                if not cd_ok:
-                    duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
-                    log_audit(
-                        command=f"[workdir={workdir}] {command}",
-                        mode=current_mode,
-                        allowed=False,
-                        session_id=sm.session_id,
-                        duration_ms=duration_ms,
-                        output="",
-                        exit_code=None,
-                        cwd=sm.cwd,
-                        timed_out=False,
-                        session_reset=False,
-                        error=cd_err,
-                        user=user_email,
-                    )
-                    return {
-                        "mode": current_mode,
-                        "allowed": False,
-                        "workspace_id": ws.workspace_id,
-                        "session_id": sm.session_id,
-                        "running": False,
-                        "exit_code": None,
-                        "cwd": sm.cwd,
-                        "output": "",
-                        "timed_out": False,
-                        "session_reset": False,
-                        "error": cd_err,
-                    }
-                wd_path = Path(workdir.strip()).expanduser()
-                if not wd_path.is_absolute():
-                    wd_path = Path(base_cwd) / wd_path
-                validation_cwd = str(wd_path.resolve())
-
-            allowed, error_reason = validate_mode1_command(
-                command, config, cwd=validation_cwd
-            )
-            if not allowed:
-                duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
-                log_audit(
-                    command=command,
-                    mode=current_mode,
-                    allowed=False,
-                    session_id=sm.session_id,
-                    duration_ms=duration_ms,
-                    output="",
-                    exit_code=None,
-                    cwd=sm.cwd,
-                    timed_out=False,
-                    session_reset=False,
-                    error=error_reason,
-                    user=user_email,
-                )
-                return {
-                    "mode": current_mode,
-                    "allowed": False,
-                    "workspace_id": ws.workspace_id,
-                    "session_id": sm.session_id,
-                    "running": False,
-                    "exit_code": None,
-                    "cwd": sm.cwd,
-                    "output": "",
-                    "timed_out": False,
-                    "session_reset": False,
-                    "error": error_reason,
-                }
-
-        # AST-based block_sudo check for sandbox and unrestricted modes
-        block_sudo = (
-            (current_mode == "sandbox" and config.sandbox.block_sudo)
-            or (current_mode == "unrestricted" and config.unrestricted.block_sudo)
-        )
-        if block_sudo:
-            is_blocked, reason = check_sudo_blocked(command)
-            if is_blocked:
-                duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
-                log_audit(
-                    command=command,
-                    mode=current_mode,
-                    allowed=False,
-                    session_id=sm.session_id,
-                    duration_ms=duration_ms,
-                    output="",
-                    exit_code=None,
-                    cwd=sm.cwd,
-                    timed_out=False,
-                    session_reset=False,
-                    error=reason,
-                    user=user_email,
-                )
-                return {
-                    "mode": current_mode,
-                    "allowed": False,
-                    "workspace_id": ws.workspace_id,
-                    "session_id": sm.session_id,
-                    "running": False,
-                    "exit_code": None,
-                    "cwd": sm.cwd,
-                    "output": "",
-                    "timed_out": False,
-                    "session_reset": False,
-                    "error": reason,
-                }
-
-        # Execute command
-        try:
-            res = await sm.exec_command(
-                command,
-                workdir=workdir,
-                yield_time_ms=yield_time_ms,
-                max_output_bytes=max_output_bytes,
-                reset=reset,
-            )
-        except RuntimeError as exc:
-            duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
-            log_audit(
-                command=command,
-                mode=current_mode,
-                allowed=True,
-                session_id=sm.session_id,
-                duration_ms=duration_ms,
-                output="",
-                exit_code=None,
-                cwd=sm.cwd,
-                timed_out=False,
-                session_reset=False,
-                error=str(exc),
-                user=user_email,
-            )
-            return {
-                "mode": current_mode,
-                "allowed": True,
-                "workspace_id": ws.workspace_id,
-                "session_id": sm.session_id,
-                "running": False,
-                "exit_code": None,
-                "cwd": sm.cwd,
-                "output": "",
-                "timed_out": False,
-                "session_reset": False,
-                "error": str(exc),
-            }
-
-        duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
-        log_audit(
-            command=command,
-            mode=current_mode,
-            allowed=True,
-            session_id=res.session_id,
-            duration_ms=duration_ms,
-            output=res.output,
-            exit_code=res.exit_code,
-            cwd=res.cwd,
-            timed_out=res.timed_out,
-            session_reset=res.session_reset,
-            error=None,
-            user=user_email,
-        )
-
-        if res.session_reset:
-            ch.reset()
-        delta = ch.get_delta_context(
-            cwd=res.cwd,
-            mode=current_mode,
-            sandbox_workspace_dir=config.sandbox.workspace_dir,
-            force=res.session_reset,
-        )
-
-        response: dict[str, Any] = {
-            "mode": current_mode,
-            "allowed": True,
-            "workspace_id": ws.workspace_id,
-            "session_id": res.session_id,
-            "running": res.running,
-            "exit_code": res.exit_code,
-            "cwd": res.cwd,
-            "output": res.output,
-            "timed_out": res.timed_out,
-            "session_reset": res.session_reset,
-            "error": None,
-        }
-        response.update(delta)
-        return response
 
     @mcp.tool(
         name="write_stdin",
@@ -476,7 +561,15 @@ def create_mcp_server(
     async def write_stdin(
         session_id: Annotated[
             str,
-            Field(description="The session_id returned by a yielded exec_command call."),
+            Field(
+                description="The PTY session_id (sess_...) returned by a yielded exec_command call (not workspace_id)."
+            ),
+        ],
+        workspace_id: Annotated[
+            str,
+            Field(
+                description="Required workspace_id (ws_<8hex>) owning this PTY session."
+            ),
         ],
         chars: Annotated[
             str,
@@ -499,16 +592,6 @@ def create_mcp_server(
                 description="Optional per-call output cap in bytes (clamped to server max_output_bytes).",
             ),
         ] = None,
-        workspace_id: Annotated[
-            str | None,
-            Field(
-                default=None,
-                description=(
-                    "Your workspace_id (ws_<8hex>) returned by a prior tool call. "
-                    "Pass it back to enforce workspace isolation; if omitted, routes to the workspace owning session_id."
-                ),
-            ),
-        ] = None,
     ) -> dict[str, Any]:
         """Sends stdin or polls output on an active PTY session."""
         start_time = time.perf_counter()
@@ -520,210 +603,139 @@ def create_mcp_server(
         )
 
         try:
-            ws = wm.resolve_for_stdin(session_id, workspace_id)
-        except (WorkspaceNotFoundError, CrossWorkspaceError) as exc:
-            duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
-            log_audit(
+            with wm.use_workspace_for_stdin(session_id, workspace_id) as ws:
+                sm = ws.shell_manager
+                ch = ws.context_harness
+
+                # In Mode 1 (allowlist), only polling (chars='') or Ctrl+C (chars='\x03') is permitted
+                if current_mode == "allowlist" and chars not in ("", "\x03"):
+                    reason = (
+                        "Blocked: in allowlist mode, write_stdin only permits polling (chars='') "
+                        "or interrupt (chars='\\x03')."
+                    )
+                    return _shell_error_response(
+                        start_time=start_time,
+                        command=f"<write_stdin:{session_id}> {chars!r}",
+                        mode=current_mode,
+                        allowed=False,
+                        workspace_id=ws.workspace_id,
+                        session_id=session_id,
+                        cwd=sm.cwd,
+                        error=reason,
+                        user=user_email,
+                    )
+
+                try:
+                    res = await sm.write_stdin(
+                        session_id,
+                        chars=chars,
+                        yield_time_ms=yield_time_ms,
+                        max_output_bytes=max_output_bytes,
+                    )
+                except ModeSwitchError as exc:
+                    ch.reset()
+                    return _shell_error_response(
+                        start_time=start_time,
+                        command=f"<write_stdin:{session_id}> {chars!r}",
+                        mode=current_mode,
+                        allowed=True,
+                        workspace_id=ws.workspace_id,
+                        session_id=sm.session_id,
+                        cwd=sm.cwd,
+                        error=str(exc),
+                        user=user_email,
+                        session_reset=True,
+                    )
+                except KeyError as exc:
+                    err_msg = exc.args[0] if exc.args else str(exc)
+                    return _shell_error_response(
+                        start_time=start_time,
+                        command=f"<write_stdin:{session_id}> {chars!r}",
+                        mode=current_mode,
+                        allowed=True,
+                        workspace_id=ws.workspace_id,
+                        session_id=session_id,
+                        cwd=sm.cwd,
+                        error=err_msg,
+                        user=user_email,
+                    )
+                except (RuntimeError, ValueError) as exc:
+                    is_blocked = isinstance(exc, ValueError)
+                    return _shell_error_response(
+                        start_time=start_time,
+                        command=f"<write_stdin:{session_id}> {chars!r}",
+                        mode=current_mode,
+                        allowed=not is_blocked,
+                        workspace_id=ws.workspace_id,
+                        session_id=session_id,
+                        cwd=sm.cwd,
+                        error=str(exc),
+                        user=user_email,
+                    )
+
+                duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
+                log_audit(
+                    command=f"<write_stdin:{session_id}> {chars!r}",
+                    mode=current_mode,
+                    allowed=True,
+                    session_id=res.session_id,
+                    workspace_id=ws.workspace_id,
+                    duration_ms=duration_ms,
+                    output=res.output,
+                    exit_code=res.exit_code,
+                    cwd=res.cwd,
+                    timed_out=res.timed_out,
+                    session_reset=res.session_reset,
+                    error=None,
+                    user=user_email,
+                )
+
+                delta = ch.get_delta_context(
+                    cwd=res.cwd,
+                    mode=current_mode,
+                    sandbox_workspace_dir=config.sandbox.workspace_dir,
+                    force=res.session_reset,
+                )
+
+                response: dict[str, Any] = {
+                    "mode": current_mode,
+                    "allowed": True,
+                    "workspace_id": ws.workspace_id,
+                    "session_id": res.session_id,
+                    "running": res.running,
+                    "exit_code": res.exit_code,
+                    "cwd": res.cwd,
+                    "output": res.output,
+                    "timed_out": res.timed_out,
+                    "session_reset": res.session_reset,
+                    "error": None,
+                }
+                response.update(delta)
+                return response
+        except WorkspaceNotFoundError as exc:
+            return _shell_error_response(
+                start_time=start_time,
                 command=f"<write_stdin:{session_id}> {chars!r}",
                 mode=current_mode,
                 allowed=False,
+                workspace_id=None,
                 session_id=session_id,
-                duration_ms=duration_ms,
-                output="",
-                exit_code=None,
-                cwd="",
-                timed_out=False,
-                session_reset=False,
+                cwd=None,
                 error=str(exc),
                 user=user_email,
             )
-            return {
-                "mode": current_mode,
-                "allowed": False,
-                "workspace_id": workspace_id,
-                "session_id": session_id,
-                "running": False,
-                "exit_code": None,
-                "cwd": None,
-                "output": "",
-                "timed_out": False,
-                "session_reset": False,
-                "error": str(exc),
-            }
-        except KeyError as exc:
-            duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
-            log_audit(
-                command=f"<write_stdin:{session_id}> {chars!r}",
-                mode=current_mode,
-                allowed=True,
-                session_id=session_id,
-                duration_ms=duration_ms,
-                output="",
-                exit_code=None,
-                cwd="",
-                timed_out=False,
-                session_reset=False,
-                error=str(exc),
-                user=user_email,
-            )
-            return {
-                "mode": current_mode,
-                "allowed": True,
-                "workspace_id": workspace_id,
-                "session_id": session_id,
-                "running": False,
-                "exit_code": None,
-                "cwd": None,
-                "output": "",
-                "timed_out": False,
-                "session_reset": False,
-                "error": str(exc),
-            }
-
-        sm = ws.shell_manager
-        ch = ws.context_harness
-
-        # In Mode 1 (allowlist), only polling (chars='') or Ctrl+C (chars='\x03') is permitted
-        if current_mode == "allowlist" and chars not in ("", "\x03"):
-            reason = (
-                "Blocked: in allowlist mode, write_stdin only permits polling (chars='') "
-                "or interrupt (chars='\\x03')."
-            )
-            duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
-            log_audit(
+        except CrossWorkspaceError as exc:
+            return _shell_error_response(
+                start_time=start_time,
                 command=f"<write_stdin:{session_id}> {chars!r}",
                 mode=current_mode,
                 allowed=False,
+                workspace_id=workspace_id,
                 session_id=session_id,
-                duration_ms=duration_ms,
-                output="",
-                exit_code=None,
-                cwd=sm.cwd,
-                timed_out=False,
-                session_reset=False,
-                error=reason,
-                user=user_email,
-            )
-            return {
-                "mode": current_mode,
-                "allowed": False,
-                "workspace_id": ws.workspace_id,
-                "session_id": session_id,
-                "running": False,
-                "exit_code": None,
-                "cwd": sm.cwd,
-                "output": "",
-                "timed_out": False,
-                "session_reset": False,
-                "error": reason,
-            }
-
-        try:
-            res = await sm.write_stdin(
-                session_id,
-                chars=chars,
-                yield_time_ms=yield_time_ms,
-                max_output_bytes=max_output_bytes,
-            )
-        except ModeSwitchError as exc:
-            ch.reset()
-            duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
-            log_audit(
-                command=f"<write_stdin:{session_id}> {chars!r}",
-                mode=current_mode,
-                allowed=True,
-                session_id=sm.session_id,
-                duration_ms=duration_ms,
-                output="",
-                exit_code=None,
-                cwd=sm.cwd,
-                timed_out=False,
-                session_reset=True,
+                cwd=None,
                 error=str(exc),
                 user=user_email,
             )
-            return {
-                "mode": current_mode,
-                "allowed": True,
-                "workspace_id": ws.workspace_id,
-                "session_id": sm.session_id,
-                "running": False,
-                "exit_code": None,
-                "cwd": sm.cwd,
-                "output": "",
-                "timed_out": False,
-                "session_reset": True,
-                "error": str(exc),
-            }
-        except (KeyError, RuntimeError, ValueError) as exc:
-            is_blocked = isinstance(exc, ValueError)
-            duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
-            log_audit(
-                command=f"<write_stdin:{session_id}> {chars!r}",
-                mode=current_mode,
-                allowed=not is_blocked,
-                session_id=session_id,
-                duration_ms=duration_ms,
-                output="",
-                exit_code=None,
-                cwd=sm.cwd,
-                timed_out=False,
-                session_reset=False,
-                error=str(exc),
-                user=user_email,
-            )
-            return {
-                "mode": current_mode,
-                "allowed": not is_blocked,
-                "workspace_id": ws.workspace_id,
-                "session_id": session_id,
-                "running": False,
-                "exit_code": None,
-                "cwd": sm.cwd,
-                "output": "",
-                "timed_out": False,
-                "session_reset": False,
-                "error": str(exc),
-            }
-
-        duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
-        log_audit(
-            command=f"<write_stdin:{session_id}> {chars!r}",
-            mode=current_mode,
-            allowed=True,
-            session_id=res.session_id,
-            duration_ms=duration_ms,
-            output=res.output,
-            exit_code=res.exit_code,
-            cwd=res.cwd,
-            timed_out=res.timed_out,
-            session_reset=res.session_reset,
-            error=None,
-            user=user_email,
-        )
-
-        delta = ch.get_delta_context(
-            cwd=res.cwd,
-            mode=current_mode,
-            sandbox_workspace_dir=config.sandbox.workspace_dir,
-            force=res.session_reset,
-        )
-
-        response: dict[str, Any] = {
-            "mode": current_mode,
-            "allowed": True,
-            "workspace_id": ws.workspace_id,
-            "session_id": res.session_id,
-            "running": res.running,
-            "exit_code": res.exit_code,
-            "cwd": res.cwd,
-            "output": res.output,
-            "timed_out": res.timed_out,
-            "session_reset": res.session_reset,
-            "error": None,
-        }
-        response.update(delta)
-        return response
 
     @mcp.tool(
         name="apply_patch",
@@ -733,10 +745,12 @@ def create_mcp_server(
             "Format:\n"
             "*** Begin Patch\n"
             "*** Update File: path/to/file\n"
+            "*** Move to: path/to/new_location  (optional)\n"
             "@@ optional header\n"
             " context line\n"
             "-old line\n"
             "+new line\n"
+            "*** End of File  (optional)\n"
             "*** Add File: path/to/new_file\n"
             "+line 1\n"
             "*** Delete File: path/to/old_file\n"
@@ -759,16 +773,14 @@ def create_mcp_server(
             ),
         ],
         workspace_id: Annotated[
-            str | None,
+            str,
             Field(
-                default=None,
                 description=(
-                    "Your workspace_id (ws_<8hex>) returned by a prior tool call. "
-                    "ALWAYS pass it back so relative patch paths resolve against your workspace's cwd; "
-                    "omitting it creates a brand-new workspace in $HOME."
-                ),
+                    "Required workspace_id (ws_<8hex>) returned by create_workspace; "
+                    "relative patch paths resolve against this workspace's cwd."
+                )
             ),
-        ] = None,
+        ],
     ) -> dict[str, Any]:
         """Atomically applies a Codex-style unified patch respecting active security mode and path boundaries."""
         start_time = time.perf_counter()
@@ -780,14 +792,84 @@ def create_mcp_server(
         )
 
         try:
-            ws = wm.resolve(workspace_id)
+            with wm.use_workspace(workspace_id) as ws:
+                sm = ws.shell_manager
+
+                try:
+                    result = _apply_patch(patch, cwd=sm.cwd, config=config)
+                except (PatchError, OSError) as exc:
+                    err_msg = str(exc)
+                    blocked = err_msg.startswith("Blocked:")
+                    duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
+                    log_audit(
+                        command="<apply_patch>",
+                        mode=current_mode,
+                        allowed=not blocked,
+                        session_id=sm.session_id,
+                        workspace_id=ws.workspace_id,
+                        duration_ms=duration_ms,
+                        output="",
+                        exit_code=1 if not blocked else None,
+                        cwd=sm.cwd,
+                        timed_out=False,
+                        session_reset=False,
+                        error=err_msg,
+                        user=user_email,
+                    )
+                    return {
+                        "mode": current_mode,
+                        "allowed": not blocked,
+                        "applied": False,
+                        "workspace_id": ws.workspace_id,
+                        "cwd": sm.cwd,
+                        "added": [],
+                        "updated": [],
+                        "deleted": [],
+                        "moved": [],
+                        "error": err_msg,
+                    }
+
+                duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
+                summary_str = (
+                    f"added={result['added']} updated={result['updated']} "
+                    f"deleted={result['deleted']} moved={result['moved']}"
+                )
+                log_audit(
+                    command="<apply_patch>",
+                    mode=current_mode,
+                    allowed=True,
+                    session_id=sm.session_id,
+                    workspace_id=ws.workspace_id,
+                    duration_ms=duration_ms,
+                    output=summary_str,
+                    exit_code=0,
+                    cwd=sm.cwd,
+                    timed_out=False,
+                    session_reset=False,
+                    error=None,
+                    user=user_email,
+                )
+
+                return {
+                    "mode": current_mode,
+                    "allowed": True,
+                    "applied": True,
+                    "workspace_id": ws.workspace_id,
+                    "cwd": sm.cwd,
+                    "added": result["added"],
+                    "updated": result["updated"],
+                    "deleted": result["deleted"],
+                    "moved": result["moved"],
+                    "error": None,
+                }
         except WorkspaceNotFoundError as exc:
             duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
             log_audit(
                 command="<apply_patch>",
                 mode=current_mode,
                 allowed=False,
-                session_id=workspace_id or "",
+                session_id="",
+                workspace_id=None,
                 duration_ms=duration_ms,
                 output="",
                 exit_code=None,
@@ -801,7 +883,7 @@ def create_mcp_server(
                 "mode": current_mode,
                 "allowed": False,
                 "applied": False,
-                "workspace_id": workspace_id,
+                "workspace_id": None,
                 "cwd": None,
                 "added": [],
                 "updated": [],
@@ -810,79 +892,11 @@ def create_mcp_server(
                 "error": str(exc),
             }
 
-        sm = ws.shell_manager
-
-        try:
-            result = _apply_patch(patch, cwd=sm.cwd, config=config)
-        except (PatchError, OSError) as exc:
-            err_msg = str(exc)
-            blocked = err_msg.startswith("Blocked:")
-            duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
-            log_audit(
-                command="<apply_patch>",
-                mode=current_mode,
-                allowed=not blocked,
-                session_id=sm.session_id,
-                duration_ms=duration_ms,
-                output="",
-                exit_code=1 if not blocked else None,
-                cwd=sm.cwd,
-                timed_out=False,
-                session_reset=False,
-                error=err_msg,
-                user=user_email,
-            )
-            return {
-                "mode": current_mode,
-                "allowed": not blocked,
-                "applied": False,
-                "workspace_id": ws.workspace_id,
-                "cwd": sm.cwd,
-                "added": [],
-                "updated": [],
-                "deleted": [],
-                "moved": [],
-                "error": err_msg,
-            }
-
-        duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
-        summary_str = (
-            f"added={result['added']} updated={result['updated']} "
-            f"deleted={result['deleted']} moved={result['moved']}"
-        )
-        log_audit(
-            command="<apply_patch>",
-            mode=current_mode,
-            allowed=True,
-            session_id=sm.session_id,
-            duration_ms=duration_ms,
-            output=summary_str,
-            exit_code=0,
-            cwd=sm.cwd,
-            timed_out=False,
-            session_reset=False,
-            error=None,
-            user=user_email,
-        )
-
-        return {
-            "mode": current_mode,
-            "allowed": True,
-            "applied": True,
-            "workspace_id": ws.workspace_id,
-            "cwd": sm.cwd,
-            "added": result["added"],
-            "updated": result["updated"],
-            "deleted": result["deleted"],
-            "moved": result["moved"],
-            "error": None,
-        }
-
     @mcp.tool(
         name="load_skill",
         description=(
             "Loads the full SKILL.md instructions for a named skill from the available_skills catalog. "
-            "Deduplicated per session by (skill_name, sha256): repeat calls for an unchanged skill return a compact "
+            "Deduplicated per workspace by (skill_name, sha256): repeat calls for an unchanged skill return a compact "
             "'already_loaded' note unless force=True is passed."
         ),
         annotations={
@@ -898,26 +912,21 @@ def create_mcp_server(
             str,
             Field(description="Exact skill name from the available_skills catalog."),
         ],
+        workspace_id: Annotated[
+            str,
+            Field(
+                description="Required workspace_id (ws_<8hex>) returned by create_workspace."
+            ),
+        ],
         force: Annotated[
             bool,
             Field(
                 default=False,
-                description="If True, forces returning the full SKILL.md body even if already loaded in this session.",
+                description="If True, forces returning the full SKILL.md body even if already loaded in this workspace.",
             ),
         ] = False,
-        workspace_id: Annotated[
-            str | None,
-            Field(
-                default=None,
-                description=(
-                    "Your workspace_id (ws_<8hex>) returned by a prior tool call. "
-                    "ALWAYS pass it back to scope skill deduplication and repo skill discovery to your workspace; "
-                    "omitting it creates a brand-new workspace."
-                ),
-            ),
-        ] = None,
     ) -> dict[str, Any]:
-        """Lazily loads a skill's full SKILL.md body with SHA-256 session deduplication."""
+        """Lazily loads a skill's full SKILL.md body with SHA-256 workspace deduplication."""
         start_time = time.perf_counter()
 
         config, _ = cm.get_config()
@@ -927,14 +936,42 @@ def create_mcp_server(
         )
 
         try:
-            ws = wm.resolve(workspace_id)
+            with wm.use_workspace(workspace_id) as ws:
+                sm = ws.shell_manager
+                ch = ws.context_harness
+
+                result = ch.load_skill(
+                    name,
+                    cwd=sm.cwd,
+                    mode=current_mode,
+                    sandbox_workspace_dir=config.sandbox.workspace_dir,
+                    force=force,
+                )
+                duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
+                log_audit(
+                    command=f"<load_skill:{name} force={force}>",
+                    mode=current_mode,
+                    allowed=True,
+                    session_id=sm.session_id,
+                    workspace_id=ws.workspace_id,
+                    duration_ms=duration_ms,
+                    output=result.get("status", ""),
+                    exit_code=0 if result.get("status") in ("loaded", "already_loaded") else 1,
+                    cwd=sm.cwd,
+                    timed_out=False,
+                    session_reset=False,
+                    error=result.get("error"),
+                    user=user_email,
+                )
+                return {**result, "workspace_id": ws.workspace_id}
         except WorkspaceNotFoundError as exc:
             duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
             log_audit(
                 command=f"<load_skill:{name} force={force}>",
                 mode=current_mode,
                 allowed=False,
-                session_id=workspace_id or "",
+                session_id="",
+                workspace_id=None,
                 duration_ms=duration_ms,
                 output="error",
                 exit_code=1,
@@ -947,36 +984,9 @@ def create_mcp_server(
             return {
                 "status": "error",
                 "name": name,
-                "workspace_id": workspace_id,
+                "workspace_id": None,
                 "error": str(exc),
             }
-
-        sm = ws.shell_manager
-        ch = ws.context_harness
-
-        result = ch.load_skill(
-            name,
-            cwd=sm.cwd,
-            mode=current_mode,
-            sandbox_workspace_dir=config.sandbox.workspace_dir,
-            force=force,
-        )
-        duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
-        log_audit(
-            command=f"<load_skill:{name} force={force}>",
-            mode=current_mode,
-            allowed=True,
-            session_id=sm.session_id,
-            duration_ms=duration_ms,
-            output=result.get("status", ""),
-            exit_code=0 if result.get("status") in ("loaded", "already_loaded") else 1,
-            cwd=sm.cwd,
-            timed_out=False,
-            session_reset=False,
-            error=result.get("error"),
-            user=user_email,
-        )
-        return {**result, "workspace_id": ws.workspace_id}
 
     return mcp
 

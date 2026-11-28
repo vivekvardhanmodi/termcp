@@ -281,6 +281,14 @@ class ContextHarness:
     _loaded_skills: dict[str, str] = field(default_factory=dict, init=False)
     _catalog_by_name: dict[str, SkillEntry] = field(default_factory=dict, init=False)
 
+    def clone(self) -> ContextHarness:
+        """Creates an independent ContextHarness copying this template's directory configuration."""
+        return ContextHarness(
+            global_agents_dir=self.global_agents_dir,
+            extra_global_rule_files=list(self.extra_global_rule_files),
+            extra_global_skill_dirs=list(self.extra_global_skill_dirs),
+        )
+
     def reset(self) -> None:
         """Clears session-level hashes and loaded skill deduplication state."""
         self._last_rules_hash = None
@@ -542,7 +550,7 @@ class ContextHarness:
                 "status": "already_loaded",
                 "sha256": digest,
                 "note": (
-                    f"Skill '{entry.name}' is unchanged and already loaded in this session. "
+                    f"Skill '{entry.name}' is unchanged and already loaded in this workspace. "
                     "Pass force=True to reload full instructions."
                 ),
             }

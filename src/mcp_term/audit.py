@@ -27,6 +27,7 @@ def log_audit(
     mode: str,
     allowed: bool,
     session_id: str = "sess_unknown",
+    workspace_id: str | None = None,
     duration_ms: float | None = None,
     output: str = "",
     exit_code: int | None = None,
@@ -52,6 +53,7 @@ def log_audit(
 
     record: dict[str, Any] = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
+        "workspace_id": workspace_id,
         "session_id": session_id,
         "command": command,
         "mode": mode,

@@ -2,13 +2,24 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import logging
+import os
+from pathlib import Path
 import secrets
 import time
-from typing import Callable
+from typing import Callable, Iterator
 
-from mcp_term.config import ConfigManager
+from mcp_term.config import (
+    Config,
+    ConfigManager,
+    DEFAULT_CONFIG_DIR,
+    DEFAULT_DATA_DIR,
+    get_config_path,
+    get_data_dir,
+    get_secrets_path,
+)
 from mcp_term.context import ContextHarness
 from mcp_term.shell import StatefulShellManager
 
@@ -23,11 +34,179 @@ class WorkspaceError(Exception):
 
 
 class WorkspaceNotFoundError(WorkspaceError):
-    """Raised when a caller passes an unknown or expired workspace_id."""
+    """Raised when a caller passes an unknown, expired, or empty workspace_id."""
 
 
 class CrossWorkspaceError(WorkspaceError):
     """Raised when a caller attempts to access a PTY session belonging to another workspace."""
+
+
+class WorkspaceCapacityError(WorkspaceError):
+    """Raised when all workspace slots are busy in-flight and none can be evicted."""
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _protected_host_dirs() -> list[Path]:
+    return list(
+        {
+            DEFAULT_CONFIG_DIR.resolve(),
+            DEFAULT_DATA_DIR.resolve(),
+            get_config_path().parent.resolve(),
+            get_secrets_path().parent.resolve(),
+            get_data_dir().resolve(),
+        }
+    )
+
+
+def _is_protected_host_path(candidate: Path) -> bool:
+    resolved = candidate.resolve()
+    return any(_is_within(resolved, protected) for protected in _protected_host_dirs())
+
+
+def validate_workspace_path(
+    raw_path: str, config: Config
+) -> tuple[bool, str | None, str | None]:
+    """Validates and normalizes a workspace path for create_workspace().
+
+    Returns (allowed, normalized_cwd_or_None, error_message_or_None).
+    """
+    cleaned = raw_path.strip() if isinstance(raw_path, str) else ""
+    if not cleaned:
+        return (
+            False,
+            None,
+            "Invalid empty workspace path. Provide an absolute directory path (or '/workspace' in sandbox mode).",
+        )
+
+    if config.mode == "sandbox":
+        ws_root = Path(config.sandbox.workspace_dir).expanduser().resolve()
+        if cleaned == "/workspace" or cleaned.startswith("/workspace/"):
+            rel = "" if cleaned == "/workspace" else cleaned[len("/workspace/") :]
+            raw_candidate = ws_root / rel if rel else ws_root
+            lexical = Path(os.path.normpath(str(raw_candidate)))
+            if not _is_within(lexical, ws_root):
+                return (
+                    False,
+                    None,
+                    f"Blocked: path '{cleaned}' escapes sandbox workspace '/workspace'.",
+                )
+            if lexical == ws_root:
+                if _is_protected_host_path(ws_root):
+                    return (
+                        False,
+                        None,
+                        "Blocked: sandbox workspace points to a protected mcp-term directory.",
+                    )
+                ws_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+                return True, "/workspace", None
+            if not lexical.exists():
+                return (
+                    False,
+                    None,
+                    f"Directory does not exist inside sandbox: '{cleaned}'.",
+                )
+            if not lexical.is_dir():
+                return False, None, f"Path is not a directory: '{cleaned}'."
+            resolved = lexical.resolve()
+            if not _is_within(resolved, ws_root):
+                return (
+                    False,
+                    None,
+                    f"Blocked: path '{cleaned}' escapes sandbox workspace '/workspace'.",
+                )
+            if _is_protected_host_path(resolved):
+                return (
+                    False,
+                    None,
+                    f"Blocked: access to mcp-term configuration or data directory '{cleaned}' is forbidden.",
+                )
+            rel_posix = resolved.relative_to(ws_root).as_posix()
+            return True, "/workspace" if rel_posix == "." else f"/workspace/{rel_posix}", None
+
+        if not (cleaned.startswith("/") or cleaned == "~" or cleaned.startswith("~/")):
+            return (
+                False,
+                None,
+                "Invalid relative workspace path. In sandbox mode, provide '/workspace' or an absolute path inside the sandbox directory.",
+            )
+
+        lexical = Path(os.path.normpath(str(Path(cleaned).expanduser())))
+        if not _is_within(lexical, ws_root):
+            return (
+                False,
+                None,
+                f"Blocked: path '{cleaned}' is outside sandbox workspace. In sandbox mode, provide '/workspace' or a path inside '{ws_root}'.",
+            )
+        if lexical == ws_root:
+            if _is_protected_host_path(ws_root):
+                return (
+                    False,
+                    None,
+                    "Blocked: sandbox workspace points to a protected mcp-term directory.",
+                )
+            ws_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            return True, "/workspace", None
+        if not lexical.exists():
+            return False, None, f"Directory does not exist: '{cleaned}'."
+        if not lexical.is_dir():
+            return False, None, f"Path is not a directory: '{cleaned}'."
+        resolved = lexical.resolve()
+        if not _is_within(resolved, ws_root):
+            return (
+                False,
+                None,
+                f"Blocked: path '{cleaned}' escapes sandbox workspace '{ws_root}'.",
+            )
+        if _is_protected_host_path(resolved):
+            return (
+                False,
+                None,
+                f"Blocked: access to mcp-term configuration or data directory '{cleaned}' is forbidden.",
+            )
+        rel_posix = resolved.relative_to(ws_root).as_posix()
+        return True, "/workspace" if rel_posix == "." else f"/workspace/{rel_posix}", None
+
+    # Mode 1 (allowlist) & Mode 3 (unrestricted)
+    if not (cleaned.startswith("/") or cleaned == "~" or cleaned.startswith("~/")):
+        return (
+            False,
+            None,
+            "Invalid relative workspace path. Provide an absolute directory path (e.g. '/home/user/project').",
+        )
+
+    expanded = Path(cleaned).expanduser()
+    if not expanded.exists():
+        return False, None, f"Directory does not exist: '{cleaned}'."
+    if not expanded.is_dir():
+        return False, None, f"Path is not a directory: '{cleaned}'."
+
+    resolved = expanded.resolve()
+    if _is_protected_host_path(resolved):
+        return (
+            False,
+            None,
+            f"Blocked: access to mcp-term configuration or data directory '{cleaned}' is forbidden.",
+        )
+
+    if config.mode == "allowlist" and config.allowlist.allowed_roots:
+        canonical_roots = [
+            Path(r).expanduser().resolve() for r in config.allowlist.allowed_roots
+        ]
+        if not any(_is_within(resolved, root) for root in canonical_roots):
+            return (
+                False,
+                None,
+                f"Blocked: Directory boundary violation: '{cleaned}' is outside allowed_roots.",
+            )
+
+    return True, str(resolved), None
 
 
 @dataclass
@@ -35,37 +214,39 @@ class Workspace:
     """Isolated runtime state for a single client conversation/tab."""
 
     workspace_id: str
+    root_path: str
     shell_manager: StatefulShellManager
     context_harness: ContextHarness
     last_used: float
-    pinned: bool = False
+    in_flight: int = 0
 
     def has_running_sessions(self) -> bool:
-        return any(sess.running for sess in self.shell_manager.sessions.values())
+        return self.shell_manager.has_running_sessions()
 
     def close(self) -> None:
         try:
             self.shell_manager.close()
         except Exception:
-            logger.exception("Error closing shell_manager for workspace %s", self.workspace_id)
+            logger.exception(
+                "Error closing shell_manager for workspace %s", self.workspace_id
+            )
 
 
 class WorkspaceManager:
     """Manages isolated (StatefulShellManager, ContextHarness) pairs keyed by workspace_id.
 
     Supports:
-    - Always minting a fresh workspace (`ws_<8hex>`) when `workspace_id` is omitted.
-    - Fail-safe rejection of unknown, expired, or empty explicit `workspace_id`s.
-    - PTY `session_id` lookup and cross-workspace write blocking for `write_stdin`.
+    - Explicit workspace creation via create_workspace(initial_cwd) (no default workspace).
+    - Fail-safe rejection of missing, unknown, expired, or empty workspace_id values.
+    - Cross-workspace PTY write blocking for write_stdin.
+    - In-flight call protection against premature TTL reaping or cap eviction.
     - Idle TTL reaping, max workspace cap with oldest-idle eviction, and clean shutdown.
-    - Pinned default workspace when an explicit `shell_manager` is supplied (test compatibility).
     """
 
     def __init__(
         self,
         config_manager: ConfigManager,
         *,
-        default_shell_manager: StatefulShellManager | None = None,
         default_context_harness: ContextHarness | None = None,
         idle_ttl_seconds: float = DEFAULT_IDLE_TTL_SECONDS,
         max_workspaces: int = MAX_WORKSPACES,
@@ -76,22 +257,7 @@ class WorkspaceManager:
         self.idle_ttl_seconds = idle_ttl_seconds
         self.max_workspaces = max(1, max_workspaces)
         self._clock = clock
-
         self._workspaces: dict[str, Workspace] = {}
-        self._default_workspace_id: str | None = None
-
-        if default_shell_manager is not None:
-            ws_id = self._generate_id()
-            ch = default_context_harness or ContextHarness()
-            ws = Workspace(
-                workspace_id=ws_id,
-                shell_manager=default_shell_manager,
-                context_harness=ch,
-                last_used=self._clock(),
-                pinned=True,
-            )
-            self._workspaces[ws_id] = ws
-            self._default_workspace_id = ws_id
 
     def _generate_id(self) -> str:
         while True:
@@ -102,11 +268,7 @@ class WorkspaceManager:
     def _clone_context_harness(self) -> ContextHarness:
         if self._context_template is None:
             return ContextHarness()
-        return ContextHarness(
-            global_agents_dir=self._context_template.global_agents_dir,
-            extra_global_rule_files=list(self._context_template.extra_global_rule_files),
-            extra_global_skill_dirs=list(self._context_template.extra_global_skill_dirs),
-        )
+        return self._context_template.clone()
 
     def _remove_workspace(self, workspace_id: str) -> None:
         ws = self._workspaces.pop(workspace_id, None)
@@ -115,12 +277,14 @@ class WorkspaceManager:
         ws.close()
 
     def reap_expired(self) -> list[str]:
-        """Evicts and closes workspaces that have been idle longer than idle_ttl_seconds."""
+        """Evicts and closes idle workspaces that have exceeded idle_ttl_seconds."""
         now = self._clock()
         expired_ids = [
             wid
             for wid, ws in self._workspaces.items()
-            if not ws.pinned and (now - ws.last_used) > self.idle_ttl_seconds
+            if ws.in_flight == 0
+            and not ws.has_running_sessions()
+            and (now - ws.last_used) > self.idle_ttl_seconds
         ]
         for wid in expired_ids:
             logger.info("Reaping expired workspace %s", wid)
@@ -132,99 +296,106 @@ class WorkspaceManager:
             return
         self.reap_expired()
         while len(self._workspaces) >= self.max_workspaces:
-            candidates = [ws for ws in self._workspaces.values() if not ws.pinned]
-            if not candidates:
-                break
-            # Prefer evicting oldest idle workspace without active running PTYs
-            idle_candidates = [ws for ws in candidates if not ws.has_running_sessions()]
-            pool = idle_candidates or candidates
+            non_inflight = [
+                ws for ws in self._workspaces.values() if ws.in_flight == 0
+            ]
+            if not non_inflight:
+                raise WorkspaceCapacityError(
+                    f"Maximum workspaces ({self.max_workspaces}) reached and all are currently busy."
+                )
+            idle_candidates = [
+                ws for ws in non_inflight if not ws.has_running_sessions()
+            ]
+            pool = idle_candidates or non_inflight
             victim = min(pool, key=lambda ws: ws.last_used)
-            logger.info("Evicting oldest workspace %s (cap=%d)", victim.workspace_id, self.max_workspaces)
+            logger.info(
+                "Evicting oldest workspace %s (cap=%d)",
+                victim.workspace_id,
+                self.max_workspaces,
+            )
             self._remove_workspace(victim.workspace_id)
 
-    def _mint_workspace(self) -> Workspace:
+    def create_workspace(self, initial_cwd: str) -> Workspace:
+        """Creates and registers a new isolated workspace anchored at initial_cwd."""
+        self.reap_expired()
         self._evict_if_full()
         ws_id = self._generate_id()
         ws = Workspace(
             workspace_id=ws_id,
-            shell_manager=StatefulShellManager(config_manager=self._config_manager),
+            root_path=initial_cwd,
+            shell_manager=StatefulShellManager(
+                config_manager=self._config_manager,
+                initial_cwd=initial_cwd,
+            ),
             context_harness=self._clone_context_harness(),
             last_used=self._clock(),
-            pinned=False,
         )
         self._workspaces[ws_id] = ws
         return ws
 
-    def _get_explicit_workspace(self, workspace_id: str, now: float) -> Workspace:
+    def _get_explicit_workspace(self, workspace_id: str) -> Workspace:
         cleaned_id = workspace_id.strip() if isinstance(workspace_id, str) else ""
         if not cleaned_id:
             raise WorkspaceNotFoundError(
-                "Invalid empty workspace_id. Omit workspace_id to start a fresh workspace."
+                "Invalid empty workspace_id. Call create_workspace(path=...) first to create a workspace."
             )
         ws = self._workspaces.get(cleaned_id)
         if ws is None:
             raise WorkspaceNotFoundError(
                 f"Unknown or expired workspace_id '{cleaned_id}'. "
-                "Omit workspace_id to start a fresh workspace."
+                "Call create_workspace(path=...) to create a new workspace."
             )
-        ws.last_used = now
         return ws
-
-    def resolve(self, workspace_id: str | None = None) -> Workspace:
-        """Resolves an explicit workspace_id or mints a fresh workspace when omitted.
-
-        Raises WorkspaceNotFoundError if an explicit workspace_id is empty, unknown, or expired.
-        """
-        self.reap_expired()
-        now = self._clock()
-        if workspace_id is not None:
-            return self._get_explicit_workspace(workspace_id, now)
-
-        # workspace_id omitted: reuse pinned default if present (test compatibility)
-        if self._default_workspace_id and self._default_workspace_id in self._workspaces:
-            ws = self._workspaces[self._default_workspace_id]
-            ws.last_used = now
-            return ws
-
-        return self._mint_workspace()
 
     def find_workspace_by_pty_session(self, session_id: str) -> Workspace | None:
         """Finds the active workspace that currently owns a PTY session_id."""
         for ws in self._workspaces.values():
-            if session_id in ws.shell_manager.sessions:
+            if ws.shell_manager.has_session(session_id):
                 return ws
         return None
 
-    def resolve_for_stdin(
-        self,
-        session_id: str,
-        workspace_id: str | None = None,
-    ) -> Workspace:
-        """Resolves the owning workspace for write_stdin, blocking cross-workspace writes."""
+    def resolve(self, workspace_id: str) -> Workspace:
+        """Resolves a required explicit workspace_id, raising WorkspaceNotFoundError if invalid."""
         self.reap_expired()
-        now = self._clock()
+        ws = self._get_explicit_workspace(workspace_id)
+        ws.last_used = self._clock()
+        return ws
+
+    def resolve_for_stdin(self, session_id: str, workspace_id: str) -> Workspace:
+        """Resolves a required workspace_id for write_stdin, blocking cross-workspace writes."""
+        self.reap_expired()
+        ws = self._get_explicit_workspace(workspace_id)
         owner_ws = self.find_workspace_by_pty_session(session_id)
+        if owner_ws is not None and owner_ws.workspace_id != ws.workspace_id:
+            raise CrossWorkspaceError(
+                f"Blocked: PTY session '{session_id}' does not belong to workspace '{ws.workspace_id}'."
+            )
+        ws.last_used = self._clock()
+        return ws
 
-        if workspace_id is not None:
-            ws = self._get_explicit_workspace(workspace_id, now)
-            if owner_ws is not None and owner_ws.workspace_id != ws.workspace_id:
-                raise CrossWorkspaceError(
-                    f"Blocked: PTY session '{session_id}' does not belong to workspace '{ws.workspace_id}'."
-                )
-            return ws
+    @contextmanager
+    def use_workspace(self, workspace_id: str) -> Iterator[Workspace]:
+        """Resolves workspace_id and guards it as in-flight for the duration of a tool call."""
+        ws = self.resolve(workspace_id)
+        ws.in_flight += 1
+        try:
+            yield ws
+        finally:
+            ws.in_flight = max(0, ws.in_flight - 1)
+            ws.last_used = self._clock()
 
-        # workspace_id omitted: route directly to the PTY session's owning workspace
-        if owner_ws is not None:
-            owner_ws.last_used = now
-            return owner_ws
-
-        # PTY session_id not found in any active workspace; avoid minting a zombie workspace
-        if self._default_workspace_id and self._default_workspace_id in self._workspaces:
-            ws = self._workspaces[self._default_workspace_id]
-            ws.last_used = now
-            return ws
-
-        raise KeyError(f"Unknown or closed session_id '{session_id}'.")
+    @contextmanager
+    def use_workspace_for_stdin(
+        self, session_id: str, workspace_id: str
+    ) -> Iterator[Workspace]:
+        """Resolves workspace_id for write_stdin and guards it as in-flight for the duration."""
+        ws = self.resolve_for_stdin(session_id, workspace_id)
+        ws.in_flight += 1
+        try:
+            yield ws
+        finally:
+            ws.in_flight = max(0, ws.in_flight - 1)
+            ws.last_used = self._clock()
 
     @property
     def workspace_ids(self) -> list[str]:
