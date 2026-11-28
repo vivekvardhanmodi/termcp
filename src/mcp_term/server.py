@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import logging
 from pathlib import Path
 import shlex
@@ -11,7 +12,7 @@ from typing import Annotated, Any, Sequence
 
 from fastmcp import FastMCP
 from fastmcp.server.auth import AuthProvider
-from fastmcp.server.dependencies import get_access_token
+from fastmcp.server.dependencies import get_access_token, get_http_headers
 from pydantic import Field
 
 from mcp_term.audit import log_audit
@@ -21,6 +22,7 @@ from mcp_term.context import ContextHarness
 from mcp_term.patch import PatchError, apply_patch as _apply_patch
 from mcp_term.policy import check_sudo_blocked, validate_mode1_command
 from mcp_term.shell import ModeSwitchError, StatefulShellManager
+from mcp_term.workspace import CrossWorkspaceError, WorkspaceManager, WorkspaceNotFoundError
 
 logger = logging.getLogger("mcp_term.server")
 
@@ -33,7 +35,23 @@ Operating Contract:
 3. Unified Shell Execution: Use `exec_command` to run commands in a persistent PTY (cd and env vars persist across completed calls). If a command does not finish within `yield_time_ms` (default 15000ms), it stays alive and returns `running: true` + `session_id` + partial output instead of killing it. Use `write_stdin(session_id, chars="", yield_time_ms=15000)` to poll remaining output or send input (e.g. `\\n` or `\\x03` for Ctrl+C). Use `max_output_bytes` to cap verbose logs per call.
 4. Atomic File Edits: Use `apply_patch` with unified patch format (`*** Begin Patch` / `*** Update File:` / `*** Add File:` / `*** Delete File:` / `*** End Patch`) for multi-line file edits instead of fragile bash heredocs or sed. Keep using `exec_command` (`rg`, `nl -ba`, `sed -n`, `git`) for reading and searching files.
 5. Session Reset: Pass `reset=True` to `exec_command` to terminate all active PTY sessions, reset shell state, and re-emit project rules/skills.
+6. Multi-Workspace Isolation: Every tool response returns a `workspace_id` (`ws_<8hex>`). Omit `workspace_id` on your first call to create an isolated workspace, then pass the returned `workspace_id` on subsequent `exec_command`, `write_stdin`, `apply_patch`, and `load_skill` calls to keep your shell `cwd`, env vars, and skill cache isolated across clients and reconnects.
 """.strip()
+
+
+def _get_mcp_session_id() -> str | None:
+    """Extracts the real HTTP mcp-session-id header when inside a Streamable HTTP request."""
+    try:
+        headers = get_http_headers(include_all=True)
+    except Exception:
+        return None
+    if not headers:
+        return None
+    for key, val in headers.items():
+        if key.lower() == "mcp-session-id":
+            cleaned = val.strip()
+            return cleaned or None
+    return None
 
 
 def _verify_request_token(
@@ -83,12 +101,29 @@ def create_mcp_server(
     shell_manager: StatefulShellManager | None = None,
     allowed_email: str | Sequence[str] | None = None,
     context_harness: ContextHarness | None = None,
+    workspace_manager: WorkspaceManager | None = None,
 ) -> FastMCP:
     """Factory function creating the FastMCP server instance and registering the 4 v2 tools."""
-    mcp = FastMCP("mcp-term", instructions=SERVER_INSTRUCTIONS, auth=auth_provider)
     cm = config_manager or ConfigManager()
-    sm = shell_manager or StatefulShellManager(config_manager=cm)
-    ch = context_harness or ContextHarness()
+    wm = workspace_manager or WorkspaceManager(
+        config_manager=cm,
+        default_shell_manager=shell_manager,
+        default_context_harness=context_harness,
+    )
+
+    @asynccontextmanager
+    async def _lifespan(_server: FastMCP):
+        try:
+            yield
+        finally:
+            wm.close_all()
+
+    mcp = FastMCP(
+        "mcp-term",
+        instructions=SERVER_INSTRUCTIONS,
+        auth=auth_provider,
+        lifespan=_lifespan,
+    )
 
     auth_required = auth_provider is not None
     configured_allowed_emails = parse_allowed_emails(allowed_email)
@@ -145,6 +180,16 @@ def create_mcp_server(
                 description="If True, terminates all active PTY sessions, spawns a fresh shell, and clears context hashes.",
             ),
         ] = False,
+        workspace_id: Annotated[
+            str | None,
+            Field(
+                default=None,
+                description=(
+                    "Optional workspace_id (ws_<8hex>) returned by a prior tool call. "
+                    "Omit on your first call to create an isolated workspace; pass it back on subsequent calls."
+                ),
+            ),
+        ] = None,
     ) -> dict[str, Any]:
         """Executes a stateful command in the persistent PTY with non-blocking yield and delta context injection."""
         start_time = time.perf_counter()
@@ -154,6 +199,41 @@ def create_mcp_server(
         user_email = _verify_request_token(
             config, configured_allowed_emails, auth_required=auth_required
         )
+
+        try:
+            ws = wm.resolve(workspace_id, mcp_session_id=_get_mcp_session_id())
+        except WorkspaceNotFoundError as exc:
+            duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
+            log_audit(
+                command=command,
+                mode=current_mode,
+                allowed=False,
+                session_id=workspace_id or "",
+                duration_ms=duration_ms,
+                output="",
+                exit_code=None,
+                cwd="",
+                timed_out=False,
+                session_reset=False,
+                error=str(exc),
+                user=user_email,
+            )
+            return {
+                "mode": current_mode,
+                "allowed": False,
+                "workspace_id": workspace_id,
+                "session_id": None,
+                "running": False,
+                "exit_code": None,
+                "cwd": None,
+                "output": "",
+                "timed_out": False,
+                "session_reset": False,
+                "error": str(exc),
+            }
+
+        sm = ws.shell_manager
+        ch = ws.context_harness
 
         # Standalone reset
         if reset and not command.strip():
@@ -183,6 +263,7 @@ def create_mcp_server(
             payload: dict[str, Any] = {
                 "mode": current_mode,
                 "allowed": True,
+                "workspace_id": ws.workspace_id,
                 "session_id": res.session_id,
                 "running": False,
                 "exit_code": 0,
@@ -224,6 +305,7 @@ def create_mcp_server(
                     return {
                         "mode": current_mode,
                         "allowed": False,
+                        "workspace_id": ws.workspace_id,
                         "session_id": sm.session_id,
                         "running": False,
                         "exit_code": None,
@@ -260,6 +342,7 @@ def create_mcp_server(
                 return {
                     "mode": current_mode,
                     "allowed": False,
+                    "workspace_id": ws.workspace_id,
                     "session_id": sm.session_id,
                     "running": False,
                     "exit_code": None,
@@ -296,6 +379,7 @@ def create_mcp_server(
                 return {
                     "mode": current_mode,
                     "allowed": False,
+                    "workspace_id": ws.workspace_id,
                     "session_id": sm.session_id,
                     "running": False,
                     "exit_code": None,
@@ -334,6 +418,7 @@ def create_mcp_server(
             return {
                 "mode": current_mode,
                 "allowed": True,
+                "workspace_id": ws.workspace_id,
                 "session_id": sm.session_id,
                 "running": False,
                 "exit_code": None,
@@ -360,6 +445,8 @@ def create_mcp_server(
             user=user_email,
         )
 
+        if res.session_reset:
+            ch.reset()
         delta = ch.get_delta_context(
             cwd=res.cwd,
             mode=current_mode,
@@ -370,6 +457,7 @@ def create_mcp_server(
         response: dict[str, Any] = {
             "mode": current_mode,
             "allowed": True,
+            "workspace_id": ws.workspace_id,
             "session_id": res.session_id,
             "running": res.running,
             "exit_code": res.exit_code,
@@ -422,6 +510,16 @@ def create_mcp_server(
                 description="Optional per-call output cap in bytes (clamped to server max_output_bytes).",
             ),
         ] = None,
+        workspace_id: Annotated[
+            str | None,
+            Field(
+                default=None,
+                description=(
+                    "Optional workspace_id (ws_<8hex>). If omitted, routes automatically to the workspace "
+                    "owning session_id; if provided, must match the owning workspace."
+                ),
+            ),
+        ] = None,
     ) -> dict[str, Any]:
         """Sends stdin or polls output on an active PTY session."""
         start_time = time.perf_counter()
@@ -431,6 +529,74 @@ def create_mcp_server(
         user_email = _verify_request_token(
             config, configured_allowed_emails, auth_required=auth_required
         )
+
+        try:
+            ws = wm.resolve_for_stdin(
+                session_id,
+                workspace_id,
+                mcp_session_id=_get_mcp_session_id(),
+            )
+        except (WorkspaceNotFoundError, CrossWorkspaceError) as exc:
+            duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
+            log_audit(
+                command=f"<write_stdin:{session_id}> {chars!r}",
+                mode=current_mode,
+                allowed=False,
+                session_id=session_id,
+                duration_ms=duration_ms,
+                output="",
+                exit_code=None,
+                cwd="",
+                timed_out=False,
+                session_reset=False,
+                error=str(exc),
+                user=user_email,
+            )
+            return {
+                "mode": current_mode,
+                "allowed": False,
+                "workspace_id": workspace_id,
+                "session_id": session_id,
+                "running": False,
+                "exit_code": None,
+                "cwd": None,
+                "output": "",
+                "timed_out": False,
+                "session_reset": False,
+                "error": str(exc),
+            }
+        except KeyError as exc:
+            duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
+            log_audit(
+                command=f"<write_stdin:{session_id}> {chars!r}",
+                mode=current_mode,
+                allowed=True,
+                session_id=session_id,
+                duration_ms=duration_ms,
+                output="",
+                exit_code=None,
+                cwd="",
+                timed_out=False,
+                session_reset=False,
+                error=str(exc),
+                user=user_email,
+            )
+            return {
+                "mode": current_mode,
+                "allowed": True,
+                "workspace_id": workspace_id,
+                "session_id": session_id,
+                "running": False,
+                "exit_code": None,
+                "cwd": None,
+                "output": "",
+                "timed_out": False,
+                "session_reset": False,
+                "error": str(exc),
+            }
+
+        sm = ws.shell_manager
+        ch = ws.context_harness
 
         # In Mode 1 (allowlist), only polling (chars='') or Ctrl+C (chars='\x03') is permitted
         if current_mode == "allowlist" and chars not in ("", "\x03"):
@@ -456,6 +622,7 @@ def create_mcp_server(
             return {
                 "mode": current_mode,
                 "allowed": False,
+                "workspace_id": ws.workspace_id,
                 "session_id": session_id,
                 "running": False,
                 "exit_code": None,
@@ -493,6 +660,7 @@ def create_mcp_server(
             return {
                 "mode": current_mode,
                 "allowed": True,
+                "workspace_id": ws.workspace_id,
                 "session_id": sm.session_id,
                 "running": False,
                 "exit_code": None,
@@ -522,6 +690,7 @@ def create_mcp_server(
             return {
                 "mode": current_mode,
                 "allowed": not is_blocked,
+                "workspace_id": ws.workspace_id,
                 "session_id": session_id,
                 "running": False,
                 "exit_code": None,
@@ -558,6 +727,7 @@ def create_mcp_server(
         response: dict[str, Any] = {
             "mode": current_mode,
             "allowed": True,
+            "workspace_id": ws.workspace_id,
             "session_id": res.session_id,
             "running": res.running,
             "exit_code": res.exit_code,
@@ -603,6 +773,16 @@ def create_mcp_server(
                 description="Unified patch string wrapped in '*** Begin Patch' and '*** End Patch'."
             ),
         ],
+        workspace_id: Annotated[
+            str | None,
+            Field(
+                default=None,
+                description=(
+                    "Optional workspace_id (ws_<8hex>) returned by a prior tool call. "
+                    "Pass it back so relative patch paths resolve against your workspace's cwd."
+                ),
+            ),
+        ] = None,
     ) -> dict[str, Any]:
         """Atomically applies a Codex-style unified patch respecting active security mode and path boundaries."""
         start_time = time.perf_counter()
@@ -612,6 +792,39 @@ def create_mcp_server(
         user_email = _verify_request_token(
             config, configured_allowed_emails, auth_required=auth_required
         )
+
+        try:
+            ws = wm.resolve(workspace_id, mcp_session_id=_get_mcp_session_id())
+        except WorkspaceNotFoundError as exc:
+            duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
+            log_audit(
+                command="<apply_patch>",
+                mode=current_mode,
+                allowed=False,
+                session_id=workspace_id or "",
+                duration_ms=duration_ms,
+                output="",
+                exit_code=None,
+                cwd="",
+                timed_out=False,
+                session_reset=False,
+                error=str(exc),
+                user=user_email,
+            )
+            return {
+                "mode": current_mode,
+                "allowed": False,
+                "applied": False,
+                "workspace_id": workspace_id,
+                "cwd": None,
+                "added": [],
+                "updated": [],
+                "deleted": [],
+                "moved": [],
+                "error": str(exc),
+            }
+
+        sm = ws.shell_manager
 
         try:
             result = _apply_patch(patch, cwd=sm.cwd, config=config)
@@ -637,6 +850,7 @@ def create_mcp_server(
                 "mode": current_mode,
                 "allowed": not blocked,
                 "applied": False,
+                "workspace_id": ws.workspace_id,
                 "cwd": sm.cwd,
                 "added": [],
                 "updated": [],
@@ -669,6 +883,7 @@ def create_mcp_server(
             "mode": current_mode,
             "allowed": True,
             "applied": True,
+            "workspace_id": ws.workspace_id,
             "cwd": sm.cwd,
             "added": result["added"],
             "updated": result["updated"],
@@ -704,6 +919,16 @@ def create_mcp_server(
                 description="If True, forces returning the full SKILL.md body even if already loaded in this session.",
             ),
         ] = False,
+        workspace_id: Annotated[
+            str | None,
+            Field(
+                default=None,
+                description=(
+                    "Optional workspace_id (ws_<8hex>) returned by a prior tool call. "
+                    "Scopes skill deduplication and repo skill discovery to your workspace."
+                ),
+            ),
+        ] = None,
     ) -> dict[str, Any]:
         """Lazily loads a skill's full SKILL.md body with SHA-256 session deduplication."""
         start_time = time.perf_counter()
@@ -713,6 +938,34 @@ def create_mcp_server(
         user_email = _verify_request_token(
             config, configured_allowed_emails, auth_required=auth_required
         )
+
+        try:
+            ws = wm.resolve(workspace_id, mcp_session_id=_get_mcp_session_id())
+        except WorkspaceNotFoundError as exc:
+            duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
+            log_audit(
+                command=f"<load_skill:{name} force={force}>",
+                mode=current_mode,
+                allowed=False,
+                session_id=workspace_id or "",
+                duration_ms=duration_ms,
+                output="error",
+                exit_code=1,
+                cwd="",
+                timed_out=False,
+                session_reset=False,
+                error=str(exc),
+                user=user_email,
+            )
+            return {
+                "status": "error",
+                "name": name,
+                "workspace_id": workspace_id,
+                "error": str(exc),
+            }
+
+        sm = ws.shell_manager
+        ch = ws.context_harness
 
         result = ch.load_skill(
             name,
@@ -736,7 +989,7 @@ def create_mcp_server(
             error=result.get("error"),
             user=user_email,
         )
-        return result
+        return {**result, "workspace_id": ws.workspace_id}
 
     return mcp
 

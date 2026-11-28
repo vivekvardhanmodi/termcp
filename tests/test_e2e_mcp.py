@@ -12,6 +12,7 @@ from mcp_term.config import Config, ConfigManager, save_config
 from mcp_term.context import ContextHarness
 from mcp_term.server import create_http_app, create_mcp_server
 from mcp_term.shell import StatefulShellManager
+from mcp_term.workspace import WorkspaceManager
 
 
 @pytest.fixture
@@ -649,3 +650,322 @@ async def test_final_review_quote_concat_env_s_and_benign_wrappers(test_environm
             "write_stdin",
             {"session_id": d_y["session_id"], "chars": "\x03", "yield_time_ms": 1500},
         )
+
+
+@pytest.mark.asyncio
+async def test_multi_workspace_isolation_cwd_skills_rules_reset_and_stdin(test_environment):
+    """Verifies separate cwd, relative apply_patch, load_skill dedup, project_rules deltas,
+    scoped reset=True, and write_stdin routing + cross-workspace blocking."""
+    config_file = test_environment["config_file"]
+    cm = test_environment["config_manager"]
+    ch = test_environment["context_harness"]
+    tmp_path = test_environment["tmp_path"]
+
+    cfg = cm.get_config()[0]
+    cfg.mode = "unrestricted"
+    save_config(cfg, config_file)
+
+    dir_a = tmp_path / "repo_a"
+    dir_b = tmp_path / "repo_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    (dir_a / "AGENTS.md").write_text("# Repo A Rules\nAlways use alpha.\n", encoding="utf-8")
+    (dir_b / "AGENTS.md").write_text("# Repo B Rules\nAlways use beta.\n", encoding="utf-8")
+
+    wm = WorkspaceManager(config_manager=cm, default_context_harness=ch)
+    mcp = create_mcp_server(
+        auth_provider=None,
+        config_manager=cm,
+        allowed_email="owner@example.com",
+        workspace_manager=wm,
+    )
+
+    try:
+        # 1. Lazy mint two isolated workspaces in different directories
+        r_a1 = await mcp.call_tool(
+            "exec_command",
+            {"command": "export WS_TAG=alpha && pwd", "workdir": str(dir_a)},
+        )
+        d_a1 = getattr(r_a1, "structured_content", None) or r_a1
+        ws_a = d_a1["workspace_id"]
+        assert ws_a.startswith("ws_") and len(ws_a) == 11
+        assert d_a1["cwd"] == str(dir_a.resolve())
+        assert any("Always use alpha." in r["content"] for r in d_a1.get("project_rules", []))
+
+        r_b1 = await mcp.call_tool(
+            "exec_command",
+            {"command": "export WS_TAG=beta && pwd", "workdir": str(dir_a)},
+        )
+        d_b1 = getattr(r_b1, "structured_content", None) or r_b1
+        ws_b = d_b1["workspace_id"]
+        assert ws_b.startswith("ws_") and ws_b != ws_a
+        # Workspace B entering the same repo still receives Repo A's project_rules independently
+        assert any("Always use alpha." in r["content"] for r in d_b1.get("project_rules", []))
+
+        # Move Workspace B to dir_b; verify Workspace A's cwd & rules don't thrash
+        r_b2 = await mcp.call_tool(
+            "exec_command",
+            {"command": "pwd", "workdir": str(dir_b), "workspace_id": ws_b},
+        )
+        d_b2 = getattr(r_b2, "structured_content", None) or r_b2
+        assert d_b2["workspace_id"] == ws_b
+        assert d_b2["cwd"] == str(dir_b.resolve())
+        assert any("Always use beta." in r["content"] for r in d_b2.get("project_rules", []))
+
+        r_a2 = await mcp.call_tool(
+            "exec_command",
+            {"command": "echo $WS_TAG && pwd", "workspace_id": ws_a},
+        )
+        d_a2 = getattr(r_a2, "structured_content", None) or r_a2
+        assert d_a2["workspace_id"] == ws_a
+        assert d_a2["cwd"] == str(dir_a.resolve())
+        assert "alpha" in d_a2["output"]
+        assert "project_rules" not in d_a2  # unchanged for Workspace A
+
+        # Relative apply_patch resolves against Workspace A's cwd, not Workspace B's
+        patch_a = "*** Begin Patch\n*** Add File: note.txt\n+from A\n*** End Patch"
+        r_pa = await mcp.call_tool("apply_patch", {"patch": patch_a, "workspace_id": ws_a})
+        d_pa = getattr(r_pa, "structured_content", None) or r_pa
+        assert d_pa["applied"] is True
+        assert d_pa["workspace_id"] == ws_a
+        assert (dir_a / "note.txt").read_text(encoding="utf-8").strip() == "from A"
+        assert not (dir_b / "note.txt").exists()
+
+        # 2. Independent load_skill deduplication per workspace
+        r_sa1 = await mcp.call_tool("load_skill", {"name": "demo-skill", "workspace_id": ws_a})
+        d_sa1 = getattr(r_sa1, "structured_content", None) or r_sa1
+        assert d_sa1["status"] == "loaded"
+        assert d_sa1["workspace_id"] == ws_a
+
+        r_sa2 = await mcp.call_tool("load_skill", {"name": "demo-skill", "workspace_id": ws_a})
+        d_sa2 = getattr(r_sa2, "structured_content", None) or r_sa2
+        assert d_sa2["status"] == "already_loaded"
+
+        r_sb1 = await mcp.call_tool("load_skill", {"name": "demo-skill", "workspace_id": ws_b})
+        d_sb1 = getattr(r_sb1, "structured_content", None) or r_sb1
+        assert d_sb1["status"] == "loaded"
+        assert d_sb1["workspace_id"] == ws_b
+
+        # 3. Scoped reset=True only resets Workspace A, leaving Workspace B's env and cwd intact
+        r_reset = await mcp.call_tool(
+            "exec_command",
+            {"command": "", "reset": True, "workspace_id": ws_a},
+        )
+        d_reset = getattr(r_reset, "structured_content", None) or r_reset
+        assert d_reset["session_reset"] is True
+        assert d_reset["workspace_id"] == ws_a
+
+        r_a3 = await mcp.call_tool(
+            "exec_command",
+            {"command": "echo TAG=${WS_TAG:-empty}", "workspace_id": ws_a},
+        )
+        d_a3 = getattr(r_a3, "structured_content", None) or r_a3
+        assert "TAG=empty" in d_a3["output"]
+
+        r_b3 = await mcp.call_tool(
+            "exec_command",
+            {"command": "echo TAG=${WS_TAG:-empty}", "workspace_id": ws_b},
+        )
+        d_b3 = getattr(r_b3, "structured_content", None) or r_b3
+        assert "TAG=beta" in d_b3["output"]
+        assert d_b3["cwd"] == str(dir_b.resolve())
+
+        # 4. write_stdin routing by session_id & cross-workspace blocking
+        r_int = await mcp.call_tool(
+            "exec_command",
+            {
+                "command": "python3 -u -c \"val = input('PROMPT:'); print('GOT:' + val)\"",
+                "yield_time_ms": 500,
+                "workspace_id": ws_a,
+            },
+        )
+        d_int = getattr(r_int, "structured_content", None) or r_int
+        assert d_int["running"] is True
+        pty_sess_a = d_int["session_id"]
+
+        # Mismatched workspace_id must be refused
+        r_cross = await mcp.call_tool(
+            "write_stdin",
+            {
+                "session_id": pty_sess_a,
+                "chars": "hijack\n",
+                "yield_time_ms": 500,
+                "workspace_id": ws_b,
+            },
+        )
+        d_cross = getattr(r_cross, "structured_content", None) or r_cross
+        assert d_cross["allowed"] is False
+        assert "does not belong to workspace" in d_cross["error"]
+
+        # Omitted workspace_id routes directly to owning workspace A
+        r_ok = await mcp.call_tool(
+            "write_stdin",
+            {
+                "session_id": pty_sess_a,
+                "chars": "hello_ws\n",
+                "yield_time_ms": 3000,
+            },
+        )
+        d_ok = getattr(r_ok, "structured_content", None) or r_ok
+        assert d_ok["allowed"] is True
+        assert d_ok["running"] is False
+        assert d_ok["workspace_id"] == ws_a
+        assert "GOT:hello_ws" in d_ok["output"]
+    finally:
+        wm.close_all()
+
+
+@pytest.mark.asyncio
+async def test_workspace_expiry_eviction_and_unknown_rejection(test_environment):
+    """Verifies fail-safe rejection of unknown/expired workspace_id and oldest-idle eviction cap."""
+    config_file = test_environment["config_file"]
+    cm = test_environment["config_manager"]
+    ch = test_environment["context_harness"]
+
+    cfg = cm.get_config()[0]
+    cfg.mode = "unrestricted"
+    save_config(cfg, config_file)
+
+    now = [1000.0]
+    wm = WorkspaceManager(
+        config_manager=cm,
+        default_context_harness=ch,
+        idle_ttl_seconds=60.0,
+        max_workspaces=2,
+        clock=lambda: now[0],
+    )
+    mcp = create_mcp_server(
+        auth_provider=None,
+        config_manager=cm,
+        allowed_email="owner@example.com",
+        workspace_manager=wm,
+    )
+
+    try:
+        # Unknown workspace_id is rejected across all 4 tools without spawning a shell
+        r_unk_exec = await mcp.call_tool(
+            "exec_command", {"command": "pwd", "workspace_id": "ws_deadbeef"}
+        )
+        d_unk_exec = getattr(r_unk_exec, "structured_content", None) or r_unk_exec
+        assert d_unk_exec["allowed"] is False
+        assert "Unknown or expired workspace_id" in d_unk_exec["error"]
+
+        r_unk_patch = await mcp.call_tool(
+            "apply_patch",
+            {"patch": "*** Begin Patch\n*** End Patch", "workspace_id": "ws_deadbeef"},
+        )
+        d_unk_patch = getattr(r_unk_patch, "structured_content", None) or r_unk_patch
+        assert d_unk_patch["allowed"] is False
+        assert d_unk_patch["applied"] is False
+
+        r_unk_skill = await mcp.call_tool(
+            "load_skill", {"name": "demo-skill", "workspace_id": "ws_deadbeef"}
+        )
+        d_unk_skill = getattr(r_unk_skill, "structured_content", None) or r_unk_skill
+        assert d_unk_skill["status"] == "error"
+
+        r_unk_stdin = await mcp.call_tool(
+            "write_stdin", {"session_id": "sess_nope", "workspace_id": "ws_deadbeef"}
+        )
+        d_unk_stdin = getattr(r_unk_stdin, "structured_content", None) or r_unk_stdin
+        assert d_unk_stdin["allowed"] is False
+
+        # Mint 2 workspaces (cap=2), then mint a 3rd -> oldest idle (ws_1) is evicted
+        d1 = (await mcp.call_tool("exec_command", {"command": "echo 1"})).structured_content
+        ws_1 = d1["workspace_id"]
+        now[0] += 10.0
+        d2 = (await mcp.call_tool("exec_command", {"command": "echo 2"})).structured_content
+        ws_2 = d2["workspace_id"]
+        now[0] += 10.0
+        d3 = (await mcp.call_tool("exec_command", {"command": "echo 3"})).structured_content
+        ws_3 = d3["workspace_id"]
+
+        assert ws_1 not in wm.workspace_ids
+        assert ws_2 in wm.workspace_ids and ws_3 in wm.workspace_ids
+
+        r_evicted = await mcp.call_tool(
+            "exec_command", {"command": "pwd", "workspace_id": ws_1}
+        )
+        d_evicted = getattr(r_evicted, "structured_content", None) or r_evicted
+        assert d_evicted["allowed"] is False
+        assert "Unknown or expired workspace_id" in d_evicted["error"]
+
+        # Advance clock past TTL (60s) -> ws_2 and ws_3 expire and are rejected
+        now[0] += 61.0
+        r_exp = await mcp.call_tool(
+            "exec_command", {"command": "pwd", "workspace_id": ws_2}
+        )
+        d_exp = getattr(r_exp, "structured_content", None) or r_exp
+        assert d_exp["allowed"] is False
+        assert "Unknown or expired workspace_id" in d_exp["error"]
+        assert wm.workspace_ids == []
+    finally:
+        wm.close_all()
+
+
+@pytest.mark.asyncio
+async def test_mcp_session_id_header_fallback_and_rebind(test_environment, monkeypatch):
+    """Verifies hybrid fallback keyed strictly off the HTTP mcp-session-id header and sticky rebind."""
+    import mcp_term.server as server_mod
+
+    config_file = test_environment["config_file"]
+    cm = test_environment["config_manager"]
+    ch = test_environment["context_harness"]
+    tmp_path = test_environment["tmp_path"]
+
+    cfg = cm.get_config()[0]
+    cfg.mode = "unrestricted"
+    save_config(cfg, config_file)
+
+    dir_a = tmp_path / "sess_dir_a"
+    dir_a.mkdir()
+
+    current_headers: dict[str, str] = {}
+    monkeypatch.setattr(
+        server_mod,
+        "get_http_headers",
+        lambda include_all=False: dict(current_headers),
+    )
+
+    wm = WorkspaceManager(config_manager=cm, default_context_harness=ch)
+    mcp = create_mcp_server(
+        auth_provider=None,
+        config_manager=cm,
+        allowed_email="owner@example.com",
+        workspace_manager=wm,
+    )
+
+    try:
+        # Client 1 connects with mcp-session-id: http-1 and omits workspace_id
+        current_headers["mcp-session-id"] = "http-1"
+        d1 = (
+            await mcp.call_tool("exec_command", {"command": "pwd", "workdir": str(dir_a)})
+        ).structured_content
+        ws_1 = d1["workspace_id"]
+        assert d1["cwd"] == str(dir_a.resolve())
+
+        # Client 1 forgets workspace_id on turn 2 -> quietly reuses ws_1
+        d2 = (await mcp.call_tool("exec_command", {"command": "pwd"})).structured_content
+        assert d2["workspace_id"] == ws_1
+        assert d2["cwd"] == str(dir_a.resolve())
+
+        # Client 2 connects with mcp-session-id: http-2 -> gets a distinct workspace
+        current_headers["mcp-session-id"] = "http-2"
+        d3 = (await mcp.call_tool("exec_command", {"command": "pwd"})).structured_content
+        ws_2 = d3["workspace_id"]
+        assert ws_2 != ws_1
+
+        # Client 1 reconnects with a new HTTP mcp-session-id: http-3 and passes ws_1 -> rebinds http-3 -> ws_1
+        current_headers["mcp-session-id"] = "http-3"
+        d4 = (
+            await mcp.call_tool("exec_command", {"command": "pwd", "workspace_id": ws_1})
+        ).structured_content
+        assert d4["workspace_id"] == ws_1
+        assert d4["cwd"] == str(dir_a.resolve())
+
+        # Client 1 omits workspace_id again on http-3 -> stays bound to ws_1
+        d5 = (await mcp.call_tool("exec_command", {"command": "pwd"})).structured_content
+        assert d5["workspace_id"] == ws_1
+        assert d5["cwd"] == str(dir_a.resolve())
+    finally:
+        wm.close_all()
