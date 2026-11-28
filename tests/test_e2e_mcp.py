@@ -50,6 +50,7 @@ def test_environment(tmp_path: Path):
         global_agents_dir=global_agents,
         extra_global_rule_files=[],
         extra_global_skill_dirs=[],
+        gemini_dir=None,
     )
 
     storage_path = tmp_path / "oauth"
@@ -616,6 +617,7 @@ async def test_diff_review_hardening_regressions(test_environment):
         global_agents_dir=tmp_path / "empty_global",
         extra_global_rule_files=[],
         extra_global_skill_dirs=[],
+        gemini_dir=None,
     )
     delta = fifo_ch.get_delta_context(
         cwd="/workspace", mode="sandbox", sandbox_workspace_dir=str(ws_fifo)
@@ -1362,5 +1364,108 @@ async def test_create_workspace_validation_modes_sandbox_and_inflight(
         assert ws_active_id not in reaped
         assert ws_active_id in wm.workspace_ids
         wm._workspaces[ws_active_id].in_flight = 0
+    finally:
+        wm.close_all()
+
+
+@pytest.mark.asyncio
+async def test_gemini_rules_plugins_and_disable_model_invocation_e2e(test_environment):
+    cm = test_environment["config_manager"]
+    tmp_path = test_environment["tmp_path"]
+
+    global_agents = tmp_path / "isolated_agents"
+    manual_skill = global_agents / "skills" / "manual-deploy"
+    manual_skill.mkdir(parents=True)
+    (manual_skill / "SKILL.md").write_text(
+        "---\nname: manual-deploy\ndescription: Manual deploy\ndisable-model-invocation: true\n---\nDeploy steps.\n",
+        encoding="utf-8",
+    )
+
+    gemini_dir = tmp_path / "gemini_dir"
+    (gemini_dir / "config" / "plugins" / "active-plugin" / "rules").mkdir(parents=True)
+    (gemini_dir / "GEMINI.md").write_text("Gemini global rule", encoding="utf-8")
+    (
+        gemini_dir / "config" / "plugins" / "active-plugin" / "rules" / "plugin-only.md"
+    ).write_text("Ignored plugin rule", encoding="utf-8")
+
+    active_skill = gemini_dir / "config" / "plugins" / "active-plugin" / "skills" / "plugin-active"
+    active_skill.mkdir(parents=True)
+    (active_skill / "SKILL.md").write_text(
+        "---\nname: plugin-active\ndescription: Active plugin skill\n---\nActive skill body.\n",
+        encoding="utf-8",
+    )
+
+    off_skill = gemini_dir / "config" / "plugins" / "off-plugin" / "skills" / "plugin-off"
+    off_skill.mkdir(parents=True)
+    (off_skill / "SKILL.md").write_text(
+        "---\nname: plugin-off\ndescription: Disabled plugin skill\n---\nDisabled skill body.\n",
+        encoding="utf-8",
+    )
+    (gemini_dir / "config" / "config.json").write_text(
+        '{"plugins": {"off-plugin": {"enabled": false}}}',
+        encoding="utf-8",
+    )
+
+    ch = ContextHarness(
+        global_agents_dir=global_agents,
+        extra_global_rule_files=[],
+        extra_global_skill_dirs=[],
+        gemini_dir=gemini_dir,
+    )
+    wm = WorkspaceManager(config_manager=cm, default_context_harness=ch)
+    mcp = create_mcp_server(
+        auth_provider=None,
+        config_manager=cm,
+        allowed_email="owner@example.com",
+        workspace_manager=wm,
+    )
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    try:
+        ws = await _create_ws(mcp, proj)
+        ws_id = ws["workspace_id"]
+
+        assert [r["content"] for r in ws["project_rules"]] == ["Gemini global rule"]
+        assert [s["name"] for s in ws["available_skills"]] == ["plugin-active"]
+
+        manual_res = _unwrap(
+            await mcp.call_tool(
+                "load_skill", {"name": "manual-deploy", "workspace_id": ws_id}
+            )
+        )
+        assert manual_res["status"] == "loaded"
+        assert "Deploy steps." in manual_res["content"]
+
+        manual_dup = _unwrap(
+            await mcp.call_tool(
+                "load_skill", {"name": "manual-deploy", "workspace_id": ws_id}
+            )
+        )
+        assert manual_dup["status"] == "already_loaded"
+
+        manual_force = _unwrap(
+            await mcp.call_tool(
+                "load_skill",
+                {"name": "manual-deploy", "workspace_id": ws_id, "force": True},
+            )
+        )
+        assert manual_force["status"] == "loaded"
+
+        off_res = _unwrap(
+            await mcp.call_tool(
+                "load_skill", {"name": "plugin-off", "workspace_id": ws_id}
+            )
+        )
+        assert off_res["status"] == "loaded"
+        assert "Disabled skill body." in off_res["content"]
+
+        not_found = _unwrap(
+            await mcp.call_tool(
+                "load_skill", {"name": "unknown-skill", "workspace_id": ws_id}
+            )
+        )
+        assert not_found["status"] == "not_found"
+        assert not_found["available_skill_names"] == ["plugin-active"]
     finally:
         wm.close_all()

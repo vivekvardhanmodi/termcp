@@ -25,12 +25,20 @@ def _is_within(path: Path, root: Path) -> bool:
 
 
 @dataclass(frozen=True)
+class SkillMetadata:
+    name: str
+    description: str
+    disable_model_invocation: bool = False
+
+
+@dataclass(frozen=True)
 class SkillEntry:
     name: str
     description: str
     path: Path
     source: str  # "repo" | "global"
     root_boundary: Path  # Trusted root that path must remain contained within
+    model_invocable: bool = True
 
     def to_catalog_dict(self) -> dict[str, str]:
         return {
@@ -39,11 +47,11 @@ class SkillEntry:
         }
 
 
-def parse_skill_frontmatter(text: str, fallback_name: str) -> tuple[str, str]:
-    """Parses YAML frontmatter (name, description) from SKILL.md without external YAML deps."""
+def parse_skill_frontmatter(text: str, fallback_name: str) -> SkillMetadata:
+    """Parses YAML frontmatter (name, description, disable-model-invocation) from SKILL.md."""
     lines = text.splitlines()
     if not lines or lines[0].rstrip() != "---":
-        return fallback_name, ""
+        return SkillMetadata(name=fallback_name, description="")
 
     end_idx = None
     for i in range(1, len(lines)):
@@ -52,16 +60,20 @@ def parse_skill_frontmatter(text: str, fallback_name: str) -> tuple[str, str]:
             end_idx = i
             break
     if end_idx is None:
-        return fallback_name, ""
+        return SkillMetadata(name=fallback_name, description="")
 
     fm_lines = lines[1:end_idx]
     name = fallback_name
     description = ""
+    disable_model_invocation = False
 
     i = 0
     while i < len(fm_lines):
         line = fm_lines[i]
-        m = re.match(r"^(name|description)\s*:\s*(.*)$", line)
+        m = re.match(
+            r"^(name|description|disable-model-invocation|disable_model_invocation)\s*:\s*(.*)$",
+            line,
+        )
         if m:
             key, val = m.group(1), m.group(2).strip()
             if val in ("|", ">", "|-", ">-", "|+", ">+"):
@@ -79,6 +91,8 @@ def parse_skill_frontmatter(text: str, fallback_name: str) -> tuple[str, str]:
                     name = parsed
                 elif key == "description":
                     description = parsed
+                elif key in ("disable-model-invocation", "disable_model_invocation"):
+                    disable_model_invocation = parsed.lower() in ("true", "yes")
                 continue
             else:
                 if len(val) >= 2 and (
@@ -90,9 +104,15 @@ def parse_skill_frontmatter(text: str, fallback_name: str) -> tuple[str, str]:
                     name = val
                 elif key == "description":
                     description = val
+                elif key in ("disable-model-invocation", "disable_model_invocation"):
+                    disable_model_invocation = val.strip().lower() in ("true", "yes")
         i += 1
 
-    return name.strip() or fallback_name, description.strip()
+    return SkillMetadata(
+        name=name.strip() or fallback_name,
+        description=description.strip(),
+        disable_model_invocation=disable_model_invocation,
+    )
 
 
 def find_git_root(directory: Path, boundary: Path | None = None) -> Path | None:
@@ -205,6 +225,7 @@ def _scan_skill_dir(
     source: str,
     *,
     boundary: Path,
+    plugin_enabled: bool = True,
 ) -> list[SkillEntry]:
     entries: list[SkillEntry] = []
     try:
@@ -239,19 +260,44 @@ def _scan_skill_dir(
         )
         if raw is None:
             continue
-        name, description = parse_skill_frontmatter(
+        meta = parse_skill_frontmatter(
             raw.decode("utf-8", errors="replace"), fallback_name=child.name
         )
         entries.append(
             SkillEntry(
-                name=name,
-                description=description,
+                name=meta.name,
+                description=meta.description,
                 path=resolved_skill,
                 source=source,
                 root_boundary=resolved_boundary,
+                model_invocable=plugin_enabled and (not meta.disable_model_invocation),
             )
         )
     return entries
+
+
+def _read_disabled_gemini_plugins(gemini_dir: Path) -> set[str]:
+    """Reads disabled Gemini plugin names from config/config.json, defaulting to empty set on errors."""
+    config_path = gemini_dir / "config" / "config.json"
+    raw, exceeded = _read_regular_bounded(
+        config_path, max_bytes=MAX_SKILL_FILE_BYTES, boundary=gemini_dir
+    )
+    if raw is None or exceeded:
+        return set()
+    try:
+        data = json.loads(raw.decode("utf-8", errors="replace"))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    plugins = data.get("plugins")
+    if not isinstance(plugins, dict):
+        return set()
+    disabled: set[str] = set()
+    for name, cfg in plugins.items():
+        if isinstance(name, str) and isinstance(cfg, dict) and cfg.get("enabled") is False:
+            disabled.add(name)
+    return disabled
 
 
 def _sha256_str(data: str) -> str:
@@ -273,6 +319,7 @@ class ContextHarness:
             Path.home() / ".codex" / "skills",
         ]
     )
+    gemini_dir: Path | None = field(default_factory=lambda: Path.home() / ".gemini")
 
     _last_rules_hash: str | None = field(default=None, init=False)
     _last_skills_hash: str | None = field(default=None, init=False)
@@ -287,6 +334,7 @@ class ContextHarness:
             global_agents_dir=self.global_agents_dir,
             extra_global_rule_files=list(self.extra_global_rule_files),
             extra_global_skill_dirs=list(self.extra_global_skill_dirs),
+            gemini_dir=self.gemini_dir,
         )
 
     def reset(self) -> None:
@@ -328,13 +376,20 @@ class ContextHarness:
                 try:
                     rel = path.relative_to(self.global_agents_dir.resolve())
                     return f"~/.agents/{rel.as_posix()}"
-                except ValueError:
-                    return f"global:{path.name}"
+                except (ValueError, OSError):
+                    pass
+                if self.gemini_dir is not None:
+                    try:
+                        rel = path.relative_to(self.gemini_dir.resolve())
+                        return f"~/.gemini/{rel.as_posix()}"
+                    except (ValueError, OSError):
+                        pass
+                return f"global:{path.name}"
             if boundary is not None:
                 try:
                     rel = path.relative_to(boundary.resolve())
                     return f"/workspace/{rel.as_posix()}"
-                except ValueError:
+                except (ValueError, OSError):
                     return f"/workspace/{path.name}"
         return str(path)
 
@@ -368,6 +423,8 @@ class ContextHarness:
         if global_rules_dir.is_dir():
             for md in sorted(global_rules_dir.glob("*.md")):
                 _add_file("global", md, global_root)
+        if self.gemini_dir is not None:
+            _add_file("global", self.gemini_dir / "GEMINI.md", self.gemini_dir)
 
         git_root = find_git_root(host_cwd, boundary=boundary) if host_cwd else None
         git_branch = read_git_branch(git_root, boundary=boundary)
@@ -423,6 +480,46 @@ class ContextHarness:
             for entry in _scan_skill_dir(extra_dir, "global", boundary=extra_dir):
                 catalog.setdefault(entry.name, entry)
 
+        if self.gemini_dir is not None:
+            disabled_plugins = _read_disabled_gemini_plugins(self.gemini_dir)
+            plugins_dir = self.gemini_dir / "config" / "plugins"
+            try:
+                plugin_children = (
+                    sorted(plugins_dir.iterdir(), key=lambda p: p.name)
+                    if plugins_dir.is_dir()
+                    else []
+                )
+            except OSError:
+                plugin_children = []
+
+            enabled_plugin_entries: list[SkillEntry] = []
+            disabled_plugin_entries: list[SkillEntry] = []
+            for plugin_dir in plugin_children:
+                if plugin_dir.name.startswith("."):
+                    continue
+                try:
+                    resolved_plugin = plugin_dir.resolve()
+                    if not resolved_plugin.is_dir():
+                        continue
+                except OSError:
+                    continue
+                plugin_enabled = plugin_dir.name not in disabled_plugins
+                entries = _scan_skill_dir(
+                    resolved_plugin / "skills",
+                    "global",
+                    boundary=resolved_plugin,
+                    plugin_enabled=plugin_enabled,
+                )
+                if plugin_enabled:
+                    enabled_plugin_entries.extend(entries)
+                else:
+                    disabled_plugin_entries.extend(entries)
+
+            for entry in enabled_plugin_entries:
+                catalog.setdefault(entry.name, entry)
+            for entry in disabled_plugin_entries:
+                catalog.setdefault(entry.name, entry)
+
         git_root = find_git_root(host_cwd, boundary=boundary) if host_cwd else None
         repo_roots: list[Path] = []
         if git_root is not None:
@@ -448,6 +545,7 @@ class ContextHarness:
                     "source": e.source,
                 }
                 for e in ordered
+                if e.model_invocable
             ],
             sort_keys=True,
         )
@@ -483,7 +581,9 @@ class ContextHarness:
         if skills_hash != self._last_skills_hash:
             self._last_skills_hash = skills_hash
             skill_list = [
-                catalog[k].to_catalog_dict() for k in sorted(catalog.keys())
+                catalog[k].to_catalog_dict()
+                for k in sorted(catalog.keys())
+                if catalog[k].model_invocable
             ]
             if skill_list or self._had_skills:
                 delta["available_skills"] = skill_list
@@ -517,7 +617,9 @@ class ContextHarness:
                 "name": name,
                 "status": "not_found",
                 "error": f"Skill '{name}' not found in available skills.",
-                "available_skill_names": sorted(catalog.keys()),
+                "available_skill_names": sorted(
+                    k for k, v in catalog.items() if v.model_invocable
+                ),
             }
 
         raw, exceeded = _read_regular_bounded(

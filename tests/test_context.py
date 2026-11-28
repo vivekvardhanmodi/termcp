@@ -2,7 +2,12 @@
 
 from pathlib import Path
 
-from mcp_term.context import ContextHarness, MAX_SKILL_FILE_BYTES, parse_skill_frontmatter
+from mcp_term.context import (
+    ContextHarness,
+    MAX_SKILL_FILE_BYTES,
+    SkillMetadata,
+    parse_skill_frontmatter,
+)
 
 
 def test_parse_skill_frontmatter_and_block_scalar_dashes():
@@ -16,9 +21,24 @@ description: |
 # Body
 Hello world
 """
-    name, desc = parse_skill_frontmatter(text, fallback_name="dir-name")
-    assert name == "my-skill"
-    assert "Line one" in desc and "Line two" in desc
+    meta = parse_skill_frontmatter(text, fallback_name="dir-name")
+    assert meta == SkillMetadata(
+        name="my-skill",
+        description="Line one --- Line two",
+        disable_model_invocation=False,
+    )
+
+    for raw_flag, expected in [
+        ("disable-model-invocation: true", True),
+        ('disable-model-invocation: "TRUE"', True),
+        ("disable-model-invocation: 'Yes'", True),
+        ("disable_model_invocation: yes", True),
+        ("disable-model-invocation: false", False),
+        ("disable-model-invocation: no", False),
+    ]:
+        fm = f"---\nname: s\ndescription: d\n{raw_flag}\n---\nbody\n"
+        parsed = parse_skill_frontmatter(fm, fallback_name="fallback")
+        assert parsed.disable_model_invocation is expected
 
 
 def test_delta_rules_and_skills_emitted_once_then_on_change_and_clear(tmp_path: Path):
@@ -44,6 +64,7 @@ def test_delta_rules_and_skills_emitted_once_then_on_change_and_clear(tmp_path: 
         global_agents_dir=global_agents,
         extra_global_rule_files=[],
         extra_global_skill_dirs=[],
+        gemini_dir=None,
     )
 
     # First call in repo/src emits project_rules, available_skills, and git_branch
@@ -78,6 +99,7 @@ def test_delta_rules_and_skills_emitted_once_then_on_change_and_clear(tmp_path: 
         global_agents_dir=tmp_path / "empty_global",
         extra_global_rule_files=[],
         extra_global_skill_dirs=[],
+        gemini_dir=None,
     )
     e1 = empty_ch.get_delta_context(cwd=str(repo), mode="unrestricted")
     assert len(e1["project_rules"]) == 1
@@ -108,6 +130,7 @@ def test_load_skill_deduplication_force_and_size_ceiling(tmp_path: Path):
         global_agents_dir=global_agents,
         extra_global_rule_files=[],
         extra_global_skill_dirs=[],
+        gemini_dir=None,
     )
 
     r1 = ch.load_skill("debugging", cwd=str(tmp_path), mode="unrestricted")
@@ -171,6 +194,7 @@ def test_sandbox_allows_global_rules_skills_but_blocks_workspace_symlink_escapes
         global_agents_dir=global_agents,
         extra_global_rule_files=[],
         extra_global_skill_dirs=[],
+        gemini_dir=None,
     )
     delta = ch.get_delta_context(
         cwd="/workspace",
@@ -207,3 +231,203 @@ def test_sandbox_allows_global_rules_skills_but_blocks_workspace_symlink_escapes
         sandbox_workspace_dir=str(ws),
     )
     assert evil_res["status"] == "not_found"
+
+
+def test_disable_model_invocation_hidden_from_catalog_and_hash_but_loadable(tmp_path: Path):
+    global_agents = tmp_path / "global_agents"
+    visible = global_agents / "skills" / "visible-skill"
+    visible.mkdir(parents=True)
+    (visible / "SKILL.md").write_text(
+        "---\nname: visible-skill\ndescription: Shown in catalog\n---\nVisible body.\n",
+        encoding="utf-8",
+    )
+
+    hidden = global_agents / "skills" / "manual-only"
+    hidden.mkdir(parents=True)
+    hidden_file = hidden / "SKILL.md"
+    hidden_file.write_text(
+        "---\nname: manual-only\ndescription: Hidden v1\ndisable-model-invocation: true\n---\nManual v1.\n",
+        encoding="utf-8",
+    )
+
+    ch = ContextHarness(
+        global_agents_dir=global_agents,
+        extra_global_rule_files=[],
+        extra_global_skill_dirs=[],
+        gemini_dir=None,
+    )
+
+    d1 = ch.get_delta_context(cwd=str(tmp_path), mode="unrestricted")
+    assert d1["available_skills"] == [
+        {"name": "visible-skill", "description": "Shown in catalog"}
+    ]
+
+    hidden_file.write_text(
+        "---\nname: manual-only\ndescription: Hidden v2\ndisable-model-invocation: yes\n---\nManual v2.\n",
+        encoding="utf-8",
+    )
+    d2 = ch.get_delta_context(cwd=str(tmp_path), mode="unrestricted")
+    assert "available_skills" not in d2
+
+    missing = ch.load_skill("does-not-exist", cwd=str(tmp_path), mode="unrestricted")
+    assert missing["status"] == "not_found"
+    assert missing["available_skill_names"] == ["visible-skill"]
+
+    loaded1 = ch.load_skill("manual-only", cwd=str(tmp_path), mode="unrestricted")
+    assert loaded1["status"] == "loaded"
+    assert "Manual v2." in loaded1["content"]
+
+    loaded2 = ch.load_skill("manual-only", cwd=str(tmp_path), mode="unrestricted")
+    assert loaded2["status"] == "already_loaded"
+
+    loaded3 = ch.load_skill(
+        "manual-only", cwd=str(tmp_path), mode="unrestricted", force=True
+    )
+    assert loaded3["status"] == "loaded"
+    assert "Manual v2." in loaded3["content"]
+
+
+def test_gemini_rules_plugins_precedence_and_symlink_containment(tmp_path: Path):
+    global_agents = tmp_path / "global_agents"
+    agents_override = global_agents / "skills" / "agents-override"
+    agents_override.mkdir(parents=True)
+    (agents_override / "SKILL.md").write_text(
+        "---\nname: agents-override\ndescription: From agents\n---\nagents body\n",
+        encoding="utf-8",
+    )
+
+    codex_dir = tmp_path / "codex_skills"
+    codex_override = codex_dir / "codex-override"
+    codex_override.mkdir(parents=True)
+    (codex_override / "SKILL.md").write_text(
+        "---\nname: codex-override\ndescription: From codex\n---\ncodex body\n",
+        encoding="utf-8",
+    )
+
+    gemini_dir = tmp_path / "gemini_home"
+    (gemini_dir / "GEMINI.md").parent.mkdir(parents=True)
+    (gemini_dir / "GEMINI.md").write_text("Global Gemini Rule", encoding="utf-8")
+
+    plugins_dir = gemini_dir / "config" / "plugins"
+    # Alphabetically first disabled plugin should still lose to later enabled plugin on collision
+    disabled_plugin = plugins_dir / "a-disabled"
+    (disabled_plugin / "rules").mkdir(parents=True)
+    (disabled_plugin / "rules" / "ignored.md").write_text(
+        "Should never load plugin rules", encoding="utf-8"
+    )
+    for skill_name, body in [
+        ("shared-skill", "disabled version"),
+        ("disabled-only", "disabled only body"),
+    ]:
+        sdir = disabled_plugin / "skills" / skill_name
+        sdir.mkdir(parents=True)
+        (sdir / "SKILL.md").write_text(
+            f"---\nname: {skill_name}\ndescription: {body}\n---\n{body}\n",
+            encoding="utf-8",
+        )
+
+    enabled_plugin = plugins_dir / "z-enabled"
+    for skill_name, body in [
+        ("shared-skill", "enabled version"),
+        ("agents-override", "plugin agents shadow"),
+        ("codex-override", "plugin codex shadow"),
+        ("enabled-only", "enabled only body"),
+    ]:
+        sdir = enabled_plugin / "skills" / skill_name
+        sdir.mkdir(parents=True)
+        (sdir / "SKILL.md").write_text(
+            f"---\nname: {skill_name}\ndescription: {body}\n---\n{body}\n",
+            encoding="utf-8",
+        )
+
+    hidden_plugin = plugins_dir / ".hidden-plugin" / "skills" / "hidden-plugin-skill"
+    hidden_plugin.mkdir(parents=True)
+    (hidden_plugin / "SKILL.md").write_text(
+        "---\nname: hidden-plugin-skill\ndescription: Hidden dir\n---\nhidden\n",
+        encoding="utf-8",
+    )
+
+    host_secret = tmp_path / "host_secret.txt"
+    host_secret.write_text("SECRET_OUTSIDE_PLUGIN", encoding="utf-8")
+
+    external_plugin = tmp_path / "external_plugin_store" / "understand-anything"
+    safe_skill = external_plugin / "skills" / "graph-walk"
+    safe_skill.mkdir(parents=True)
+    (safe_skill / "SKILL.md").write_text(
+        "---\nname: graph-walk\ndescription: Symlinked plugin skill\n---\nGraph body\n",
+        encoding="utf-8",
+    )
+    escaped_skill = external_plugin / "skills" / "escaped-skill"
+    escaped_skill.mkdir(parents=True)
+    (escaped_skill / "SKILL.md").symlink_to(host_secret)
+    (plugins_dir / "understand-anything-plugin").symlink_to(external_plugin)
+
+    (gemini_dir / "config" / "config.json").write_text(
+        '{"plugins": {"a-disabled": {"enabled": false}, "z-enabled": {"enabled": true}}}',
+        encoding="utf-8",
+    )
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    ch = ContextHarness(
+        global_agents_dir=global_agents,
+        extra_global_rule_files=[],
+        extra_global_skill_dirs=[codex_dir],
+        gemini_dir=gemini_dir,
+    )
+    delta = ch.get_delta_context(
+        cwd="/workspace", mode="sandbox", sandbox_workspace_dir=str(ws)
+    )
+
+    assert delta["project_rules"] == [
+        {
+            "scope": "global",
+            "source": "~/.gemini/GEMINI.md",
+            "content": "Global Gemini Rule",
+        }
+    ]
+    assert [s["name"] for s in delta["available_skills"]] == [
+        "agents-override",
+        "codex-override",
+        "enabled-only",
+        "graph-walk",
+        "shared-skill",
+    ]
+
+    assert "agents body" in ch.load_skill(
+        "agents-override", cwd="/workspace", mode="sandbox", sandbox_workspace_dir=str(ws)
+    )["content"]
+    assert "codex body" in ch.load_skill(
+        "codex-override", cwd="/workspace", mode="sandbox", sandbox_workspace_dir=str(ws)
+    )["content"]
+    assert "enabled version" in ch.load_skill(
+        "shared-skill", cwd="/workspace", mode="sandbox", sandbox_workspace_dir=str(ws)
+    )["content"]
+
+    graph_res = ch.load_skill(
+        "graph-walk", cwd="/workspace", mode="sandbox", sandbox_workspace_dir=str(ws)
+    )
+    assert graph_res["status"] == "loaded"
+    assert "Graph body" in graph_res["content"]
+    assert str(tmp_path) not in graph_res["path"]
+
+    disabled_res = ch.load_skill(
+        "disabled-only", cwd="/workspace", mode="sandbox", sandbox_workspace_dir=str(ws)
+    )
+    assert disabled_res["status"] == "loaded"
+    assert "disabled only body" in disabled_res["content"]
+
+    escaped_res = ch.load_skill(
+        "escaped-skill", cwd="/workspace", mode="sandbox", sandbox_workspace_dir=str(ws)
+    )
+    assert escaped_res["status"] == "not_found"
+    assert "disabled-only" not in escaped_res["available_skill_names"]
+    assert "hidden-plugin-skill" not in escaped_res["available_skill_names"]
+
+    # Invalid JSON config defaults to empty disabled set
+    (gemini_dir / "config" / "config.json").write_text("{not-json", encoding="utf-8")
+    delta_bad_cfg = ch.get_delta_context(
+        cwd="/workspace", mode="sandbox", sandbox_workspace_dir=str(ws)
+    )
+    assert any(s["name"] == "disabled-only" for s in delta_bad_cfg["available_skills"])

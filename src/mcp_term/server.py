@@ -42,8 +42,8 @@ Operating Contract:
    - `create_workspace` returns `workspace_id` (e.g. `ws_1a2b3c4d`), `cwd`, and initial `project_rules`, `available_skills`, and `git_branch`.
    - `workspace_id` is REQUIRED on EVERY `exec_command`, `write_stdin`, `apply_patch`, and `load_skill` call. It isolates your shell `cwd`, env vars, PTYs, and loaded-skill cache from all other workspaces.
    - If a `workspace_id` is unknown or expired (idle TTL), the server rejects the call—create a new one with `create_workspace(path=...)`.
-2. Context & Rules: Tool responses automatically inject `project_rules` (AGENTS.md, CLAUDE.md, GEMINI.md, .agents/rules/*.md) and `available_skills` (name + description catalog) when entering a directory/repo or when they change, and omit them when unchanged. Whenever `project_rules` are returned, follow them strictly before modifying files.
-3. Lazy Skill Loading: When a task matches an entry in `available_skills`, call `load_skill(name, workspace_id=...)` to load its full SKILL.md instructions. Skills are deduplicated per workspace by SHA-256; pass `force=True` only to re-read an already-loaded skill.
+2. Context & Rules: Tool responses automatically inject `project_rules` (AGENTS.md, CLAUDE.md, GEMINI.md, `~/.gemini/GEMINI.md`, `~/.agents/rules/*.md`, `.agents/rules/*.md`) and `available_skills` (name + description catalog across `~/.agents/skills`, `~/.codex/skills`, enabled Gemini plugin skills in `~/.gemini/config/plugins/*/skills`, and repo `.agents/skills` / `.codex/skills`) when entering a directory/repo or when they change, and omit them when unchanged. Skills with `disable-model-invocation: true` and skills from disabled Gemini plugins are omitted from `available_skills`. Whenever `project_rules` are returned, follow them strictly before modifying files.
+3. Lazy Skill Loading: When a task matches an entry in `available_skills` (or when the user explicitly requests a skill with `disable-model-invocation: true` or from a disabled Gemini plugin), call `load_skill(name, workspace_id=...)` to load its full SKILL.md instructions. Skills are deduplicated per workspace by SHA-256; pass `force=True` only to re-read an already-loaded skill.
 4. Unified Shell Execution: Use `exec_command(command, workspace_id=...)` to run commands in a persistent PTY (`cd` and env vars persist across completed calls). If a command does not finish within `yield_time_ms` (default 15000ms), it stays alive and returns `running: true` + a PTY `session_id` (`sess_...`, distinct from `workspace_id` `ws_...`) + partial output. Use `write_stdin(session_id, workspace_id=..., chars="", yield_time_ms=15000)` to poll remaining output or send input (e.g. `\\n` or `\\x03` for Ctrl+C). Note: in `allowlist` mode, `write_stdin` only permits `chars=""` or standalone `chars="\\x03"` (no trailing chars). Use `max_output_bytes` to cap verbose logs per call.
 5. Atomic File Edits: Use `apply_patch(patch, workspace_id=...)` with unified patch format (`*** Begin Patch` / `*** Update File:` / `*** Move to:` / `*** Add File:` / `*** Delete File:` / `*** End of File` / `*** End Patch`) for multi-line file edits instead of fragile bash heredocs or sed. Keep using `exec_command` (`rg`, `nl -ba`, `sed -n`, `git`) for reading and searching files.
 6. Workspace Reset: Pass `reset=True` (along with `workspace_id`) to `exec_command` to terminate active PTY sessions in that workspace, reset shell `cwd` back to the workspace's initial `path`, and re-emit project rules/skills.
@@ -977,7 +977,8 @@ def create_mcp_server(
     @mcp.tool(
         name="load_skill",
         description=(
-            "Loads the full SKILL.md instructions for a named skill from the available_skills catalog. "
+            "Loads the full SKILL.md instructions for a named skill from available_skills "
+            "(or a disable-model-invocation / disabled-plugin skill when explicitly requested by the user). "
             "Deduplicated per workspace by (skill_name, sha256): repeat calls for an unchanged skill return a compact "
             "'already_loaded' note unless force=True is passed."
         ),
@@ -992,7 +993,12 @@ def create_mcp_server(
     async def load_skill(
         name: Annotated[
             str,
-            Field(description="Exact skill name from the available_skills catalog."),
+            Field(
+                description=(
+                    "Exact skill name (from available_skills, or explicitly requested by the user "
+                    "for disable-model-invocation / disabled-plugin skills)."
+                )
+            ),
         ],
         workspace_id: Annotated[
             str,
