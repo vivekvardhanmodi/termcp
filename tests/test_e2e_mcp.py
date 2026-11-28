@@ -612,7 +612,7 @@ async def test_final_review_quote_concat_env_s_and_benign_wrappers(test_environm
     )
 
     # 1. Quote-concatenation bypasses of cd - and allowed_roots must be blocked
-    for cmd in ["cd ''-", 'cd ""-', "cd '/'etc"]:
+    for cmd in ["cd ''-", 'cd ""-', "cd '/'etc", "echo ~/.config/'mcp-term'/secrets.env"]:
         r = await mcp.call_tool("exec_command", {"command": cmd})
         d = getattr(r, "structured_content", None) or r
         assert d["allowed"] is False, f"Expected quote-concat cd blocked: {cmd}"

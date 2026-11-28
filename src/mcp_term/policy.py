@@ -64,7 +64,7 @@ def _strip_quotes(text: str) -> str:
 
 def _is_path_forbidden(path_str: str, cwd: str) -> bool:
     """Checks if a string argument refers to mcp-term config, secrets, or data directories."""
-    cleaned = _strip_quotes(path_str)
+    cleaned = _unquote_shell_token(path_str)
     if not cleaned:
         return False
 
@@ -259,7 +259,7 @@ def validate_mode1_command(
 
     # 3. Path & Secret Guards across all words and strings in the entire command
     for node in all_nodes:
-        if node.type in ("word", "string", "raw_string", "string_content"):
+        if node.type in ("word", "string", "raw_string", "string_content", "concatenation"):
             text = node.text.decode("utf-8")
             if _is_path_forbidden(text, effective_cwd):
                 return (
