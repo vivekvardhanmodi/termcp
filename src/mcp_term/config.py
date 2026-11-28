@@ -77,6 +77,7 @@ class ShellConfig(BaseModel):
 
 class Config(BaseModel):
     mode: Literal["allowlist", "sandbox", "unrestricted"] = "allowlist"
+    allowed_emails: list[str] = Field(default_factory=list)
     allowlist: AllowlistConfig = Field(default_factory=AllowlistConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
     unrestricted: UnrestrictedConfig = Field(default_factory=UnrestrictedConfig)

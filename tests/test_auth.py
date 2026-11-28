@@ -91,3 +91,33 @@ def test_log_redacting_filter():
     assert "secret_12345" not in rec.msg
     assert "Bearer [REDACTED]" in rec.msg
     assert "access_token=[REDACTED]" in rec.msg
+
+
+@pytest.mark.asyncio
+async def test_multiple_allowed_emails_comma_and_sequence():
+    verifier = AllowlistedGoogleTokenVerifier(
+        allowed_email="alice@example.com, Bob@Example.com",
+        audience="test-aud",
+        http_client=create_mock_google_client(email="bob@example.com", verified=True),
+    )
+    token = await verifier.verify_token("valid_bob")
+    assert token is not None
+    assert token.claims.get("email") == "bob@example.com"
+
+    verifier_seq = AllowlistedGoogleTokenVerifier(
+        allowed_email=["alice@example.com", "daisysmallg@gmail.com"],
+        audience="test-aud",
+        http_client=create_mock_google_client(
+            email="daisysmallg@gmail.com", verified=True
+        ),
+    )
+    token2 = await verifier_seq.verify_token("valid_daisy")
+    assert token2 is not None
+    assert token2.claims.get("email") == "daisysmallg@gmail.com"
+
+    verifier_reject = AllowlistedGoogleTokenVerifier(
+        allowed_email=["alice@example.com", "daisysmallg@gmail.com"],
+        audience="test-aud",
+        http_client=create_mock_google_client(email="other@gmail.com", verified=True),
+    )
+    assert await verifier_reject.verify_token("invalid_other") is None

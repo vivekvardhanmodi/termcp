@@ -24,6 +24,10 @@ DEFAULT_ALLOWED_REDIRECT_URIS = [
     "https://*.googleusercontent.com/*",
     "https://*.google.com/*",
     "https://gemini.google.com/*",
+    "https://claude.ai/api/mcp/auth_callback",
+    "https://claude.com/api/mcp/auth_callback",
+    "https://chatgpt.com/connector_platform_oauth_redirect",
+    "https://chatgpt.com/connector/oauth/*",
     "http://localhost:*",
     "http://127.0.0.1:*",
 ]
@@ -61,12 +65,26 @@ def setup_log_hygiene() -> None:
         log.addFilter(redacting_filter)
 
 
+def parse_allowed_emails(allowed_email: str | Sequence[str] | None) -> frozenset[str]:
+    """Normalizes a single email, comma-separated string, or sequence into a lowercase set."""
+    if not allowed_email:
+        return frozenset()
+    items = [allowed_email] if isinstance(allowed_email, str) else list(allowed_email)
+    emails: set[str] = set()
+    for item in items:
+        for part in item.split(","):
+            normalized = part.strip().lower()
+            if normalized:
+                emails.add(normalized)
+    return frozenset(emails)
+
+
 class AllowlistedGoogleTokenVerifier(GoogleTokenVerifier):
-    """Subclass of GoogleTokenVerifier enforcing strict single-user verified email checks."""
+    """Subclass of GoogleTokenVerifier enforcing strict verified-email allowlist checks."""
 
     def __init__(
         self,
-        allowed_email: str,
+        allowed_email: str | Sequence[str],
         *,
         required_scopes: list[str] | None = None,
         timeout_seconds: int = 10,
@@ -83,7 +101,12 @@ class AllowlistedGoogleTokenVerifier(GoogleTokenVerifier):
             http_client=http_client,
             audience=audience,
         )
-        self.allowed_email = allowed_email.strip().lower()
+        self.allowed_emails = parse_allowed_emails(allowed_email)
+        self.allowed_email = (
+            allowed_email.strip().lower()
+            if isinstance(allowed_email, str)
+            else ",".join(sorted(self.allowed_emails))
+        )
 
     async def verify_token(self, token: str) -> AccessToken | None:
         access_token = await super().verify_token(token)
@@ -99,11 +122,11 @@ class AllowlistedGoogleTokenVerifier(GoogleTokenVerifier):
             logger.warning("Rejected token with unverified email: %s", email)
             return None
 
-        if not email or email.strip().lower() != self.allowed_email:
+        if not email or email.strip().lower() not in self.allowed_emails:
             logger.warning(
-                "Rejected token with email '%s' (allowed: '%s')",
+                "Rejected token with email '%s' (allowed: %s)",
                 email,
-                self.allowed_email,
+                sorted(self.allowed_emails),
             )
             return None
 
@@ -142,7 +165,7 @@ class AllowlistedGoogleProvider(OAuthProxy):
         *,
         client_id: str,
         client_secret: str | None = None,
-        allowed_email: str,
+        allowed_email: str | Sequence[str],
         base_url: str,
         jwt_signing_key: str | bytes,
         storage_encryption_key: str | bytes | None = None,
@@ -192,4 +215,9 @@ class AllowlistedGoogleProvider(OAuthProxy):
                 "https://www.googleapis.com/auth/userinfo.profile",
             ],
         )
-        self.allowed_email = allowed_email.strip().lower()
+        self.allowed_emails = parse_allowed_emails(allowed_email)
+        self.allowed_email = (
+            allowed_email.strip().lower()
+            if isinstance(allowed_email, str)
+            else ",".join(sorted(self.allowed_emails))
+        )
