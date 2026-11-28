@@ -65,9 +65,28 @@ def _protected_host_dirs() -> list[Path]:
     )
 
 
+def _safe_resolve(path: Path) -> Path | None:
+    """Resolves path, returning None on OS errors, symlink loops (RuntimeError), or null bytes (ValueError)."""
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
 def _is_protected_host_path(candidate: Path) -> bool:
-    resolved = candidate.resolve()
+    resolved = _safe_resolve(candidate)
+    if resolved is None:
+        return False
     return any(_is_within(resolved, protected) for protected in _protected_host_dirs())
+
+
+def _resolve_allowed_roots(raw_roots: list[str]) -> list[Path]:
+    roots: list[Path] = []
+    for raw in raw_roots:
+        resolved = _safe_resolve(Path(raw).expanduser())
+        if resolved is not None:
+            roots.append(resolved)
+    return roots
 
 
 def _validate_sandbox_candidate(
@@ -76,16 +95,18 @@ def _validate_sandbox_candidate(
     cleaned: str,
 ) -> tuple[bool, str | None, str | None]:
     """Resolves a candidate path inside sandbox ws_root before touching exists/is_dir (prevents host probing)."""
-    lexical = Path(os.path.normpath(str(raw_candidate)))
+    try:
+        lexical = Path(os.path.normpath(str(raw_candidate)))
+    except ValueError:
+        return False, None, f"Invalid workspace path: '{cleaned}'."
     if not _is_within(lexical, ws_root):
         return (
             False,
             None,
             f"Blocked: path '{cleaned}' escapes sandbox workspace '/workspace'.",
         )
-    try:
-        resolved = lexical.resolve()
-    except OSError:
+    resolved = _safe_resolve(lexical)
+    if resolved is None:
         return False, None, f"Invalid workspace path: '{cleaned}'."
 
     if not _is_within(resolved, ws_root):
@@ -133,12 +154,13 @@ def validate_workspace_path(
             None,
             "Invalid empty workspace path. Provide an absolute directory path (or '/workspace' in sandbox mode).",
         )
+    if "\x00" in cleaned:
+        return False, None, "Invalid workspace path: contains null byte."
 
     if config.mode == "sandbox":
-        try:
-            ws_root = Path(config.sandbox.workspace_dir).expanduser().resolve()
-        except OSError as exc:
-            return False, None, f"Invalid sandbox workspace configuration: {exc}"
+        ws_root = _safe_resolve(Path(config.sandbox.workspace_dir).expanduser())
+        if ws_root is None:
+            return False, None, "Invalid sandbox workspace configuration."
 
         if cleaned == "/workspace" or cleaned.startswith("/workspace/"):
             rel = "" if cleaned == "/workspace" else cleaned[len("/workspace/") :].lstrip("/")
@@ -169,9 +191,8 @@ def validate_workspace_path(
             "Invalid relative workspace path. Provide an absolute directory path (e.g. '/home/user/project').",
         )
 
-    try:
-        resolved = Path(cleaned).expanduser().resolve()
-    except OSError:
+    resolved = _safe_resolve(Path(cleaned).expanduser())
+    if resolved is None:
         return False, None, f"Invalid workspace path: '{cleaned}'."
 
     if _is_protected_host_path(resolved):
@@ -182,9 +203,7 @@ def validate_workspace_path(
         )
 
     if config.mode == "allowlist" and config.allowlist.allowed_roots:
-        canonical_roots = [
-            Path(r).expanduser().resolve() for r in config.allowlist.allowed_roots
-        ]
+        canonical_roots = _resolve_allowed_roots(config.allowlist.allowed_roots)
         if not any(_is_within(resolved, root) for root in canonical_roots):
             return (
                 False,
@@ -204,12 +223,22 @@ def validate_active_workspace_cwd(
     cwd: str, root_path: str, config: Config
 ) -> tuple[bool, str | None]:
     """Re-verifies an existing workspace's cwd/root_path against the current active config after hot-reload."""
-    if config.mode != "sandbox" and (
+    is_virtual_sandbox = (
         root_path == "/workspace"
         or root_path.startswith("/workspace/")
         or cwd == "/workspace"
         or cwd.startswith("/workspace/")
-    ):
+    )
+    if config.mode == "sandbox":
+        if not is_virtual_sandbox:
+            return (
+                False,
+                "Workspace was created outside sandbox mode, which is not valid after switching to sandbox mode. "
+                "Call create_workspace(path='/workspace') to create a sandbox workspace.",
+            )
+        return True, None
+
+    if is_virtual_sandbox:
         return (
             False,
             "Workspace was created in sandbox mode ('/workspace'), which is not valid after switching modes. "
@@ -217,9 +246,8 @@ def validate_active_workspace_cwd(
         )
 
     if config.mode == "allowlist":
-        try:
-            resolved = Path(cwd).expanduser().resolve()
-        except OSError:
+        resolved = _safe_resolve(Path(cwd).expanduser())
+        if resolved is None:
             return False, f"Invalid workspace cwd '{cwd}'."
         if _is_protected_host_path(resolved):
             return (
@@ -227,9 +255,7 @@ def validate_active_workspace_cwd(
                 f"Blocked: workspace cwd '{cwd}' is inside a protected mcp-term directory.",
             )
         if config.allowlist.allowed_roots:
-            canonical_roots = [
-                Path(r).expanduser().resolve() for r in config.allowlist.allowed_roots
-            ]
+            canonical_roots = _resolve_allowed_roots(config.allowlist.allowed_roots)
             if not any(_is_within(resolved, root) for root in canonical_roots):
                 return (
                     False,

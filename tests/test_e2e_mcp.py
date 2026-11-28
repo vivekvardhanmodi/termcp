@@ -1218,11 +1218,16 @@ async def test_create_workspace_validation_modes_sandbox_and_inflight(
         sample_file = tmp_path / "not_a_dir.txt"
         sample_file.write_text("hi", encoding="utf-8")
 
+        loop_link = tmp_path / "symlink_loop"
+        loop_link.symlink_to(loop_link)
+
         for bad_path in [
             "",
             "   ",
             "relative/dir",
             ".",
+            f"{tmp_path}/bad\x00path",
+            str(loop_link),
             str(tmp_path / "does_not_exist"),
             str(sample_file),
             str(protected_dir),
@@ -1334,6 +1339,20 @@ async def test_create_workspace_validation_modes_sandbox_and_inflight(
         )
         assert d_hot_allow["allowed"] is False
         assert "outside allowed_roots" in d_hot_allow["error"]
+
+        cfg.mode = "sandbox"
+        save_config(cfg, config_file)
+        d_hot_into_sb = _unwrap(
+            await mcp.call_tool(
+                "apply_patch",
+                {
+                    "patch": "*** Begin Patch\n*** Add File: nope.txt\n+x\n*** End Patch",
+                    "workspace_id": ws_out,
+                },
+            )
+        )
+        assert d_hot_into_sb["allowed"] is False
+        assert "switching to sandbox mode" in d_hot_into_sb["error"]
 
         # 5. in_flight protection prevents reaping while a call is active
         ws_active_id = d_sb_host["workspace_id"]
