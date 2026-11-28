@@ -263,15 +263,41 @@ def test_disable_model_invocation_hidden_from_catalog_and_hash_but_loadable(tmp_
     ]
 
     hidden_file.write_text(
-        "---\nname: manual-only\ndescription: Hidden v2\ndisable-model-invocation: yes\n---\nManual v2.\n",
+        '---\nname: manual-only\ndescription: "Hidden v2" # inline comment\ndisable-model-invocation: "yes" # manual only\n---\nManual v2.\n',
         encoding="utf-8",
     )
     d2 = ch.get_delta_context(cwd=str(tmp_path), mode="unrestricted")
     assert "available_skills" not in d2
 
+    # Transitioning last visible skill to hidden clears available_skills to []
+    (visible / "SKILL.md").write_text(
+        "---\nname: visible-skill\ndescription: Now hidden\ndisable-model-invocation: true # comment\n---\nVisible body.\n",
+        encoding="utf-8",
+    )
+    d_clear = ch.get_delta_context(cwd=str(tmp_path), mode="unrestricted")
+    assert d_clear["available_skills"] == []
+
     missing = ch.load_skill("does-not-exist", cwd=str(tmp_path), mode="unrestricted")
     assert missing["status"] == "not_found"
-    assert missing["available_skill_names"] == ["visible-skill"]
+    assert missing["available_skill_names"] == []
+
+    # Higher-precedence repo skill with disable-model-invocation hides a lower-precedence visible skill
+    repo = tmp_path / "shadow_repo"
+    repo_hidden = repo / ".agents" / "skills" / "visible-skill"
+    repo_hidden.mkdir(parents=True)
+    (repo_hidden / "SKILL.md").write_text(
+        "---\nname: visible-skill\ndescription: Repo override\ndisable-model-invocation: true\n---\nRepo hidden.\n",
+        encoding="utf-8",
+    )
+    (visible / "SKILL.md").write_text(
+        "---\nname: visible-skill\ndescription: Shown in catalog\n---\nVisible body.\n",
+        encoding="utf-8",
+    )
+    d_restored = ch.get_delta_context(cwd=str(tmp_path), mode="unrestricted")
+    assert [s["name"] for s in d_restored["available_skills"]] == ["visible-skill"]
+    d_repo = ch.get_delta_context(cwd=str(repo), mode="unrestricted")
+    assert d_repo["available_skills"] == []
+    assert "Repo hidden." in ch.load_skill("visible-skill", cwd=str(repo), mode="unrestricted")["content"]
 
     loaded1 = ch.load_skill("manual-only", cwd=str(tmp_path), mode="unrestricted")
     assert loaded1["status"] == "loaded"
@@ -431,3 +457,22 @@ def test_gemini_rules_plugins_precedence_and_symlink_containment(tmp_path: Path)
         cwd="/workspace", mode="sandbox", sandbox_workspace_dir=str(ws)
     )
     assert any(s["name"] == "disabled-only" for s in delta_bad_cfg["available_skills"])
+
+    # Symlink loops in plugins/skills/GEMINI.md and escaped GEMINI.md symlink are ignored without crashing
+    loop_plugin = plugins_dir / "loop-plugin"
+    loop_plugin.symlink_to(loop_plugin)
+    loop_skill_dir = enabled_plugin / "skills" / "loop-skill"
+    loop_skill_dir.symlink_to(loop_skill_dir)
+    (gemini_dir / "GEMINI.md").unlink()
+    (gemini_dir / "GEMINI.md").symlink_to(host_secret)
+    delta_safe = ch.get_delta_context(
+        cwd="/workspace", mode="sandbox", sandbox_workspace_dir=str(ws)
+    )
+    assert delta_safe["project_rules"] == []
+    (gemini_dir / "GEMINI.md").unlink()
+    (gemini_dir / "GEMINI.md").symlink_to(gemini_dir / "GEMINI.md")
+    delta_loop_md = ch.get_delta_context(
+        cwd="/workspace", mode="sandbox", sandbox_workspace_dir=str(ws), force=True
+    )
+    assert "project_rules" not in delta_loop_md
+    assert any(s["name"] == "enabled-only" for s in delta_loop_md["available_skills"])

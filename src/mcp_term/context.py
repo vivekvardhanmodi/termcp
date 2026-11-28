@@ -24,6 +24,13 @@ def _is_within(path: Path, root: Path) -> bool:
         return False
 
 
+def _safe_resolve(path: Path) -> Path | None:
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
 @dataclass(frozen=True)
 class SkillMetadata:
     name: str
@@ -45,6 +52,17 @@ class SkillEntry:
             "name": self.name,
             "description": self.description,
         }
+
+
+def _parse_inline_scalar(raw_val: str) -> str:
+    val = raw_val.strip()
+    if not val:
+        return ""
+    if val[0] in ('"', "'"):
+        end = val.find(val[0], 1)
+        if end != -1:
+            return val[1:end]
+    return re.sub(r"\s+#.*$", "", val).strip()
 
 
 def parse_skill_frontmatter(text: str, fallback_name: str) -> SkillMetadata:
@@ -76,7 +94,7 @@ def parse_skill_frontmatter(text: str, fallback_name: str) -> SkillMetadata:
         )
         if m:
             key, val = m.group(1), m.group(2).strip()
-            if val in ("|", ">", "|-", ">-", "|+", ">+"):
+            if re.match(r"^[|>][+-]?(?:\s+#.*)?$", val):
                 block_lines: list[str] = []
                 i += 1
                 while i < len(fm_lines) and (
@@ -86,26 +104,18 @@ def parse_skill_frontmatter(text: str, fallback_name: str) -> SkillMetadata:
                 ):
                     block_lines.append(fm_lines[i].strip())
                     i += 1
-                parsed = " ".join(b for b in block_lines if b).strip()
-                if key == "name" and parsed:
-                    name = parsed
-                elif key == "description":
-                    description = parsed
-                elif key in ("disable-model-invocation", "disable_model_invocation"):
-                    disable_model_invocation = parsed.lower() in ("true", "yes")
-                continue
+                parsed_val = " ".join(b for b in block_lines if b).strip()
             else:
-                if len(val) >= 2 and (
-                    (val.startswith('"') and val.endswith('"'))
-                    or (val.startswith("'") and val.endswith("'"))
-                ):
-                    val = val[1:-1]
-                if key == "name" and val:
-                    name = val
-                elif key == "description":
-                    description = val
-                elif key in ("disable-model-invocation", "disable_model_invocation"):
-                    disable_model_invocation = val.strip().lower() in ("true", "yes")
+                parsed_val = _parse_inline_scalar(val)
+                i += 1
+
+            if key == "name" and parsed_val:
+                name = parsed_val
+            elif key == "description":
+                description = parsed_val
+            elif key in ("disable-model-invocation", "disable_model_invocation"):
+                disable_model_invocation = parsed_val.strip().lower() in ("true", "yes")
+            continue
         i += 1
 
     return SkillMetadata(
@@ -117,10 +127,11 @@ def parse_skill_frontmatter(text: str, fallback_name: str) -> SkillMetadata:
 
 def find_git_root(directory: Path, boundary: Path | None = None) -> Path | None:
     """Walks upward from directory to find the nearest .git directory/file, respecting boundary."""
-    try:
-        current = directory.resolve()
-        bound = boundary.resolve() if boundary is not None else None
-    except OSError:
+    current = _safe_resolve(directory)
+    if current is None:
+        return None
+    bound = _safe_resolve(boundary) if boundary is not None else None
+    if boundary is not None and bound is None:
         return None
 
     for candidate in (current, *current.parents):
@@ -143,10 +154,14 @@ def _read_regular_bounded(
 
     Returns (raw_bytes_or_None, exceeded_limit).
     """
-    try:
-        resolved = path.resolve()
-        if boundary is not None and not _is_within(resolved, boundary.resolve()):
+    resolved = _safe_resolve(path)
+    if resolved is None:
+        return None, False
+    if boundary is not None:
+        resolved_boundary = _safe_resolve(boundary)
+        if resolved_boundary is None or not _is_within(resolved, resolved_boundary):
             return None, False
+    try:
         fd = os.open(resolved, os.O_RDONLY | os.O_NONBLOCK)
         try:
             st = os.fstat(fd)
@@ -174,12 +189,17 @@ def read_git_branch(git_root: Path | None, boundary: Path | None = None) -> str 
     """Reads the current git branch from .git/HEAD without spawning a subprocess, enforcing boundary."""
     if git_root is None:
         return None
-    git_path = git_root / ".git"
-    try:
-        resolved_git = git_path.resolve()
-        if boundary is not None and not _is_within(resolved_git, boundary.resolve()):
-            return None
+    resolved_bound = _safe_resolve(boundary) if boundary is not None else None
+    if boundary is not None and resolved_bound is None:
+        return None
 
+    resolved_git = _safe_resolve(git_root / ".git")
+    if resolved_git is None:
+        return None
+    if resolved_bound is not None and not _is_within(resolved_git, resolved_bound):
+        return None
+
+    try:
         if resolved_git.is_file():
             raw, _ = _read_regular_bounded(resolved_git, max_bytes=4096, boundary=boundary)
             if raw is None:
@@ -187,8 +207,10 @@ def read_git_branch(git_root: Path | None, boundary: Path | None = None) -> str 
             content = raw.decode("utf-8", errors="replace").strip()
             if content.startswith("gitdir:"):
                 raw_dir = content.split(":", 1)[1].strip()
-                resolved_git = (git_root / raw_dir).resolve()
-                if boundary is not None and not _is_within(resolved_git, boundary.resolve()):
+                resolved_git = _safe_resolve(git_root / raw_dir)
+                if resolved_git is None:
+                    return None
+                if resolved_bound is not None and not _is_within(resolved_git, resolved_bound):
                     return None
 
         head_file = resolved_git / "HEAD"
@@ -228,11 +250,16 @@ def _scan_skill_dir(
     plugin_enabled: bool = True,
 ) -> list[SkillEntry]:
     entries: list[SkillEntry] = []
+    resolved_dir = _safe_resolve(skills_dir)
+    resolved_boundary = _safe_resolve(boundary)
+    if (
+        resolved_dir is None
+        or resolved_boundary is None
+        or not _is_within(resolved_dir, resolved_boundary)
+        or not resolved_dir.is_dir()
+    ):
+        return entries
     try:
-        resolved_dir = skills_dir.resolve()
-        resolved_boundary = boundary.resolve()
-        if not _is_within(resolved_dir, resolved_boundary) or not resolved_dir.is_dir():
-            return entries
         children = sorted(resolved_dir.iterdir(), key=lambda p: p.name)
     except OSError:
         return entries
@@ -240,19 +267,16 @@ def _scan_skill_dir(
     for child in children:
         if child.name.startswith("."):
             continue
-        try:
-            resolved_child = child.resolve()
-            if not _is_within(resolved_child, resolved_boundary) or not resolved_child.is_dir():
-                continue
-        except OSError:
+        resolved_child = _safe_resolve(child)
+        if (
+            resolved_child is None
+            or not _is_within(resolved_child, resolved_boundary)
+            or not resolved_child.is_dir()
+        ):
             continue
 
-        skill_file = resolved_child / "SKILL.md"
-        try:
-            resolved_skill = skill_file.resolve()
-            if not _is_within(resolved_skill, resolved_boundary):
-                continue
-        except OSError:
+        resolved_skill = _safe_resolve(resolved_child / "SKILL.md")
+        if resolved_skill is None or not _is_within(resolved_skill, resolved_boundary):
             continue
 
         raw, _ = _read_regular_bounded(
@@ -352,19 +376,20 @@ class ContextHarness:
         if mode == "sandbox":
             if not sandbox_workspace_dir:
                 return None, None
-            ws_root = Path(sandbox_workspace_dir).expanduser().resolve()
+            ws_root = _safe_resolve(Path(sandbox_workspace_dir).expanduser())
+            if ws_root is None:
+                return None, None
             if cwd == "/workspace":
                 return ws_root, ws_root
             if cwd.startswith("/workspace/"):
                 rel = cwd[len("/workspace/") :]
-                candidate = (ws_root / rel).resolve()
-                if _is_within(candidate, ws_root):
+                candidate = _safe_resolve(ws_root / rel)
+                if candidate is not None and _is_within(candidate, ws_root):
                     return candidate, ws_root
             return ws_root, ws_root
 
-        try:
-            host_path = Path(cwd).expanduser().resolve()
-        except OSError:
+        host_path = _safe_resolve(Path(cwd).expanduser())
+        if host_path is None:
             return None, None
         return host_path, None
 
@@ -373,24 +398,19 @@ class ContextHarness:
     ) -> str:
         if mode == "sandbox":
             if scope == "global":
-                try:
-                    rel = path.relative_to(self.global_agents_dir.resolve())
-                    return f"~/.agents/{rel.as_posix()}"
-                except (ValueError, OSError):
-                    pass
+                agents_root = _safe_resolve(self.global_agents_dir)
+                if agents_root is not None and _is_within(path, agents_root):
+                    return f"~/.agents/{path.relative_to(agents_root).as_posix()}"
                 if self.gemini_dir is not None:
-                    try:
-                        rel = path.relative_to(self.gemini_dir.resolve())
-                        return f"~/.gemini/{rel.as_posix()}"
-                    except (ValueError, OSError):
-                        pass
+                    gemini_root = _safe_resolve(self.gemini_dir)
+                    if gemini_root is not None and _is_within(path, gemini_root):
+                        return f"~/.gemini/{path.relative_to(gemini_root).as_posix()}"
                 return f"global:{path.name}"
             if boundary is not None:
-                try:
-                    rel = path.relative_to(boundary.resolve())
-                    return f"/workspace/{rel.as_posix()}"
-                except (ValueError, OSError):
-                    return f"/workspace/{path.name}"
+                resolved_boundary = _safe_resolve(boundary)
+                if resolved_boundary is not None and _is_within(path, resolved_boundary):
+                    return f"/workspace/{path.relative_to(resolved_boundary).as_posix()}"
+                return f"/workspace/{path.name}"
         return str(path)
 
     def collect_rules(
@@ -402,27 +422,27 @@ class ContextHarness:
         seen_paths: set[Path] = set()
 
         def _add_file(scope: str, p: Path, file_boundary: Path | None) -> None:
-            try:
-                resolved = p.resolve()
-                if file_boundary is not None and not _is_within(
-                    resolved, file_boundary.resolve()
-                ):
-                    return
-            except OSError:
+            resolved = _safe_resolve(p)
+            if resolved is None:
                 return
+            if file_boundary is not None:
+                resolved_bound = _safe_resolve(file_boundary)
+                if resolved_bound is None or not _is_within(resolved, resolved_bound):
+                    return
             if resolved in seen_paths or not resolved.is_file():
                 return
             seen_paths.add(resolved)
             rule_files.append((scope, resolved, file_boundary))
 
         # Trusted global host rules (enabled in all modes including sandbox, confined to their own roots)
-        global_root = self.global_agents_dir.resolve()
+        global_root = _safe_resolve(self.global_agents_dir)
         for extra in self.extra_global_rule_files:
             _add_file("global", extra, extra.parent)
-        global_rules_dir = global_root / "rules"
-        if global_rules_dir.is_dir():
-            for md in sorted(global_rules_dir.glob("*.md")):
-                _add_file("global", md, global_root)
+        if global_root is not None:
+            global_rules_dir = global_root / "rules"
+            if global_rules_dir.is_dir():
+                for md in sorted(global_rules_dir.glob("*.md")):
+                    _add_file("global", md, global_root)
         if self.gemini_dir is not None:
             _add_file("global", self.gemini_dir / "GEMINI.md", self.gemini_dir)
 
@@ -497,11 +517,8 @@ class ContextHarness:
             for plugin_dir in plugin_children:
                 if plugin_dir.name.startswith("."):
                     continue
-                try:
-                    resolved_plugin = plugin_dir.resolve()
-                    if not resolved_plugin.is_dir():
-                        continue
-                except OSError:
+                resolved_plugin = _safe_resolve(plugin_dir)
+                if resolved_plugin is None or not resolved_plugin.is_dir():
                     continue
                 plugin_enabled = plugin_dir.name not in disabled_plugins
                 entries = _scan_skill_dir(
