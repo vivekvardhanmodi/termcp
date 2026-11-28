@@ -213,11 +213,22 @@ def validate_mode1_command(
         if cmd_name == "cd":
             # cd takes at most one directory target (ignoring options like -L, -P if any)
             target_arg = None
+            after_double_dash = False
             for arg in args:
                 cleaned_arg = _strip_quotes(arg)
-                if not cleaned_arg.startswith("-") or cleaned_arg == "--":
-                    if cleaned_arg != "--":
-                        target_arg = cleaned_arg
+                if not after_double_dash and cleaned_arg == "--":
+                    after_double_dash = True
+                    continue
+                if cleaned_arg == "-":
+                    if allowlist_cfg.allowed_roots:
+                        return (
+                            False,
+                            "Directory boundary violation: 'cd -' is forbidden when allowed_roots is configured",
+                        )
+                    target_arg = "-"
+                    break
+                if after_double_dash or not cleaned_arg.startswith("-"):
+                    target_arg = cleaned_arg
                     break
 
             # If no target arg, cd defaults to $HOME
@@ -256,3 +267,103 @@ def validate_mode1_command(
                 )
 
     return True, None
+
+
+SUDO_WRAPPER_COMMANDS = {
+    "env",
+    "command",
+    "builtin",
+    "exec",
+    "nohup",
+    "nice",
+    "time",
+    "setsid",
+    "timeout",
+    "stdbuf",
+    "ionice",
+    "chrt",
+}
+
+
+def _unquote_shell_token(token: str) -> str:
+    """Strips quotes and backslash escapes from a shell token for privilege-escalation checks."""
+    out: list[str] = []
+    i = 0
+    in_single = False
+    in_double = False
+    while i < len(token):
+        ch = token[i]
+        if ch == "\\" and not in_single and i + 1 < len(token):
+            out.append(token[i + 1])
+            i += 2
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def check_sudo_blocked(command: str) -> tuple[bool, str | None]:
+    """AST-based check for privilege-escalation binaries across chains, quotes, and wrappers.
+
+    Returns (is_blocked, reason).
+    """
+    if not command or not command.strip():
+        return False, None
+
+    tree = _PARSER.parse(command.encode("utf-8"))
+    nodes = []
+    stack = [tree.root_node]
+    while stack:
+        n = stack.pop()
+        nodes.append(n)
+        stack.extend(reversed(n.children))
+
+    for node in nodes:
+        if node.type != "command":
+            continue
+        cmd_name_node = node.child_by_field_name("name")
+        if cmd_name_node is None:
+            for c in node.children:
+                if c.type == "command_name":
+                    cmd_name_node = c
+                    break
+        if cmd_name_node is None:
+            continue
+
+        raw_name = cmd_name_node.text.decode("utf-8", errors="replace").strip()
+        clean_name = _unquote_shell_token(raw_name)
+        base = Path(clean_name).name
+
+        if base in FORBIDDEN_COMMAND_NAMES:
+            return True, f"Privilege escalation is blocked by configuration: '{raw_name}'"
+
+        # Inspect wrapper commands (e.g., env -u FOO sudo ..., nice -n 10 sudo ..., nohup env FOO=1 sudo ...)
+        if base in SUDO_WRAPPER_COMMANDS:
+            args = [
+                _unquote_shell_token(c.text.decode("utf-8", errors="replace").strip())
+                for c in node.children
+                if c != cmd_name_node
+                and c.type in ("word", "string", "raw_string", "concatenation")
+            ]
+            current_wrapper = base
+            for arg in args:
+                if not arg or arg.startswith("-"):
+                    continue
+                wrapped_base = Path(arg).name
+                if wrapped_base in FORBIDDEN_COMMAND_NAMES:
+                    return (
+                        True,
+                        f"Privilege escalation via wrapper '{current_wrapper}' is blocked by configuration: '{arg}'",
+                    )
+                if wrapped_base in SUDO_WRAPPER_COMMANDS:
+                    current_wrapper = wrapped_base
+
+    return False, None
