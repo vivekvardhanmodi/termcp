@@ -15,6 +15,7 @@ from cryptography.fernet import Fernet
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 import typer
 
 from mcp_term.audit import get_audit_path, read_audit_records
@@ -398,7 +399,7 @@ def audit(
             sess = r.get("session_id", "unknown")
             ts = r.get("timestamp", "")[:19]
             panel_title = f"[{i}] {sess} | {ts} | $ {cmd}"
-            console.print(Panel(out.strip() or "[Empty output]", title=panel_title, border_style="cyan"))
+            console.print(Panel(out.strip() or "[Empty output]", title=Text(panel_title), border_style="cyan"))
 
 
 @tunnel_app.command(name="up")
