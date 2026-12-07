@@ -150,19 +150,24 @@ async def run_workspace_fs_tool(
 
     try:
         with ctx.wm.use_workspace(workspace_id) as ws:
+            ws_config = ws.effective_config(config)
+            effective_mode = ws_config.mode
             sm = ws.shell_manager
             async with sm.lock:
                 snap_cwd = sm.cwd
                 snap_session_id = sm.session_id
 
             cwd_ok, cwd_err = validate_active_workspace_cwd(
-                snap_cwd, ws.root_path, config
+                snap_cwd,
+                ws.root_path,
+                ws_config,
+                sandbox_root=None if ws.pinned_sandbox_rule else ws.sandbox_root,
             )
             if not cwd_ok:
                 duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
                 log_audit(
                     command=audit_command,
-                    mode=current_mode,
+                    mode=effective_mode,
                     allowed=False,
                     session_id=snap_session_id,
                     workspace_id=ws.workspace_id,
@@ -176,7 +181,7 @@ async def run_workspace_fs_tool(
                     spillover_id=spillover_id,
                 )
                 return {
-                    "mode": current_mode,
+                    "mode": effective_mode,
                     "allowed": False,
                     "workspace_id": ws.workspace_id,
                     "cwd": snap_cwd,
@@ -188,7 +193,7 @@ async def run_workspace_fs_tool(
             try:
                 result = await loop.run_in_executor(
                     None,
-                    lambda: op(ws, snap_cwd, config),
+                    lambda: op(ws, snap_cwd, ws_config),
                 )
             except (FsError, OSError) as exc:
                 err_msg = str(exc)
@@ -196,7 +201,7 @@ async def run_workspace_fs_tool(
                 duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
                 log_audit(
                     command=audit_command,
-                    mode=current_mode,
+                    mode=effective_mode,
                     allowed=not blocked,
                     session_id=snap_session_id,
                     workspace_id=ws.workspace_id,
@@ -210,7 +215,7 @@ async def run_workspace_fs_tool(
                     spillover_id=spillover_id,
                 )
                 return {
-                    "mode": current_mode,
+                    "mode": effective_mode,
                     "allowed": not blocked,
                     "workspace_id": ws.workspace_id,
                     "cwd": snap_cwd,
@@ -222,7 +227,7 @@ async def run_workspace_fs_tool(
             extra_audit = audit_fields(result) if audit_fields is not None else {}
             log_audit(
                 command=audit_command,
-                mode=current_mode,
+                mode=effective_mode,
                 allowed=True,
                 session_id=snap_session_id,
                 workspace_id=ws.workspace_id,
@@ -238,7 +243,7 @@ async def run_workspace_fs_tool(
                 spillover_id=spillover_id,
             )
             return {
-                "mode": current_mode,
+                "mode": effective_mode,
                 "allowed": True,
                 "workspace_id": ws.workspace_id,
                 "cwd": snap_cwd,

@@ -125,6 +125,7 @@ Then update `BASE_URL` in `~/.config/mcp-term/secrets.env` and the Google OAuth 
 
 | Command | Description |
 |---|---|
+| `uv run mcp-term ui [--port 8765] [--no-open]` | Launch the local-only Control Plane web GUI (`127.0.0.1` only) |
 | `uv run mcp-term status` | View active mode, allowlist, sandbox settings, Funnel status, and last 5 audit entries |
 | `uv run mcp-term mode <allowlist\|sandbox\|unrestricted>` | Hot-switch runtime security mode (instant, no server restart) |
 | `uv run mcp-term allow list` | List allowed commands and settings for Mode 1 |

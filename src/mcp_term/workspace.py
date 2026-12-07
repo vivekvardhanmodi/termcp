@@ -10,16 +10,20 @@ from pathlib import Path
 import secrets
 import shutil
 import time
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Literal
 
 from mcp_term.config import (
     Config,
     ConfigManager,
     DEFAULT_CONFIG_DIR,
     DEFAULT_DATA_DIR,
+    ModeName,
+    config_for_workspace,
     get_config_path,
     get_data_dir,
     get_secrets_path,
+    match_mode_rule,
+    safe_resolve_path,
 )
 from mcp_term.context import ContextHarness
 from mcp_term.shell import StatefulShellManager
@@ -72,10 +76,7 @@ def _protected_host_dirs() -> list[Path]:
 
 def _safe_resolve(path: Path) -> Path | None:
     """Resolves path, returning None on OS errors, symlink loops (RuntimeError), or null bytes (ValueError)."""
-    try:
-        return path.resolve()
-    except (OSError, RuntimeError, ValueError):
-        return None
+    return safe_resolve_path(path, follow_symlinks=True)
 
 
 def _is_protected_host_path(candidate: Path) -> bool:
@@ -145,87 +146,204 @@ def _validate_sandbox_candidate(
     return True, "/workspace" if rel_posix == "." else f"/workspace/{rel_posix}", None
 
 
-def validate_workspace_path(
-    raw_path: str, config: Config
-) -> tuple[bool, str | None, str | None]:
-    """Validates and normalizes a workspace path for create_workspace().
+@dataclass(frozen=True)
+class WorkspacePathResolution:
+    """Result of validating and resolving a workspace creation path against config and ModeRules."""
 
-    Returns (allowed, normalized_cwd_or_None, error_message_or_None).
-    """
+    allowed: bool
+    resolved_cwd: str | None
+    error: str | None
+    effective_mode: ModeName
+    host_root_path: str | None = None
+    sandbox_root: str | None = None
+    is_sandbox: bool = False
+    pinned_sandbox_rule: bool = False
+
+
+def resolve_workspace_path(
+    raw_path: str, config: Config
+) -> WorkspacePathResolution:
+    """Validates and normalizes a workspace path for create_workspace(), honoring ModeRules."""
     cleaned = raw_path.strip() if isinstance(raw_path, str) else ""
     if not cleaned:
-        return (
-            False,
-            None,
-            "Invalid empty workspace path. Provide an absolute directory path (or '/workspace' in sandbox mode).",
+        return WorkspacePathResolution(
+            allowed=False,
+            resolved_cwd=None,
+            error="Invalid empty workspace path. Provide an absolute directory path (or '/workspace' in sandbox mode).",
+            effective_mode=config.mode,
         )
     if "\x00" in cleaned:
-        return False, None, "Invalid workspace path: contains null byte."
+        return WorkspacePathResolution(
+            allowed=False,
+            resolved_cwd=None,
+            error="Invalid workspace path: contains null byte.",
+            effective_mode=config.mode,
+        )
 
-    if config.mode == "sandbox":
+    def _enter_sandbox_root(
+        candidate: Path,
+        raw_sb_root: str,
+        *,
+        pinned_rule: bool,
+        lexical_check: Path | None = None,
+        lexical_root: Path | None = None,
+    ) -> WorkspacePathResolution:
+        ws_root = _safe_resolve(Path(raw_sb_root).expanduser())
+        if ws_root is None or _is_protected_host_path(ws_root):
+            return WorkspacePathResolution(
+                allowed=False,
+                resolved_cwd=None,
+                error="Invalid sandbox workspace configuration.",
+                effective_mode="sandbox",
+            )
+        target_candidate = candidate
+        if lexical_check is not None:
+            lex_base = lexical_root or ws_root
+            if not _is_within(lexical_check, lex_base):
+                return WorkspacePathResolution(
+                    allowed=False,
+                    resolved_cwd=None,
+                    error=(
+                        f"Blocked: path '{cleaned}' is outside sandbox workspace. "
+                        "In sandbox mode, provide '/workspace' or a path inside the configured sandbox.workspace_dir."
+                    ),
+                    effective_mode="sandbox",
+                )
+            target_candidate = ws_root / lexical_check.relative_to(lex_base)
+        ok, norm_cwd, err = _validate_sandbox_candidate(target_candidate, ws_root, cleaned)
+        return WorkspacePathResolution(
+            allowed=ok,
+            resolved_cwd=norm_cwd,
+            error=err,
+            effective_mode="sandbox",
+            host_root_path=str(ws_root) if ok else None,
+            sandbox_root=str(ws_root) if ok else None,
+            is_sandbox=True,
+            pinned_sandbox_rule=pinned_rule,
+        )
+
+    if config.mode == "sandbox" and (
+        cleaned == "/workspace" or cleaned.startswith("/workspace/")
+    ):
         ws_root = _safe_resolve(Path(config.sandbox.workspace_dir).expanduser())
         if ws_root is None:
-            return False, None, "Invalid sandbox workspace configuration."
-
-        if cleaned == "/workspace" or cleaned.startswith("/workspace/"):
-            rel = "" if cleaned == "/workspace" else cleaned[len("/workspace/") :].lstrip("/")
-            raw_candidate = ws_root / rel if rel else ws_root
-            return _validate_sandbox_candidate(raw_candidate, ws_root, cleaned)
-
-        if not (cleaned.startswith("/") or cleaned == "~" or cleaned.startswith("~/")):
-            return (
-                False,
-                None,
-                "Invalid relative workspace path. In sandbox mode, provide '/workspace' or an absolute path inside the configured sandbox.workspace_dir.",
+            return WorkspacePathResolution(
+                allowed=False,
+                resolved_cwd=None,
+                error="Invalid sandbox workspace configuration.",
+                effective_mode="sandbox",
             )
+        rel = "" if cleaned == "/workspace" else cleaned[len("/workspace/") :].lstrip("/")
+        raw_candidate = ws_root / rel if rel else ws_root
+        return _enter_sandbox_root(raw_candidate, str(ws_root), pinned_rule=False)
 
-        lexical = Path(os.path.normpath(str(Path(cleaned).expanduser())))
-        if not _is_within(lexical, ws_root):
-            return (
-                False,
-                None,
-                f"Blocked: path '{cleaned}' is outside sandbox workspace. In sandbox mode, provide '/workspace' or a path inside the configured sandbox.workspace_dir.",
-            )
-        return _validate_sandbox_candidate(lexical, ws_root, cleaned)
+    if not (cleaned.startswith("/") or cleaned == "~" or cleaned.startswith("~/")):
+        msg = (
+            "Invalid relative workspace path. In sandbox mode, provide '/workspace' or an absolute path inside the configured sandbox.workspace_dir."
+            if config.mode == "sandbox"
+            else "Invalid relative workspace path. Provide an absolute directory path (e.g. '/home/user/project')."
+        )
+        return WorkspacePathResolution(
+            allowed=False,
+            resolved_cwd=None,
+            error=msg,
+            effective_mode=config.mode,
+        )
+
+    lexical = safe_resolve_path(cleaned, follow_symlinks=False)
+    if lexical is None:
+        return WorkspacePathResolution(
+            allowed=False,
+            resolved_cwd=None,
+            error=f"Invalid workspace path: '{cleaned}'.",
+            effective_mode=config.mode,
+        )
+
+    # Check lexical ModeRules BEFORE following symlinks so symlinks inside a sandbox-pinned
+    # folder cannot escape the sandbox check via target resolution.
+    lex_match = match_mode_rule(lexical, config, follow_symlinks=False)
+    if lex_match.mode == "sandbox":
+        lex_rule_root = (
+            safe_resolve_path(lex_match.sandbox_root, follow_symlinks=False)
+            if lex_match.sandbox_root
+            else None
+        )
+        return _enter_sandbox_root(
+            lexical,
+            lex_match.sandbox_root or config.sandbox.workspace_dir,
+            pinned_rule=(lex_match.sandbox_root is not None),
+            lexical_check=lexical,
+            lexical_root=lex_rule_root,
+        )
 
     # Mode 1 (allowlist) & Mode 3 (unrestricted): resolve & check boundaries BEFORE exists/is_dir
-    if not (cleaned.startswith("/") or cleaned == "~" or cleaned.startswith("~/")):
-        return (
-            False,
-            None,
-            "Invalid relative workspace path. Provide an absolute directory path (e.g. '/home/user/project').",
-        )
-
     resolved = _safe_resolve(Path(cleaned).expanduser())
     if resolved is None:
-        return False, None, f"Invalid workspace path: '{cleaned}'."
-
-    if _is_protected_host_path(resolved):
-        return (
-            False,
-            None,
-            f"Blocked: access to mcp-term configuration or data directory '{cleaned}' is forbidden.",
+        return WorkspacePathResolution(
+            allowed=False,
+            resolved_cwd=None,
+            error=f"Invalid workspace path: '{cleaned}'.",
+            effective_mode=lex_match.mode,
         )
 
-    if config.mode == "allowlist" and config.allowlist.allowed_roots:
+    if _is_protected_host_path(resolved):
+        return WorkspacePathResolution(
+            allowed=False,
+            resolved_cwd=None,
+            error=f"Blocked: access to mcp-term configuration or data directory '{cleaned}' is forbidden.",
+            effective_mode=lex_match.mode,
+        )
+
+    can_match = match_mode_rule(resolved, config, follow_symlinks=True)
+    if can_match.mode == "sandbox":
+        return _enter_sandbox_root(
+            resolved,
+            can_match.sandbox_root or config.sandbox.workspace_dir,
+            pinned_rule=(can_match.sandbox_root is not None),
+            lexical_check=resolved,
+        )
+
+    if can_match.mode == "allowlist" and config.allowlist.allowed_roots:
         canonical_roots = _resolve_allowed_roots(config.allowlist.allowed_roots)
         if not any(_is_within(resolved, root) for root in canonical_roots):
-            return (
-                False,
-                None,
-                f"Blocked: Directory boundary violation: '{cleaned}' is outside allowed_roots.",
+            return WorkspacePathResolution(
+                allowed=False,
+                resolved_cwd=None,
+                error=f"Blocked: Directory boundary violation: '{cleaned}' is outside allowed_roots.",
+                effective_mode=can_match.mode,
             )
 
     if not resolved.exists():
-        return False, None, f"Directory does not exist: '{cleaned}'."
+        return WorkspacePathResolution(
+            allowed=False,
+            resolved_cwd=None,
+            error=f"Directory does not exist: '{cleaned}'.",
+            effective_mode=can_match.mode,
+        )
     if not resolved.is_dir():
-        return False, None, f"Path is not a directory: '{cleaned}'."
+        return WorkspacePathResolution(
+            allowed=False,
+            resolved_cwd=None,
+            error=f"Path is not a directory: '{cleaned}'.",
+            effective_mode=can_match.mode,
+        )
 
-    return True, str(resolved), None
+    return WorkspacePathResolution(
+        allowed=True,
+        resolved_cwd=str(resolved),
+        error=None,
+        effective_mode=can_match.mode,
+        host_root_path=str(resolved),
+        is_sandbox=False,
+    )
 
 
 def validate_active_workspace_cwd(
-    cwd: str, root_path: str, config: Config
+    cwd: str,
+    root_path: str,
+    config: Config,
+    *,
+    sandbox_root: str | None = None,
 ) -> tuple[bool, str | None]:
     """Re-verifies an existing workspace's cwd/root_path against the current active config after hot-reload."""
     is_virtual_sandbox = (
@@ -241,6 +359,14 @@ def validate_active_workspace_cwd(
                 "Workspace was created outside sandbox mode, which is not valid after switching to sandbox mode. "
                 "Call create_workspace(path='/workspace') to create a sandbox workspace.",
             )
+        if sandbox_root is not None:
+            expected = _safe_resolve(Path(config.sandbox.workspace_dir).expanduser())
+            actual = _safe_resolve(Path(sandbox_root))
+            if expected is None or actual is None or expected != actual:
+                return (
+                    False,
+                    "Sandbox Root configuration changed; close and reopen the Task Workspace.",
+                )
         return True, None
 
     if is_virtual_sandbox:
@@ -283,6 +409,39 @@ class Workspace:
     spillover_dir: Path | None = None
     in_flight: int = 0
     closing: bool = False
+    host_root_path: str | None = None
+    sandbox_root: str | None = None
+    is_sandbox: bool = False
+    pinned_sandbox_rule: bool = False
+    mode_override: Literal["allowlist", "unrestricted"] | None = None
+
+    def resolve_config_mode(self, base_config: Config) -> ModeName:
+        """Returns the Security Mode derived from global config and ModeRules (ignoring ModeOverride)."""
+        if self.is_sandbox:
+            target = self.host_root_path or self.sandbox_root or base_config.sandbox.workspace_dir
+            matched = match_mode_rule(target, base_config)
+            if self.pinned_sandbox_rule:
+                return matched.mode
+            return matched.mode if matched.matched_rule_root is not None else base_config.mode
+        target = self.host_root_path or self.root_path
+        return match_mode_rule(target, base_config).mode
+
+    def effective_config(self, base_config: Config) -> Config:
+        """Returns a Config view adjusted for this workspace's effective Security Mode and Sandbox Root."""
+        rule_mode = self.resolve_config_mode(base_config)
+        if self.is_sandbox:
+            return config_for_workspace(
+                base_config, mode=rule_mode, sandbox_root=self.sandbox_root
+            )
+        # Newly configured sandbox ModeRules take precedence over a stale host ModeOverride.
+        if rule_mode == "sandbox":
+            return config_for_workspace(base_config, mode="sandbox")
+        eff_mode = (
+            self.mode_override
+            if self.mode_override is not None
+            else rule_mode
+        )
+        return config_for_workspace(base_config, mode=eff_mode)
 
     def ensure_spillover_dir(self) -> Path:
         """Creates and returns this workspace's private spillover directory (0700)."""
@@ -430,11 +589,13 @@ class WorkspaceManager:
         initial_cwd: str,
         cleaned_key: str | None,
         reuse_existing: bool,
+        *,
+        sandbox_root: str | None = None,
     ) -> Workspace | None:
         if cleaned_key is not None:
             for ws in self._workspaces.values():
                 if not ws.closing and ws.key == cleaned_key:
-                    if ws.root_path != initial_cwd:
+                    if ws.root_path != initial_cwd or ws.sandbox_root != sandbox_root:
                         raise WorkspaceKeyConflictError(
                             f"Workspace key '{cleaned_key}' is already bound to '{ws.root_path}' "
                             f"and cannot be reused for '{initial_cwd}'."
@@ -448,7 +609,10 @@ class WorkspaceManager:
             candidates = [
                 ws
                 for ws in self._workspaces.values()
-                if not ws.closing and ws.root_path == initial_cwd and ws.key is None
+                if not ws.closing
+                and ws.root_path == initial_cwd
+                and ws.sandbox_root == sandbox_root
+                and ws.key is None
             ]
             if not candidates:
                 return None
@@ -459,7 +623,9 @@ class WorkspaceManager:
         candidates = [
             ws
             for ws in self._workspaces.values()
-            if not ws.closing and ws.root_path == initial_cwd
+            if not ws.closing
+            and ws.root_path == initial_cwd
+            and ws.sandbox_root == sandbox_root
         ]
         if not candidates:
             return None
@@ -470,6 +636,11 @@ class WorkspaceManager:
         initial_cwd: str,
         key: str | None = None,
         reuse_existing: bool = False,
+        *,
+        host_root_path: str | None = None,
+        sandbox_root: str | None = None,
+        is_sandbox: bool | None = None,
+        pinned_sandbox_rule: bool = False,
     ) -> tuple[Workspace, bool]:
         """Creates or re-attaches an isolated workspace anchored at initial_cwd.
 
@@ -478,11 +649,17 @@ class WorkspaceManager:
         """
         self.reap_expired()
         cleaned_key = key.strip() if isinstance(key, str) and key.strip() else None
+        inferred_sandbox = (
+            is_sandbox
+            if is_sandbox is not None
+            else (initial_cwd == "/workspace" or initial_cwd.startswith("/workspace/"))
+        )
 
         existing = self._find_reattach_candidate(
             initial_cwd=initial_cwd,
             cleaned_key=cleaned_key,
             reuse_existing=reuse_existing,
+            sandbox_root=sandbox_root,
         )
         if existing is not None:
             existing.last_used = self._clock()
@@ -492,22 +669,91 @@ class WorkspaceManager:
         ws_id = self._generate_id()
         spillover_dir = get_data_dir() / "spillover" / ws_id
 
+        sm = StatefulShellManager(
+            config_manager=self._config_manager,
+            initial_cwd=initial_cwd,
+            spillover_dir=spillover_dir,
+        )
         ws = Workspace(
             workspace_id=ws_id,
             root_path=initial_cwd,
-            shell_manager=StatefulShellManager(
-                config_manager=self._config_manager,
-                initial_cwd=initial_cwd,
-                spillover_dir=spillover_dir,
-            ),
+            shell_manager=sm,
             context_harness=self._clone_context_harness(),
             last_used=self._clock(),
             key=cleaned_key,
             spillover_dir=spillover_dir,
+            host_root_path=host_root_path or sandbox_root or initial_cwd,
+            sandbox_root=sandbox_root,
+            is_sandbox=inferred_sandbox,
+            pinned_sandbox_rule=pinned_sandbox_rule,
         )
+        sm.set_config_resolver(ws.effective_config)
         ws.ensure_spillover_dir()
         self._workspaces[ws_id] = ws
         return ws, False
+
+    def peek_workspace_mode(self, workspace_id: str, base_config: Config) -> ModeName | None:
+        """Returns an active workspace's effective mode without refreshing last_used, or None."""
+        cleaned_id = workspace_id.strip() if isinstance(workspace_id, str) else ""
+        ws = self._workspaces.get(cleaned_id)
+        if ws is None or ws.closing:
+            return None
+        return ws.effective_config(base_config).mode
+
+    def set_workspace_mode_override(
+        self,
+        workspace_id: str,
+        mode: Literal["allowlist", "unrestricted"] | None,
+    ) -> Workspace:
+        """Applies or clears an operator ModeOverride on an active host workspace."""
+        self.reap_expired()
+        ws = self._get_explicit_workspace(workspace_id)
+        if ws.is_sandbox:
+            raise ValueError(
+                "Cannot switch a sandbox workspace to allowlist/unrestricted mid-flight. "
+                "Close and reopen the workspace instead."
+            )
+        if mode is not None and mode not in ("allowlist", "unrestricted"):
+            raise ValueError(
+                "Live ModeOverride only supports 'allowlist', 'unrestricted', or None (clear)."
+            )
+        ws.mode_override = mode
+        return ws
+
+    async def list_workspaces(self, base_config: Config | None = None) -> list[dict[str, Any]]:
+        """Returns live JSON-serializable snapshots for all active Task Workspaces."""
+        self.reap_expired()
+        cfg = base_config if base_config is not None else self._config_manager.get_config()[0]
+        now = self._clock()
+        ttl = self.idle_ttl_seconds
+        snapshots: list[dict[str, Any]] = []
+        for ws in list(self._workspaces.values()):
+            if ws.closing:
+                continue
+            eff_cfg = ws.effective_config(cfg)
+            idle_sec = max(0.0, now - ws.last_used)
+            sessions = await ws.shell_manager.describe_sessions()
+            snapshots.append(
+                {
+                    "workspace_id": ws.workspace_id,
+                    "key": ws.key,
+                    "root_path": ws.root_path,
+                    "host_root_path": ws.host_root_path,
+                    "cwd": ws.shell_manager.cwd,
+                    "is_sandbox": ws.is_sandbox,
+                    "sandbox_root": ws.sandbox_root,
+                    "pinned_sandbox_rule": ws.pinned_sandbox_rule,
+                    "config_mode": ws.resolve_config_mode(cfg),
+                    "mode_override": ws.mode_override,
+                    "effective_mode": eff_cfg.mode,
+                    "in_flight": ws.in_flight,
+                    "idle_seconds": round(idle_sec, 1),
+                    "ttl_remaining_seconds": round(max(0.0, ttl - idle_sec), 1),
+                    "loaded_skills": sorted(ws.context_harness._loaded_skills.keys()),
+                    "sessions": sessions,
+                }
+            )
+        return snapshots
 
     def close_workspace(self, workspace_id: str) -> bool:
         """Closes and removes an active workspace (draining if in-flight). Returns True if active."""

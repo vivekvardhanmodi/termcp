@@ -12,7 +12,7 @@ from pydantic import Field
 
 from mcp_term.audit import log_audit
 from mcp_term.policy import check_sudo_blocked, validate_mode1_command
-from mcp_term.shell import ModeSwitchError
+from mcp_term.shell import ModeChangedError, ModeSwitchError
 from mcp_term.tools.common import ToolContext, shell_error_response
 from mcp_term.workspace import (
     CrossWorkspaceError,
@@ -114,16 +114,121 @@ def register_shell_tools(mcp: FastMCP, ctx: ToolContext) -> None:
                 sm = ws.shell_manager
                 ch = ws.context_harness
 
-                # Standalone reset
-                if reset and not command.strip():
+                for _attempt in range(3):
+                    config, _ = ctx.cm.get_config()
+                    ws_config = ws.effective_config(config)
+                    ws_mode = ws_config.mode
+                    sb_root_check = None if ws.pinned_sandbox_rule else ws.sandbox_root
+
+                    # Standalone reset
+                    if reset and not command.strip():
+                        cwd_ok, cwd_err = validate_active_workspace_cwd(
+                            sm.initial_cwd or sm.cwd,
+                            ws.root_path,
+                            ws_config,
+                            sandbox_root=sb_root_check,
+                        )
+                        if not cwd_ok:
+                            return shell_error_response(
+                                start_time=start_time,
+                                command="<reset>",
+                                mode=ws_mode,
+                                allowed=False,
+                                workspace_id=ws.workspace_id,
+                                session_id=sm.session_id,
+                                cwd=sm.cwd,
+                                error=cwd_err,
+                                user=user_email,
+                                tool="exec_command",
+                            )
+                        try:
+                            res = await sm.exec_command("", reset=True, expected_mode=ws_mode)
+                        except ModeChangedError:
+                            continue
+                        except RuntimeError as exc:
+                            return shell_error_response(
+                                start_time=start_time,
+                                command="<reset>",
+                                mode=ws_mode,
+                                allowed=True,
+                                workspace_id=ws.workspace_id,
+                                session_id=sm.session_id,
+                                cwd=sm.cwd,
+                                error=str(exc),
+                                user=user_email,
+                                tool="exec_command",
+                            )
+                        ch.reset()
+                        delta = ch.get_delta_context(
+                            cwd=res.cwd,
+                            mode=ws_mode,
+                            sandbox_workspace_dir=ws_config.sandbox.workspace_dir,
+                            force=True,
+                        )
+                        duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
+                        log_audit(
+                            command="<reset>",
+                            mode=ws_mode,
+                            allowed=True,
+                            session_id=res.session_id,
+                            workspace_id=ws.workspace_id,
+                            duration_ms=duration_ms,
+                            output="",
+                            exit_code=0,
+                            cwd=res.cwd,
+                            timed_out=False,
+                            session_reset=True,
+                            error=None,
+                            user=user_email,
+                            tool="exec_command",
+                        )
+                        payload: dict[str, Any] = {
+                            "mode": ws_mode,
+                            "allowed": True,
+                            "workspace_id": ws.workspace_id,
+                            "session_id": res.session_id,
+                            "running": False,
+                            "exit_code": 0,
+                            "cwd": res.cwd,
+                            "output": "",
+                            "total_bytes": res.total_bytes,
+                            "shown_bytes": res.shown_bytes,
+                            "total_lines": res.total_lines,
+                            "truncated": res.truncated,
+                            "spillover_id": res.spillover_id,
+                            "spillover_truncated": res.spillover_truncated,
+                            "timed_out": False,
+                            "session_reset": True,
+                            "error": None,
+                        }
+                        payload.update(delta)
+                        return payload
+
+                    target_state = sm.target_state_for(ws_config)
+                    will_respawn = (
+                        reset
+                        or (sm.spawned_state is not None and sm.spawned_state != target_state)
+                        or (
+                            pty
+                            and (
+                                sm.primary_session is None
+                                or sm.primary_session.proc.poll() is not None
+                            )
+                        )
+                    )
+                    base_cwd = (sm.initial_cwd or str(Path.home())) if will_respawn else sm.cwd
+
                     cwd_ok, cwd_err = validate_active_workspace_cwd(
-                        sm.initial_cwd or sm.cwd, ws.root_path, config
+                        base_cwd,
+                        ws.root_path,
+                        ws_config,
+                        sandbox_root=sb_root_check,
                     )
                     if not cwd_ok:
                         return shell_error_response(
                             start_time=start_time,
-                            command="<reset>",
-                            mode=current_mode,
+                            command=command,
+                            mode=ws_mode,
                             allowed=False,
                             workspace_id=ws.workspace_id,
                             session_id=sm.session_id,
@@ -132,13 +237,89 @@ def register_shell_tools(mcp: FastMCP, ctx: ToolContext) -> None:
                             user=user_email,
                             tool="exec_command",
                         )
+
+                    # Mode 1 (Allowlist) validation — use post-reset/respawn cwd
+                    if ws_mode == "allowlist":
+                        validation_cwd = base_cwd
+                        if workdir and workdir.strip():
+                            cd_cmd = f"cd -- {shlex.quote(workdir.strip())}"
+                            cd_ok, cd_err = validate_mode1_command(cd_cmd, ws_config, cwd=base_cwd)
+                            if not cd_ok:
+                                return shell_error_response(
+                                    start_time=start_time,
+                                    command=f"[workdir={workdir}] {command}",
+                                    mode=ws_mode,
+                                    allowed=False,
+                                    workspace_id=ws.workspace_id,
+                                    session_id=sm.session_id,
+                                    cwd=sm.cwd,
+                                    error=cd_err,
+                                    user=user_email,
+                                    tool="exec_command",
+                                )
+                            wd_path = Path(workdir.strip()).expanduser()
+                            if not wd_path.is_absolute():
+                                wd_path = Path(base_cwd) / wd_path
+                            validation_cwd = str(wd_path.resolve())
+
+                        allowed, error_reason = validate_mode1_command(
+                            command, ws_config, cwd=validation_cwd
+                        )
+                        if not allowed:
+                            return shell_error_response(
+                                start_time=start_time,
+                                command=command,
+                                mode=ws_mode,
+                                allowed=False,
+                                workspace_id=ws.workspace_id,
+                                session_id=sm.session_id,
+                                cwd=sm.cwd,
+                                error=error_reason,
+                                user=user_email,
+                                tool="exec_command",
+                            )
+
+                    # AST-based block_sudo check for sandbox and unrestricted modes
+                    block_sudo = (
+                        (ws_mode == "sandbox" and ws_config.sandbox.block_sudo)
+                        or (ws_mode == "unrestricted" and ws_config.unrestricted.block_sudo)
+                    )
+                    if block_sudo:
+                        is_blocked, reason = check_sudo_blocked(command)
+                        if is_blocked:
+                            return shell_error_response(
+                                start_time=start_time,
+                                command=command,
+                                mode=ws_mode,
+                                allowed=False,
+                                workspace_id=ws.workspace_id,
+                                session_id=sm.session_id,
+                                cwd=sm.cwd,
+                                error=reason,
+                                user=user_email,
+                                tool="exec_command",
+                            )
+
+                    # Execute command (verifies expected_mode == ws_mode under sm.lock)
                     try:
-                        res = await sm.exec_command("", reset=True)
+                        res = await sm.exec_command(
+                            command,
+                            workdir=workdir,
+                            yield_time_ms=yield_time_ms,
+                            max_output_bytes=max_output_bytes,
+                            reset=reset,
+                            raw_pty=raw_pty,
+                            pty=pty,
+                            expected_mode=ws_mode,
+                        )
+                        break
+                    except ModeChangedError:
+                        continue
                     except RuntimeError as exc:
                         return shell_error_response(
                             start_time=start_time,
-                            command="<reset>",
-                            mode=current_mode,
+                            command=command,
+                            mode=ws_mode,
                             allowed=True,
                             workspace_id=ws.workspace_id,
                             session_id=sm.session_id,
@@ -147,165 +328,16 @@ def register_shell_tools(mcp: FastMCP, ctx: ToolContext) -> None:
                             user=user_email,
                             tool="exec_command",
                         )
-                    ch.reset()
-                    delta = ch.get_delta_context(
-                        cwd=res.cwd,
-                        mode=current_mode,
-                        sandbox_workspace_dir=config.sandbox.workspace_dir,
-                        force=True,
-                    )
-                    duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
-                    log_audit(
-                        command="<reset>",
-                        mode=current_mode,
-                        allowed=True,
-                        session_id=res.session_id,
-                        workspace_id=ws.workspace_id,
-                        duration_ms=duration_ms,
-                        output="",
-                        exit_code=0,
-                        cwd=res.cwd,
-                        timed_out=False,
-                        session_reset=True,
-                        error=None,
-                        user=user_email,
-                        tool="exec_command",
-                    )
-                    payload: dict[str, Any] = {
-                        "mode": current_mode,
-                        "allowed": True,
-                        "workspace_id": ws.workspace_id,
-                        "session_id": res.session_id,
-                        "running": False,
-                        "exit_code": 0,
-                        "cwd": res.cwd,
-                        "output": "",
-                        "total_bytes": res.total_bytes,
-                        "shown_bytes": res.shown_bytes,
-                        "total_lines": res.total_lines,
-                        "truncated": res.truncated,
-                        "spillover_id": res.spillover_id,
-                        "spillover_truncated": res.spillover_truncated,
-                        "timed_out": False,
-                        "session_reset": True,
-                        "error": None,
-                    }
-                    payload.update(delta)
-                    return payload
-
-                will_respawn = (
-                    reset
-                    or (sm.spawned_state is not None and sm.spawned_state[0] != current_mode)
-                    or (
-                        pty
-                        and (
-                            sm.primary_session is None
-                            or sm.primary_session.proc.poll() is not None
-                        )
-                    )
-                )
-                base_cwd = (sm.initial_cwd or str(Path.home())) if will_respawn else sm.cwd
-
-                cwd_ok, cwd_err = validate_active_workspace_cwd(
-                    base_cwd, ws.root_path, config
-                )
-                if not cwd_ok:
+                else:
                     return shell_error_response(
                         start_time=start_time,
                         command=command,
-                        mode=current_mode,
+                        mode=ws_mode,
                         allowed=False,
                         workspace_id=ws.workspace_id,
                         session_id=sm.session_id,
                         cwd=sm.cwd,
-                        error=cwd_err,
-                        user=user_email,
-                        tool="exec_command",
-                    )
-
-                # Mode 1 (Allowlist) validation — use post-reset/respawn cwd
-                if current_mode == "allowlist":
-                    validation_cwd = base_cwd
-                    if workdir and workdir.strip():
-                        cd_cmd = f"cd -- {shlex.quote(workdir.strip())}"
-                        cd_ok, cd_err = validate_mode1_command(cd_cmd, config, cwd=base_cwd)
-                        if not cd_ok:
-                            return shell_error_response(
-                                start_time=start_time,
-                                command=f"[workdir={workdir}] {command}",
-                                mode=current_mode,
-                                allowed=False,
-                                workspace_id=ws.workspace_id,
-                                session_id=sm.session_id,
-                                cwd=sm.cwd,
-                                error=cd_err,
-                                user=user_email,
-                                tool="exec_command",
-                            )
-                        wd_path = Path(workdir.strip()).expanduser()
-                        if not wd_path.is_absolute():
-                            wd_path = Path(base_cwd) / wd_path
-                        validation_cwd = str(wd_path.resolve())
-
-                    allowed, error_reason = validate_mode1_command(
-                        command, config, cwd=validation_cwd
-                    )
-                    if not allowed:
-                        return shell_error_response(
-                            start_time=start_time,
-                            command=command,
-                            mode=current_mode,
-                            allowed=False,
-                            workspace_id=ws.workspace_id,
-                            session_id=sm.session_id,
-                            cwd=sm.cwd,
-                            error=error_reason,
-                            user=user_email,
-                            tool="exec_command",
-                        )
-
-                # AST-based block_sudo check for sandbox and unrestricted modes
-                block_sudo = (
-                    (current_mode == "sandbox" and config.sandbox.block_sudo)
-                    or (current_mode == "unrestricted" and config.unrestricted.block_sudo)
-                )
-                if block_sudo:
-                    is_blocked, reason = check_sudo_blocked(command)
-                    if is_blocked:
-                        return shell_error_response(
-                            start_time=start_time,
-                            command=command,
-                            mode=current_mode,
-                            allowed=False,
-                            workspace_id=ws.workspace_id,
-                            session_id=sm.session_id,
-                            cwd=sm.cwd,
-                            error=reason,
-                            user=user_email,
-                            tool="exec_command",
-                        )
-
-                # Execute command
-                try:
-                    res = await sm.exec_command(
-                        command,
-                        workdir=workdir,
-                        yield_time_ms=yield_time_ms,
-                        max_output_bytes=max_output_bytes,
-                        reset=reset,
-                        raw_pty=raw_pty,
-                        pty=pty,
-                    )
-                except RuntimeError as exc:
-                    return shell_error_response(
-                        start_time=start_time,
-                        command=command,
-                        mode=current_mode,
-                        allowed=True,
-                        workspace_id=ws.workspace_id,
-                        session_id=sm.session_id,
-                        cwd=sm.cwd,
-                        error=str(exc),
+                        error="Security mode changed concurrently during command validation; retry.",
                         user=user_email,
                         tool="exec_command",
                     )
@@ -313,7 +345,7 @@ def register_shell_tools(mcp: FastMCP, ctx: ToolContext) -> None:
                 duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
                 log_audit(
                     command=command,
-                    mode=current_mode,
+                    mode=ws_mode,
                     allowed=True,
                     session_id=res.session_id,
                     workspace_id=ws.workspace_id,
@@ -336,13 +368,13 @@ def register_shell_tools(mcp: FastMCP, ctx: ToolContext) -> None:
                     ch.reset()
                 delta = ch.get_delta_context(
                     cwd=res.cwd,
-                    mode=current_mode,
-                    sandbox_workspace_dir=config.sandbox.workspace_dir,
+                    mode=ws_mode,
+                    sandbox_workspace_dir=ws_config.sandbox.workspace_dir,
                     force=res.session_reset,
                 )
 
                 response: dict[str, Any] = {
-                    "mode": current_mode,
+                    "mode": ws_mode,
                     "allowed": True,
                     "workspace_id": ws.workspace_id,
                     "session_id": res.session_id,
@@ -445,73 +477,95 @@ def register_shell_tools(mcp: FastMCP, ctx: ToolContext) -> None:
                 sm = ws.shell_manager
                 ch = ws.context_harness
 
-                # In Mode 1 (allowlist), only polling (chars='') or Ctrl+C (chars='\x03') is permitted
-                if current_mode == "allowlist" and chars not in ("", "\x03"):
-                    reason = (
-                        "Blocked: in allowlist mode, write_stdin only permits polling (chars='') "
-                        "or interrupt (chars='\\x03')."
-                    )
+                for _attempt in range(3):
+                    config, _ = ctx.cm.get_config()
+                    ws_config = ws.effective_config(config)
+                    ws_mode = ws_config.mode
+
+                    # In Mode 1 (allowlist), only polling (chars='') or Ctrl+C (chars='\x03') is permitted
+                    if ws_mode == "allowlist" and chars not in ("", "\x03"):
+                        reason = (
+                            "Blocked: in allowlist mode, write_stdin only permits polling (chars='') "
+                            "or interrupt (chars='\\x03')."
+                        )
+                        return shell_error_response(
+                            start_time=start_time,
+                            command=f"<write_stdin:{session_id}> {chars!r}",
+                            mode=ws_mode,
+                            allowed=False,
+                            workspace_id=ws.workspace_id,
+                            session_id=session_id,
+                            cwd=sm.cwd,
+                            error=reason,
+                            user=user_email,
+                            tool="write_stdin",
+                        )
+
+                    try:
+                        res = await sm.write_stdin(
+                            session_id,
+                            chars=chars,
+                            yield_time_ms=yield_time_ms,
+                            max_output_bytes=max_output_bytes,
+                            raw_pty=raw_pty,
+                            expected_mode=ws_mode,
+                        )
+                        break
+                    except ModeChangedError:
+                        continue
+                    except ModeSwitchError as exc:
+                        ch.reset()
+                        return shell_error_response(
+                            start_time=start_time,
+                            command=f"<write_stdin:{session_id}> {chars!r}",
+                            mode=ws_mode,
+                            allowed=True,
+                            workspace_id=ws.workspace_id,
+                            session_id=sm.session_id,
+                            cwd=sm.cwd,
+                            error=str(exc),
+                            user=user_email,
+                            session_reset=True,
+                            tool="write_stdin",
+                        )
+                    except KeyError as exc:
+                        err_msg = exc.args[0] if exc.args else str(exc)
+                        return shell_error_response(
+                            start_time=start_time,
+                            command=f"<write_stdin:{session_id}> {chars!r}",
+                            mode=ws_mode,
+                            allowed=True,
+                            workspace_id=ws.workspace_id,
+                            session_id=session_id,
+                            cwd=sm.cwd,
+                            error=err_msg,
+                            user=user_email,
+                            tool="write_stdin",
+                        )
+                    except (RuntimeError, ValueError) as exc:
+                        is_blocked = isinstance(exc, ValueError)
+                        return shell_error_response(
+                            start_time=start_time,
+                            command=f"<write_stdin:{session_id}> {chars!r}",
+                            mode=ws_mode,
+                            allowed=not is_blocked,
+                            workspace_id=ws.workspace_id,
+                            session_id=session_id,
+                            cwd=sm.cwd,
+                            error=str(exc),
+                            user=user_email,
+                            tool="write_stdin",
+                        )
+                else:
                     return shell_error_response(
                         start_time=start_time,
                         command=f"<write_stdin:{session_id}> {chars!r}",
-                        mode=current_mode,
+                        mode=ws_mode,
                         allowed=False,
                         workspace_id=ws.workspace_id,
                         session_id=session_id,
                         cwd=sm.cwd,
-                        error=reason,
-                        user=user_email,
-                        tool="write_stdin",
-                    )
-
-                try:
-                    res = await sm.write_stdin(
-                        session_id,
-                        chars=chars,
-                        yield_time_ms=yield_time_ms,
-                        max_output_bytes=max_output_bytes,
-                        raw_pty=raw_pty,
-                    )
-                except ModeSwitchError as exc:
-                    ch.reset()
-                    return shell_error_response(
-                        start_time=start_time,
-                        command=f"<write_stdin:{session_id}> {chars!r}",
-                        mode=current_mode,
-                        allowed=True,
-                        workspace_id=ws.workspace_id,
-                        session_id=sm.session_id,
-                        cwd=sm.cwd,
-                        error=str(exc),
-                        user=user_email,
-                        session_reset=True,
-                        tool="write_stdin",
-                    )
-                except KeyError as exc:
-                    err_msg = exc.args[0] if exc.args else str(exc)
-                    return shell_error_response(
-                        start_time=start_time,
-                        command=f"<write_stdin:{session_id}> {chars!r}",
-                        mode=current_mode,
-                        allowed=True,
-                        workspace_id=ws.workspace_id,
-                        session_id=session_id,
-                        cwd=sm.cwd,
-                        error=err_msg,
-                        user=user_email,
-                        tool="write_stdin",
-                    )
-                except (RuntimeError, ValueError) as exc:
-                    is_blocked = isinstance(exc, ValueError)
-                    return shell_error_response(
-                        start_time=start_time,
-                        command=f"<write_stdin:{session_id}> {chars!r}",
-                        mode=current_mode,
-                        allowed=not is_blocked,
-                        workspace_id=ws.workspace_id,
-                        session_id=session_id,
-                        cwd=sm.cwd,
-                        error=str(exc),
+                        error="Security mode changed concurrently during write_stdin; retry.",
                         user=user_email,
                         tool="write_stdin",
                     )
@@ -519,7 +573,7 @@ def register_shell_tools(mcp: FastMCP, ctx: ToolContext) -> None:
                 duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
                 log_audit(
                     command=f"<write_stdin:{session_id}> {chars!r}",
-                    mode=current_mode,
+                    mode=ws_mode,
                     allowed=True,
                     session_id=res.session_id,
                     workspace_id=ws.workspace_id,
@@ -540,13 +594,13 @@ def register_shell_tools(mcp: FastMCP, ctx: ToolContext) -> None:
 
                 delta = ch.get_delta_context(
                     cwd=res.cwd,
-                    mode=current_mode,
-                    sandbox_workspace_dir=config.sandbox.workspace_dir,
+                    mode=ws_mode,
+                    sandbox_workspace_dir=ws_config.sandbox.workspace_dir,
                     force=res.session_reset,
                 )
 
                 response: dict[str, Any] = {
-                    "mode": current_mode,
+                    "mode": ws_mode,
                     "allowed": True,
                     "workspace_id": ws.workspace_id,
                     "session_id": res.session_id,
@@ -632,6 +686,7 @@ def register_shell_tools(mcp: FastMCP, ctx: ToolContext) -> None:
 
         def _kill_err(
             *,
+            mode: str = current_mode,
             allowed: bool,
             err_ws_id: str | None,
             cwd: str | None,
@@ -640,7 +695,7 @@ def register_shell_tools(mcp: FastMCP, ctx: ToolContext) -> None:
             duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
             log_audit(
                 command=audit_cmd,
-                mode=current_mode,
+                mode=mode,
                 allowed=allowed,
                 session_id=session_id,
                 workspace_id=err_ws_id,
@@ -653,7 +708,7 @@ def register_shell_tools(mcp: FastMCP, ctx: ToolContext) -> None:
                 tool="kill_session",
             )
             return {
-                "mode": current_mode,
+                "mode": mode,
                 "allowed": allowed,
                 "killed": False,
                 "workspace_id": err_ws_id,
@@ -667,11 +722,13 @@ def register_shell_tools(mcp: FastMCP, ctx: ToolContext) -> None:
 
         try:
             with ctx.wm.use_workspace_for_stdin(session_id, workspace_id) as ws:
+                ws_mode = ws.effective_config(_config).mode
                 sm = ws.shell_manager
                 try:
                     res = await sm.kill_session(session_id, sig=signal)
                 except ValueError as exc:
                     return _kill_err(
+                        mode=ws_mode,
                         allowed=False,
                         err_ws_id=ws.workspace_id,
                         cwd=sm.cwd,
@@ -680,6 +737,7 @@ def register_shell_tools(mcp: FastMCP, ctx: ToolContext) -> None:
                 except KeyError as exc:
                     err_msg = exc.args[0] if exc.args else str(exc)
                     return _kill_err(
+                        mode=ws_mode,
                         allowed=True,
                         err_ws_id=ws.workspace_id,
                         cwd=sm.cwd,
@@ -687,6 +745,7 @@ def register_shell_tools(mcp: FastMCP, ctx: ToolContext) -> None:
                     )
                 except RuntimeError as exc:
                     return _kill_err(
+                        mode=ws_mode,
                         allowed=True,
                         err_ws_id=ws.workspace_id,
                         cwd=sm.cwd,
@@ -696,7 +755,7 @@ def register_shell_tools(mcp: FastMCP, ctx: ToolContext) -> None:
                 duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
                 log_audit(
                     command=f"<kill_session:{session_id} signal={res['signal']}>",
-                    mode=current_mode,
+                    mode=ws_mode,
                     allowed=True,
                     session_id=session_id,
                     workspace_id=ws.workspace_id,
@@ -710,7 +769,7 @@ def register_shell_tools(mcp: FastMCP, ctx: ToolContext) -> None:
                     tool="kill_session",
                 )
                 return {
-                    "mode": current_mode,
+                    "mode": ws_mode,
                     "allowed": True,
                     "killed": True,
                     "workspace_id": ws.workspace_id,

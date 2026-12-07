@@ -88,6 +88,10 @@ class ModeSwitchError(RuntimeError):
     """Raised when a security mode or sandbox change terminates existing PTY sessions."""
 
 
+class ModeChangedError(RuntimeError):
+    """Raised when a workspace's effective security mode changes while waiting for lock."""
+
+
 def _is_env_sensitive(key: str) -> bool:
     key_upper = key.upper()
     for pattern in SENSITIVE_ENV_PATTERNS:
@@ -504,6 +508,7 @@ class PtySession:
     cwd: str
     session_id: str
     spawned_state: Tuple[str, str, bool]
+    spawned_mode: str = "allowlist"
     is_primary: bool = True
     running: bool = False
     pending_token: str | None = None
@@ -645,8 +650,10 @@ class StatefulShellManager:
         *,
         initial_cwd: str | None = None,
         spillover_dir: Path | str | None = None,
+        config_resolver: Callable[[Config], Config] | None = None,
     ):
         self.config_manager = config_manager or ConfigManager()
+        self._config_resolver = config_resolver
         self.lock = asyncio.Lock()
         self.primary_session: PtySession | None = None
         self.sessions: dict[str, PtySession] = {}
@@ -674,6 +681,26 @@ class StatefulShellManager:
                 pass
         return Path(self._temp_spillover_dir.name)
 
+    def set_config_resolver(self, resolver: Callable[[Config], Config] | None) -> None:
+        self._config_resolver = resolver
+
+    def _get_effective_config(self) -> Config:
+        config, _ = self.config_manager.get_config()
+        if self._config_resolver is not None:
+            return self._config_resolver(config)
+        return config
+
+    @staticmethod
+    def target_state_for(config: Config) -> Tuple[str, str, bool]:
+        """Returns the PTY process isolation signature; allowlist/unrestricted share 'host'."""
+        if config.mode == "sandbox":
+            return (
+                "sandbox",
+                config.sandbox.workspace_dir,
+                config.sandbox.share_net,
+            )
+        return ("host", "", False)
+
     def has_session(self, session_id: str) -> bool:
         """Returns True if session_id is currently tracked by this shell manager."""
         return session_id in self.sessions
@@ -681,6 +708,30 @@ class StatefulShellManager:
     def has_running_sessions(self) -> bool:
         """Returns True if any managed PTY session is actively running a command."""
         return any(sess.running for sess in self.sessions.values())
+
+    async def describe_sessions(self) -> list[dict[str, Any]]:
+        """Returns JSON-serializable metadata for all active PTY sessions under self.lock."""
+        async with self.lock:
+            eff_mode = self._get_effective_config().mode
+            items: list[dict[str, Any]] = []
+            for sess in self.sessions.values():
+                if sess.closed:
+                    continue
+                alive = sess.proc.poll() is None
+                items.append(
+                    {
+                        "session_id": sess.session_id,
+                        "is_primary": sess.is_primary,
+                        "running": sess.running,
+                        "alive": alive,
+                        "pid": sess.proc.pid if alive else None,
+                        "cwd": sess.cwd,
+                        "spawned_mode": eff_mode if sess.spawned_mode != "sandbox" else "sandbox",
+                        "sandbox_root": sess.spawned_state[1] if sess.spawned_state[0] == "sandbox" else None,
+                        "share_net": sess.spawned_state[2] if sess.spawned_state[0] == "sandbox" else None,
+                    }
+                )
+            return items
 
     # Legacy attribute accessors for backward compatibility with existing tests
     @property
@@ -874,17 +925,14 @@ class StatefulShellManager:
                     break
 
         sess_id = f"sess_{secrets.token_hex(6)}"
-        state = (
-            config.mode,
-            config.sandbox.workspace_dir,
-            config.sandbox.share_net,
-        )
+        state = self.target_state_for(config)
         session = PtySession(
             proc=proc,
             master_fd=master,
             cwd=initial_cwd,
             session_id=sess_id,
             spawned_state=state,
+            spawned_mode=config.mode,
             is_primary=is_primary,
         )
         self.sessions[sess_id] = session
@@ -1272,7 +1320,7 @@ class StatefulShellManager:
 
             respawned_session_id: str | None = None
             if was_primary:
-                config, _ = self.config_manager.get_config()
+                config = self._get_effective_config()
                 new_primary = await loop.run_in_executor(
                     None,
                     lambda: self._create_pty_session(
@@ -1470,6 +1518,7 @@ class StatefulShellManager:
         reset: bool = False,
         raw_pty: bool = False,
         pty: bool = True,
+        expected_mode: str | None = None,
     ) -> ExecutionResult:
         """Executes a command in a persistent PTY (pty=True) or stateless subprocess (pty=False)."""
         loop = asyncio.get_running_loop()
@@ -1478,18 +1527,16 @@ class StatefulShellManager:
         async with self.lock:
             if self._closed:
                 raise RuntimeError("Workspace shell has been closed.")
-            config, _ = self.config_manager.get_config()
+            config = self._get_effective_config()
+            if expected_mode is not None and config.mode != expected_mode:
+                raise ModeChangedError(config.mode)
             output_cap = self._clamp_max_output_bytes(max_output_bytes, config)
 
             max_wait_ms = config.shell.max_timeout_seconds * 1000
             clamped_ms = max(100, min(int(yield_time_ms), max_wait_ms))
             wait_seconds = clamped_ms / 1000.0
 
-            target_state = (
-                config.mode,
-                config.sandbox.workspace_dir,
-                config.sandbox.share_net,
-            )
+            target_state = self.target_state_for(config)
 
             session_reset = False
             was_initialized = self.spawned_state is not None or self.primary_session is not None
@@ -1497,7 +1544,8 @@ class StatefulShellManager:
 
             if not pty:
                 if reset or mode_changed:
-                    await self._respawn_primary(config)
+                    self._terminate_all_sessions()
+                    self.cwd = self.initial_cwd or str(Path.home())
                     session_reset = reset or was_initialized
                 if not command.strip():
                     return ExecutionResult(
@@ -1722,6 +1770,7 @@ class StatefulShellManager:
         yield_time_ms: int = 15000,
         max_output_bytes: int | None = None,
         raw_pty: bool = False,
+        expected_mode: str | None = None,
     ) -> ExecutionResult:
         """Sends stdin characters to (or polls output from) an active yielded PTY session."""
         loop = asyncio.get_running_loop()
@@ -1729,14 +1778,12 @@ class StatefulShellManager:
         async with self.lock:
             if self._closed:
                 raise RuntimeError("Workspace shell has been closed.")
-            config, _ = self.config_manager.get_config()
+            config = self._get_effective_config()
+            if expected_mode is not None and config.mode != expected_mode:
+                raise ModeChangedError(config.mode)
             output_cap = self._clamp_max_output_bytes(max_output_bytes, config)
 
-            target_state = (
-                config.mode,
-                config.sandbox.workspace_dir,
-                config.sandbox.share_net,
-            )
+            target_state = self.target_state_for(config)
             if self.spawned_state is not None and self.spawned_state != target_state:
                 await self._respawn_primary(config)
                 raise ModeSwitchError(
@@ -1994,16 +2041,12 @@ class StatefulShellManager:
         """Legacy blocking execute with SIGINT timeout recovery (retained for backward compatibility)."""
         loop = asyncio.get_running_loop()
         async with self.lock:
-            config, _ = self.config_manager.get_config()
+            config = self._get_effective_config()
 
             max_t = config.shell.max_timeout_seconds
             timeout = max(1, min(timeout_seconds, max_t))
 
-            target_state = (
-                config.mode,
-                config.sandbox.workspace_dir,
-                config.sandbox.share_net,
-            )
+            target_state = self.target_state_for(config)
 
             session_reset = False
             need_spawn = (

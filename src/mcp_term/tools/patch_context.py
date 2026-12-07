@@ -69,6 +69,7 @@ def register_patch_context_tools(mcp: FastMCP, ctx: ToolContext) -> None:
 
         def _patch_err(
             *,
+            mode: str = current_mode,
             allowed: bool,
             err_ws_id: str | None,
             session_id: str,
@@ -79,7 +80,7 @@ def register_patch_context_tools(mcp: FastMCP, ctx: ToolContext) -> None:
             duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
             log_audit(
                 command="<apply_patch>",
-                mode=current_mode,
+                mode=mode,
                 allowed=allowed,
                 session_id=session_id,
                 workspace_id=err_ws_id,
@@ -94,7 +95,7 @@ def register_patch_context_tools(mcp: FastMCP, ctx: ToolContext) -> None:
                 tool="apply_patch",
             )
             return {
-                "mode": current_mode,
+                "mode": mode,
                 "allowed": allowed,
                 "applied": False,
                 "workspace_id": err_ws_id,
@@ -108,16 +109,22 @@ def register_patch_context_tools(mcp: FastMCP, ctx: ToolContext) -> None:
 
         try:
             with ctx.wm.use_workspace(workspace_id) as ws:
+                ws_config = ws.effective_config(config)
+                ws_mode = ws_config.mode
                 sm = ws.shell_manager
                 async with sm.lock:
                     patch_cwd = sm.cwd
                     patch_session_id = sm.session_id
 
                 cwd_ok, cwd_err = validate_active_workspace_cwd(
-                    patch_cwd, ws.root_path, config
+                    patch_cwd,
+                    ws.root_path,
+                    ws_config,
+                    sandbox_root=None if ws.pinned_sandbox_rule else ws.sandbox_root,
                 )
                 if not cwd_ok:
                     return _patch_err(
+                        mode=ws_mode,
                         allowed=False,
                         err_ws_id=ws.workspace_id,
                         session_id=patch_session_id,
@@ -130,12 +137,13 @@ def register_patch_context_tools(mcp: FastMCP, ctx: ToolContext) -> None:
                 try:
                     result = await loop.run_in_executor(
                         None,
-                        lambda: _apply_patch(patch, cwd=patch_cwd, config=config),
+                        lambda: _apply_patch(patch, cwd=patch_cwd, config=ws_config),
                     )
                 except (PatchError, OSError) as exc:
                     err_msg = str(exc)
                     blocked = err_msg.startswith("Blocked:")
                     return _patch_err(
+                        mode=ws_mode,
                         allowed=not blocked,
                         err_ws_id=ws.workspace_id,
                         session_id=patch_session_id,
@@ -151,7 +159,7 @@ def register_patch_context_tools(mcp: FastMCP, ctx: ToolContext) -> None:
                 )
                 log_audit(
                     command="<apply_patch>",
-                    mode=current_mode,
+                    mode=ws_mode,
                     allowed=True,
                     session_id=patch_session_id,
                     workspace_id=ws.workspace_id,
@@ -167,7 +175,7 @@ def register_patch_context_tools(mcp: FastMCP, ctx: ToolContext) -> None:
                 )
 
                 return {
-                    "mode": current_mode,
+                    "mode": ws_mode,
                     "allowed": True,
                     "applied": True,
                     "workspace_id": ws.workspace_id,
@@ -234,24 +242,32 @@ def register_patch_context_tools(mcp: FastMCP, ctx: ToolContext) -> None:
 
         try:
             with ctx.wm.use_workspace(workspace_id) as ws:
+                ws_config = ws.effective_config(config)
+                ws_mode = ws_config.mode
                 sm = ws.shell_manager
                 ch = ws.context_harness
+                async with sm.lock:
+                    snap_cwd = sm.cwd
+                    snap_session_id = sm.session_id
 
                 cwd_ok, cwd_err = validate_active_workspace_cwd(
-                    sm.cwd, ws.root_path, config
+                    snap_cwd,
+                    ws.root_path,
+                    ws_config,
+                    sandbox_root=None if ws.pinned_sandbox_rule else ws.sandbox_root,
                 )
                 if not cwd_ok:
                     duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
                     log_audit(
                         command=f"<load_skill:{name} force={force}>",
-                        mode=current_mode,
+                        mode=ws_mode,
                         allowed=False,
-                        session_id=sm.session_id,
+                        session_id=snap_session_id,
                         workspace_id=ws.workspace_id,
                         duration_ms=duration_ms,
                         output="error",
                         exit_code=1,
-                        cwd=sm.cwd,
+                        cwd=snap_cwd,
                         timed_out=False,
                         session_reset=False,
                         error=cwd_err,
@@ -267,22 +283,22 @@ def register_patch_context_tools(mcp: FastMCP, ctx: ToolContext) -> None:
 
                 result = ch.load_skill(
                     name,
-                    cwd=sm.cwd,
-                    mode=current_mode,
-                    sandbox_workspace_dir=config.sandbox.workspace_dir,
+                    cwd=snap_cwd,
+                    mode=ws_mode,
+                    sandbox_workspace_dir=ws_config.sandbox.workspace_dir,
                     force=force,
                 )
                 duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
                 log_audit(
                     command=f"<load_skill:{name} force={force}>",
-                    mode=current_mode,
+                    mode=ws_mode,
                     allowed=True,
-                    session_id=sm.session_id,
+                    session_id=snap_session_id,
                     workspace_id=ws.workspace_id,
                     duration_ms=duration_ms,
                     output=result.get("status", ""),
                     exit_code=0 if result.get("status") in ("loaded", "already_loaded") else 1,
-                    cwd=sm.cwd,
+                    cwd=snap_cwd,
                     timed_out=False,
                     session_reset=False,
                     error=result.get("error"),

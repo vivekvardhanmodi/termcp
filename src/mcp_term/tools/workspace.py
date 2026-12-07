@@ -13,7 +13,7 @@ from mcp_term.tools.common import ToolContext
 from mcp_term.workspace import (
     WorkspaceCapacityError,
     WorkspaceKeyConflictError,
-    validate_workspace_path,
+    resolve_workspace_path,
 )
 
 
@@ -64,11 +64,13 @@ def register_workspace_tools(mcp: FastMCP, ctx: ToolContext) -> None:
         start_time = time.perf_counter()
         config, current_mode, user_email = ctx.authenticate()
 
+        resolved_mode = current_mode
+
         def _reject(cmd_label: str, err: str) -> dict[str, Any]:
             duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
             log_audit(
                 command=cmd_label,
-                mode=current_mode,
+                mode=resolved_mode,
                 allowed=False,
                 session_id="",
                 workspace_id=None,
@@ -83,7 +85,7 @@ def register_workspace_tools(mcp: FastMCP, ctx: ToolContext) -> None:
                 tool="create_workspace",
             )
             return {
-                "mode": current_mode,
+                "mode": resolved_mode,
                 "allowed": False,
                 "workspace_id": None,
                 "cwd": None,
@@ -91,28 +93,37 @@ def register_workspace_tools(mcp: FastMCP, ctx: ToolContext) -> None:
                 "error": err,
             }
 
-        allowed, resolved_cwd, err_msg = validate_workspace_path(path, config)
-        if not allowed or resolved_cwd is None:
-            return _reject(f"<create_workspace:{path}>", err_msg or "Invalid workspace path.")
+        res = resolve_workspace_path(path, config)
+        resolved_mode = res.effective_mode
+        if not res.allowed or res.resolved_cwd is None:
+            return _reject(f"<create_workspace:{path}>", res.error or "Invalid workspace path.")
 
         try:
             ws, reattached = ctx.wm.create_workspace(
-                resolved_cwd, key=key, reuse_existing=reuse_existing
+                res.resolved_cwd,
+                key=key,
+                reuse_existing=reuse_existing,
+                host_root_path=res.host_root_path,
+                sandbox_root=res.sandbox_root,
+                is_sandbox=res.is_sandbox,
+                pinned_sandbox_rule=res.pinned_sandbox_rule,
             )
         except (WorkspaceCapacityError, WorkspaceKeyConflictError) as exc:
-            return _reject(f"<create_workspace:{resolved_cwd}>", str(exc))
+            return _reject(f"<create_workspace:{res.resolved_cwd}>", str(exc))
 
-        live_cwd = ws.shell_manager.cwd if reattached else resolved_cwd
+        ws_config = ws.effective_config(config)
+        effective_mode = ws_config.mode
+        live_cwd = ws.shell_manager.cwd if reattached else res.resolved_cwd
         delta = ws.context_harness.get_delta_context(
             cwd=live_cwd,
-            mode=current_mode,
-            sandbox_workspace_dir=config.sandbox.workspace_dir,
+            mode=effective_mode,
+            sandbox_workspace_dir=ws_config.sandbox.workspace_dir,
             force=not reattached,
         )
         duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
         log_audit(
             command=f"<create_workspace:{live_cwd}>",
-            mode=current_mode,
+            mode=effective_mode,
             allowed=True,
             session_id=ws.shell_manager.session_id,
             workspace_id=ws.workspace_id,
@@ -128,7 +139,7 @@ def register_workspace_tools(mcp: FastMCP, ctx: ToolContext) -> None:
         )
 
         payload: dict[str, Any] = {
-            "mode": current_mode,
+            "mode": effective_mode,
             "allowed": True,
             "workspace_id": ws.workspace_id,
             "cwd": live_cwd,
@@ -165,6 +176,7 @@ def register_workspace_tools(mcp: FastMCP, ctx: ToolContext) -> None:
         _config, current_mode, user_email = ctx.authenticate()
 
         cleaned_id = workspace_id.strip() if isinstance(workspace_id, str) else ""
+        ws_mode = ctx.wm.peek_workspace_mode(cleaned_id, _config) or current_mode
         closed = ctx.wm.close_workspace(cleaned_id)
         err_msg: str | None = None
         if not closed:
@@ -177,7 +189,7 @@ def register_workspace_tools(mcp: FastMCP, ctx: ToolContext) -> None:
         duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
         log_audit(
             command=f"<close_workspace:{cleaned_id}>",
-            mode=current_mode,
+            mode=ws_mode,
             allowed=True,
             session_id="",
             workspace_id=cleaned_id or None,
@@ -192,7 +204,7 @@ def register_workspace_tools(mcp: FastMCP, ctx: ToolContext) -> None:
             tool="close_workspace",
         )
         return {
-            "mode": current_mode,
+            "mode": ws_mode,
             "allowed": True,
             "workspace_id": cleaned_id or None,
             "closed": closed,

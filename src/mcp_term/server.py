@@ -13,6 +13,8 @@ from fastmcp.server.auth import AuthProvider
 from mcp_term.auth import AllowlistedGoogleProvider, parse_allowed_emails, setup_log_hygiene
 from mcp_term.config import ConfigManager, load_secrets
 from mcp_term.context import ContextHarness
+from mcp_term.control_ipc import ControlSocketServer
+from mcp_term.lifecycle import LOOPBACK_HOSTS, clear_serve_pid_file, write_serve_pid_file
 from mcp_term.tools import ToolContext, register_all_tools
 from mcp_term.workspace import WorkspaceManager, cleanup_orphaned_spillover_dirs
 
@@ -134,7 +136,7 @@ def run_server(host: str = "127.0.0.1", port: int = 8000) -> None:
     )
 
     if not client_id or not allowed_emails or not base_url:
-        if host not in ("127.0.0.1", "localhost", "::1"):
+        if host not in LOOPBACK_HOSTS:
             raise RuntimeError(
                 f"Refusing to start unauthenticated server on non-loopback host '{host}'. "
                 "Configure OAuth credentials in secrets.env or bind to 127.0.0.1."
@@ -153,12 +155,22 @@ def run_server(host: str = "127.0.0.1", port: int = 8000) -> None:
             storage_encryption_key=storage_key,
         )
 
+    wm = WorkspaceManager(config_manager=cm)
     mcp = create_mcp_server(
         auth_provider=auth_provider,
         config_manager=cm,
         allowed_email=allowed_emails,
+        workspace_manager=wm,
     )
     app = create_http_app(mcp, path="/mcp")
+
+    control_server = ControlSocketServer(
+        workspace_manager=wm,
+        config_manager=cm,
+        host=host,
+        port=port,
+        auth_enabled=auth_provider is not None,
+    )
 
     logger.info("Starting mcp-term Streamable HTTP server on %s:%d", host, port)
     uvicorn_cfg = uvicorn.Config(
@@ -172,9 +184,13 @@ def run_server(host: str = "127.0.0.1", port: int = 8000) -> None:
     server = uvicorn.Server(uvicorn_cfg)
 
     async def _serve() -> None:
+        write_serve_pid_file(host, port, control_server.started_at)
+        await control_server.start()
         try:
             await server.serve()
         finally:
+            await control_server.stop()
+            clear_serve_pid_file()
             if auth_provider is not None:
                 await auth_provider.aclose()
 

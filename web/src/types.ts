@@ -1,0 +1,167 @@
+export type SecurityMode = "allowlist" | "sandbox" | "unrestricted";
+
+export interface ModeRule {
+  path: string;
+  mode: SecurityMode;
+}
+
+export interface AllowlistConfig {
+  commands: string[];
+  allow_cd: boolean;
+  allow_redirects: boolean;
+  allowed_roots: string[];
+  block_sudo: boolean;
+}
+
+export interface SandboxConfig {
+  workspace_dir: string;
+  share_net: boolean;
+  block_sudo: boolean;
+}
+
+export interface UnrestrictedConfig {
+  block_sudo: boolean;
+}
+
+export interface ShellConfig {
+  default_timeout_seconds: number;
+  max_timeout_seconds: number;
+  max_output_bytes: number;
+}
+
+export interface WorkspaceConfig {
+  max_workspaces: number;
+  idle_ttl_seconds: number;
+}
+
+export interface McpTermConfig {
+  mode: SecurityMode;
+  mode_rules: ModeRule[];
+  allowed_emails: string[];
+  allowlist: AllowlistConfig;
+  sandbox: SandboxConfig;
+  unrestricted: UnrestrictedConfig;
+  shell: ShellConfig;
+  workspace: WorkspaceConfig;
+}
+
+export interface ServeStatus {
+  running: boolean;
+  pids: number[];
+  pid: number | null;
+  host: string;
+  port: number;
+  auth_enabled: boolean | null;
+  started_at: number | null;
+  uptime_seconds: number | null;
+  workspace_count: number;
+  control_socket_connected: boolean;
+  restart_required_for_secrets: boolean;
+  log_path: string;
+}
+
+export interface TunnelStatus {
+  available: boolean;
+  active: boolean;
+  dns_name: string | null;
+  raw: string;
+  mcp_url: string | null;
+  callback_url: string | null;
+}
+
+export interface SecretsStatus {
+  exists: boolean;
+  path: string;
+  mtime: number | null;
+  google_client_id_set: boolean;
+  google_client_secret_set: boolean;
+  jwt_signing_key_set: boolean;
+  storage_encryption_key_set: boolean;
+  allowed_email: string;
+  base_url: string;
+  oauth_configured: boolean;
+}
+
+export interface PtySessionInfo {
+  session_id: string;
+  is_primary: boolean;
+  running: boolean;
+  alive: boolean;
+  pid: number | null;
+  cwd: string;
+  spawned_mode: SecurityMode;
+  sandbox_root: string | null;
+  share_net: boolean | null;
+}
+
+export interface WorkspaceInfo {
+  workspace_id: string;
+  key: string | null;
+  root_path: string;
+  host_root_path: string | null;
+  cwd: string;
+  is_sandbox: boolean;
+  sandbox_root: string | null;
+  pinned_sandbox_rule: boolean;
+  config_mode: SecurityMode;
+  mode_override: "allowlist" | "unrestricted" | null;
+  effective_mode: SecurityMode;
+  in_flight: number;
+  idle_seconds: number;
+  ttl_remaining_seconds: number;
+  loaded_skills: string[];
+  sessions: PtySessionInfo[];
+}
+
+export interface AuditRecord {
+  timestamp: string;
+  workspace_id: string | null;
+  session_id: string;
+  tool: string | null;
+  command: string;
+  mode: SecurityMode | string;
+  allowed: boolean;
+  exit_code: number | null;
+  cwd: string;
+  duration_ms: number | null;
+  output: string;
+  total_bytes?: number | null;
+  truncated?: boolean;
+  spillover_id?: string | null;
+  running?: boolean;
+  timed_out?: boolean;
+  session_reset?: boolean;
+  error: string | null;
+  user: string | null;
+}
+
+export interface AuditSummary {
+  total_records: number;
+  allowed: number;
+  blocked: number;
+  errors: number;
+  nonzero_exits: number;
+  timed_out: number;
+  drops_resets: number;
+  truncations: number;
+  yields: number;
+  p50_duration_ms: number | null;
+  p95_duration_ms: number | null;
+  tool_counts: Record<string, number>;
+  command_counts: Record<string, number>;
+}
+
+export interface OverviewSnapshot {
+  serve: ServeStatus;
+  tunnel: TunnelStatus;
+  secrets: SecretsStatus;
+  config: McpTermConfig;
+  config_path: string;
+  config_warnings: string[];
+  escape_binaries: string[];
+  ipc_connected: boolean;
+  workspaces: WorkspaceInfo[];
+  audit_summary: AuditSummary;
+  recent_audit: AuditRecord[];
+  serve_logs: string[];
+}

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import tempfile
 import tomllib
-from typing import Literal
+from typing import Literal, NamedTuple
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 import tomli_w
 
 DEFAULT_CONFIG_DIR = Path.home() / ".config" / "mcp-term"
@@ -37,6 +38,26 @@ def get_data_dir() -> Path:
     if override:
         return Path(override).expanduser().resolve()
     return DEFAULT_DATA_DIR
+
+
+ModeName = Literal["allowlist", "sandbox", "unrestricted"]
+
+
+class ModeRule(BaseModel):
+    path: str
+    mode: ModeName
+
+    @field_validator("path")
+    @classmethod
+    def _validate_path(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or not (
+            cleaned.startswith("/") or cleaned == "~" or cleaned.startswith("~/")
+        ):
+            raise ValueError(
+                "ModeRule path must be an absolute path or start with '~/'."
+            )
+        return cleaned
 
 
 class AllowlistConfig(BaseModel):
@@ -82,13 +103,102 @@ class WorkspaceConfig(BaseModel):
 
 
 class Config(BaseModel):
-    mode: Literal["allowlist", "sandbox", "unrestricted"] = "allowlist"
+    mode: ModeName = "allowlist"
+    mode_rules: list[ModeRule] = Field(default_factory=list)
     allowed_emails: list[str] = Field(default_factory=list)
     allowlist: AllowlistConfig = Field(default_factory=AllowlistConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
     unrestricted: UnrestrictedConfig = Field(default_factory=UnrestrictedConfig)
     shell: ShellConfig = Field(default_factory=ShellConfig)
     workspace: WorkspaceConfig = Field(default_factory=WorkspaceConfig)
+
+
+class ModeRuleMatch(NamedTuple):
+    mode: ModeName
+    matched_rule_root: str | None
+    sandbox_root: str | None
+
+
+def safe_resolve_path(
+    raw: str | Path, *, follow_symlinks: bool = True
+) -> Path | None:
+    """Normalizes or resolves a path, returning None on OS errors, loops, or null bytes."""
+    try:
+        expanded = Path(raw).expanduser()
+        if follow_symlinks:
+            return expanded.resolve()
+        return Path(os.path.normpath(str(expanded)))
+    except (OSError, RuntimeError, ValueError):
+        if follow_symlinks:
+            try:
+                return Path(os.path.normpath(str(Path(raw).expanduser())))
+            except (OSError, ValueError):
+                return None
+        return None
+
+
+def match_mode_rule(
+    path: str | Path, config: Config, *, follow_symlinks: bool = True
+) -> ModeRuleMatch:
+    """Matches a path against ModeRules (longest prefix wins), returning ModeRuleMatch."""
+    target = safe_resolve_path(path, follow_symlinks=follow_symlinks)
+    if target is None or not config.mode_rules:
+        return ModeRuleMatch(mode=config.mode, matched_rule_root=None, sandbox_root=None)
+
+    best_rule: ModeRule | None = None
+    best_root: Path | None = None
+    best_score: tuple[int, int] = (-1, -1)
+
+    for rule in config.mode_rules:
+        cleaned = rule.path.strip()
+        if not cleaned or not (
+            cleaned.startswith("/") or cleaned == "~" or cleaned.startswith("~/")
+        ):
+            continue
+        rule_root = safe_resolve_path(cleaned, follow_symlinks=follow_symlinks)
+        if rule_root is None:
+            continue
+        if target == rule_root or target.is_relative_to(rule_root):
+            score = (len(rule_root.parts), len(str(rule_root)))
+            if score > best_score:
+                best_score = score
+                best_rule = rule
+                best_root = rule_root
+
+    if best_rule is None or best_root is None:
+        return ModeRuleMatch(mode=config.mode, matched_rule_root=None, sandbox_root=None)
+    best_root_str = str(best_root)
+    return ModeRuleMatch(
+        mode=best_rule.mode,
+        matched_rule_root=best_root_str,
+        sandbox_root=best_root_str if best_rule.mode == "sandbox" else None,
+    )
+
+
+def resolve_mode_rule(
+    path: str | Path, config: Config
+) -> tuple[ModeName, str | None]:
+    """Resolves (mode, sandbox_root_or_None) for a host path via longest-prefix ModeRule match."""
+    matched = match_mode_rule(path, config)
+    return matched.mode, matched.sandbox_root
+
+
+def config_for_workspace(
+    config: Config,
+    *,
+    mode: ModeName,
+    sandbox_root: str | None = None,
+) -> Config:
+    """Returns a Config view adjusted for a single workspace's effective mode and sandbox root."""
+    sandbox_changed = sandbox_root is not None and config.sandbox.workspace_dir != sandbox_root
+    if config.mode == mode and not sandbox_changed:
+        return config
+    updates: dict[str, object] = {"mode": mode}
+    if sandbox_changed and sandbox_root is not None:
+        updates["sandbox"] = config.sandbox.model_copy(
+            update={"workspace_dir": sandbox_root}
+        )
+    return config.model_copy(update=updates)
 
 
 def load_config(path: Path | None = None) -> Config:
@@ -145,9 +255,9 @@ def load_secrets(path: Path | None = None) -> dict[str, str]:
             key, val = line.split("=", 1)
             key = key.strip()
             val = val.strip()
-            if (val.startswith('"') and val.endswith('"')) or (
-                val.startswith("'") and val.endswith("'")
-            ):
+            if val.startswith('"') and val.endswith('"') and len(val) >= 2:
+                val = re.sub(r'\\(["\\])', r"\1", val[1:-1])
+            elif val.startswith("'") and val.endswith("'") and len(val) >= 2:
                 val = val[1:-1]
             secrets[key] = val
     return secrets
