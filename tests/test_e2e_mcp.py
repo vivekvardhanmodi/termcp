@@ -1839,7 +1839,7 @@ async def test_kill_session_spillover_pty_false_raw_pty_and_skipped_items_e2e(
     test_environment,
 ):
     """Verifies kill_session, streaming spillover + read_file(spillover_id=...), pty=False,
-    raw_pty=False vs True, and confirms skipped items (read_image, skill preload/catalog) are absent."""
+    raw_pty=False vs True, and confirms skipped items (skill preload/catalog) are absent."""
     config_file = test_environment["config_file"]
     cm = test_environment["config_manager"]
     ch = test_environment["context_harness"]
@@ -1865,7 +1865,7 @@ async def test_kill_session_spillover_pty_false_raw_pty_and_skipped_items_e2e(
         # 0. Verify removed/skipped tools/options remain absent
         tools = await mcp.list_tools()
         tool_map = {t.name: t for t in tools}
-        assert "read_image" not in tool_map
+        assert "read_image" in tool_map
         assert "search_code" not in tool_map
         assert "find_files" not in tool_map
         assert "fd" not in Config().allowlist.commands

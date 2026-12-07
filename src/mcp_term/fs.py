@@ -233,7 +233,9 @@ def _open_sandbox_parent_fd(
         raise
 
 
-def _check_binary_sample(sample: bytes, display_path: str, *, is_spillover: bool) -> None:
+def _check_binary_sample(
+    sample: bytes, display_path: str, *, is_spillover: bool
+) -> None:
     if not sample:
         return
     nul_count = sample.count(b"\x00")
@@ -335,9 +337,7 @@ def _sandbox_atomic_write(
 ) -> None:
     rel = target.relative_to(ws_root)
     try:
-        parent_fd, leaf = _open_sandbox_parent_fd(
-            ws_root, rel, create_dirs=create_dirs
-        )
+        parent_fd, leaf = _open_sandbox_parent_fd(ws_root, rel, create_dirs=create_dirs)
     except FileNotFoundError as exc:
         raise FsError(f"Parent directory does not exist for '{rel}'.") from exc
 
@@ -382,9 +382,7 @@ def _sandbox_atomic_write(
 
         if not overwrite:
             try:
-                os.link(
-                    tmp_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd
-                )
+                os.link(tmp_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
                 os.unlink(tmp_name, dir_fd=parent_fd)
                 created_tmp = False
                 return
@@ -492,8 +490,12 @@ def _atomic_write(
 
 def _read_spillover_bytes(spillover_dir: Path | str | None, spillover_id: str) -> bytes:
     if spillover_dir is None:
-        raise FsError("Blocked: no spillover directory is configured for this workspace.")
-    if not isinstance(spillover_id, str) or not _SPILLOVER_ID_RE.fullmatch(spillover_id):
+        raise FsError(
+            "Blocked: no spillover directory is configured for this workspace."
+        )
+    if not isinstance(spillover_id, str) or not _SPILLOVER_ID_RE.fullmatch(
+        spillover_id
+    ):
         raise FsError(f"Blocked: invalid spillover_id '{spillover_id}'.")
 
     sdir = Path(spillover_dir).expanduser().resolve()
@@ -574,50 +576,7 @@ def read_file(
         raw_bytes = _read_spillover_bytes(spillover_dir, spillover_id)
         display_path = f"spillover:{spillover_id}"
     else:
-        assert path is not None
-        target = resolve_and_validate_path(
-            path,
-            cwd=cwd,
-            config=config,
-            allow_symlinks=True,
-            required_allowlist_commands=None,
-            tool_label="read_file",
-        )
-        if config.mode == "sandbox":
-            ws_root = Path(config.sandbox.workspace_dir).expanduser().resolve()
-            if target == ws_root:
-                raise FsError("Path '/workspace' is a directory, not a regular file.")
-            display_path = _to_sandbox_virtual_path(target, ws_root)
-            try:
-                raw_bytes, _ = _sandbox_read_bytes(
-                    ws_root,
-                    target,
-                    max_read_bytes=MAX_READ_FILE_BYTES,
-                    check_binary=True,
-                )
-            except FileNotFoundError as exc:
-                raise FsError(f"File not found: '{display_path}'.") from exc
-        else:
-            display_path = str(target)
-            try:
-                fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            except FileNotFoundError as exc:
-                raise FsError(f"File not found: '{display_path}'.") from exc
-            except OSError as exc:
-                if exc.errno == errno.ELOOP:
-                    raise FsError(
-                        f"Blocked: symlink target '{display_path}' changed during open."
-                    ) from exc
-                raise
-            try:
-                raw_bytes, _ = _read_regular_fd_bytes(
-                    fd,
-                    display_path,
-                    max_read_bytes=MAX_READ_FILE_BYTES,
-                    check_binary=True,
-                )
-            finally:
-                os.close(fd)
+        display_path, raw_bytes = read_bytes(path, cwd, config, "read_file")
 
     sha256 = hashlib.sha256(raw_bytes).hexdigest()
     text = raw_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n")
@@ -686,6 +645,95 @@ def read_file(
     }
 
 
+def read_bytes(path, cwd, config, tool_label, check_binary=True):
+    target = resolve_and_validate_path(
+        path,
+        cwd=cwd,
+        config=config,
+        allow_symlinks=True,
+        required_allowlist_commands=None,
+        tool_label=tool_label,
+    )
+    if config.mode == "sandbox":
+        ws_root = Path(config.sandbox.workspace_dir).expanduser().resolve()
+        if target == ws_root:
+            raise FsError("Path '/workspace' is a directory, not a regular file.")
+        display_path = _to_sandbox_virtual_path(target, ws_root)
+        try:
+            raw_bytes, _ = _sandbox_read_bytes(
+                ws_root,
+                target,
+                max_read_bytes=MAX_READ_FILE_BYTES,
+                check_binary=check_binary,
+            )
+        except FileNotFoundError as exc:
+            raise FsError(f"File not found: '{display_path}'.") from exc
+    else:
+        display_path = str(target)
+        try:
+            fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError as exc:
+            raise FsError(f"File not found: '{display_path}'.") from exc
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise FsError(
+                    f"Blocked: symlink target '{display_path}' changed during open."
+                ) from exc
+            raise
+        try:
+            raw_bytes, _ = _read_regular_fd_bytes(
+                fd,
+                display_path,
+                max_read_bytes=MAX_READ_FILE_BYTES,
+                check_binary=check_binary,
+            )
+        finally:
+            os.close(fd)
+    return display_path, raw_bytes
+
+
+def determine_mime_type(data: bytes) -> str:
+    """Detects a supported raster image MIME type from magic bytes."""
+    if not data:
+        raise FsError("The file is empty.")
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF89a", b"GIF87a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    raise FsError(
+        "Unsupported or invalid image file (expected PNG, JPEG, GIF, or WebP)."
+    )
+
+
+def read_image(
+    path: str,
+    *,
+    cwd: str,
+    config: Config,
+) -> dict[str, Any]:
+    """Reads and validates an image file safely across all security modes."""
+    has_path = isinstance(path, str) and bool(path.strip())
+    if not has_path:
+        raise FsError("Must provide 'path'")
+
+    assert path is not None
+    display_path, raw_bytes = read_bytes(
+        path, cwd, config, "read_image", check_binary=False
+    )
+    mime_type = determine_mime_type(raw_bytes)
+    sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    return {
+        "path": display_path,
+        "content": raw_bytes,
+        "mime_type": mime_type,
+        "sha256": sha256,
+    }
+
+
 def write_file(
     path: str,
     content: str,
@@ -714,7 +762,9 @@ def write_file(
     if config.mode == "sandbox":
         ws_root = Path(config.sandbox.workspace_dir).expanduser().resolve()
         if target == ws_root:
-            raise FsError("Blocked: cannot overwrite sandbox root directory '/workspace'.")
+            raise FsError(
+                "Blocked: cannot overwrite sandbox root directory '/workspace'."
+            )
         _sandbox_atomic_write(
             ws_root,
             target,

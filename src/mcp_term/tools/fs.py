@@ -1,18 +1,26 @@
-"""Filesystem MCP tools (read_file, write_file)."""
+"""Filesystem MCP tools (read_file, read_image, write_file)."""
 
 from __future__ import annotations
 
+import base64
+import json
 from typing import Annotated, Any
 
 from fastmcp import FastMCP
+from fastmcp.tools import ToolResult
+from mcp.types import ImageContent, TextContent
 from pydantic import Field
 
-from mcp_term.fs import read_file as _fs_read_file, write_file as _fs_write_file
+from mcp_term.fs import (
+    read_file as _fs_read_file,
+    read_image as _fs_read_image,
+    write_file as _fs_write_file,
+)
 from mcp_term.tools.common import ToolContext, run_workspace_fs_tool
 
 
 def register_fs_tools(mcp: FastMCP, ctx: ToolContext) -> None:
-    """Registers read_file and write_file on the FastMCP server."""
+    """Registers read_file, read_image, and write_file on the FastMCP server."""
 
     @mcp.tool(
         name="read_file",
@@ -48,15 +56,23 @@ def register_fs_tools(mcp: FastMCP, ctx: ToolContext) -> None:
         ] = 1,
         end_line: Annotated[
             int | None,
-            Field(default=None, description="Optional 1-based inclusive end line number."),
+            Field(
+                default=None, description="Optional 1-based inclusive end line number."
+            ),
         ] = None,
         line_numbers: Annotated[
             bool,
-            Field(default=True, description="Prefix each returned line with 'N: ' (default True)."),
+            Field(
+                default=True,
+                description="Prefix each returned line with 'N: ' (default True).",
+            ),
         ] = True,
         max_bytes: Annotated[
             int,
-            Field(default=32768, description="Maximum output bytes to return (default 32768)."),
+            Field(
+                default=32768,
+                description="Maximum output bytes to return (default 32768).",
+            ),
         ] = 32768,
         spillover_id: Annotated[
             str | None,
@@ -101,6 +117,87 @@ def register_fs_tools(mcp: FastMCP, ctx: ToolContext) -> None:
         )
 
     @mcp.tool(
+        name="read_image",
+        description=(
+            "Reads a raster image file (PNG, JPEG, GIF, or WebP) and returns it as MCP ImageContent. "
+            "Respects sandbox, allowlist, and protected dirs."
+        ),
+        annotations={
+            "title": "Read Image",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    )
+    async def read_image(
+        workspace_id: Annotated[
+            str,
+            Field(
+                description="Required workspace_id (ws_<8hex>) returned by create_workspace."
+            ),
+        ],
+        path: Annotated[
+            str,
+            Field(
+                description="File path (absolute or relative to workspace cwd).",
+            ),
+        ],
+    ) -> ToolResult:
+        """Reads a raster image file and returns MCP ImageContent plus metadata."""
+        result = await run_workspace_fs_tool(
+            ctx,
+            tool_name="read_image",
+            audit_command=f"<read_image:{path or ''}>",
+            workspace_id=workspace_id,
+            error_defaults={
+                "path": path,
+                "content": b"",
+                "mime_type": "",
+                "sha256": None,
+            },
+            op=lambda _ws, snap_cwd, config: _fs_read_image(
+                path,
+                cwd=snap_cwd,
+                config=config,
+            ),
+            audit_fields=lambda r: {
+                "output": f"mime={r.get('mime_type', '')}",
+                "total_bytes": len(r.get("content", b"")),
+            },
+        )
+        if result.get("error"):
+            err_payload = {k: v for k, v in result.items() if k != "content"}
+            return ToolResult(
+                content=[TextContent(type="text", text=json.dumps(err_payload))],
+                structured_content=err_payload,
+                is_error=True,
+            )
+
+        raw_bytes: bytes = result["content"]
+        meta = {
+            "mode": result["mode"],
+            "allowed": result["allowed"],
+            "workspace_id": result["workspace_id"],
+            "cwd": result["cwd"],
+            "path": result["path"],
+            "mime_type": result["mime_type"],
+            "bytes": len(raw_bytes),
+            "sha256": result["sha256"],
+            "error": None,
+        }
+        return ToolResult(
+            content=[
+                TextContent(type="text", text=json.dumps(meta)),
+                ImageContent(
+                    type="image",
+                    data=base64.b64encode(raw_bytes).decode("ascii"),
+                    mime_type=result["mime_type"],
+                ),
+            ],
+        )
+
+    @mcp.tool(
         name="write_file",
         description=(
             "Atomically writes a UTF-8 text file within writable roots (respecting overwrite=False by default, "
@@ -117,7 +214,9 @@ def register_fs_tools(mcp: FastMCP, ctx: ToolContext) -> None:
     async def write_file(
         path: Annotated[
             str,
-            Field(description="Target file path (absolute or relative to workspace cwd)."),
+            Field(
+                description="Target file path (absolute or relative to workspace cwd)."
+            ),
         ],
         content: Annotated[
             str,
@@ -125,15 +224,23 @@ def register_fs_tools(mcp: FastMCP, ctx: ToolContext) -> None:
         ],
         workspace_id: Annotated[
             str,
-            Field(description="Required workspace_id (ws_<8hex>) returned by create_workspace."),
+            Field(
+                description="Required workspace_id (ws_<8hex>) returned by create_workspace."
+            ),
         ],
         overwrite: Annotated[
             bool,
-            Field(default=False, description="If False (default), fails if the target file already exists."),
+            Field(
+                default=False,
+                description="If False (default), fails if the target file already exists.",
+            ),
         ] = False,
         create_dirs: Annotated[
             bool,
-            Field(default=True, description="Create missing parent directories (default True)."),
+            Field(
+                default=True,
+                description="Create missing parent directories (default True).",
+            ),
         ] = True,
     ) -> dict[str, Any]:
         """Atomically writes a text file respecting active security mode and path boundaries."""
