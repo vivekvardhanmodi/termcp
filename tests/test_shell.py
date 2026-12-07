@@ -1,5 +1,6 @@
 """Tests for stateful persistent shell management (shell.py)."""
 
+import asyncio
 import os
 from pathlib import Path
 import pytest
@@ -154,5 +155,365 @@ async def test_large_multiline_and_singleline_commands(
     assert res2.timed_out is False
     assert res2.exit_code == 0
     assert "16000" in res2.output
+
+
+def test_non_paging_env_and_bwrap_args(monkeypatch, tmp_path):
+    from mcp_term.config import ConfigManager, save_config
+    from mcp_term.shell import NON_PAGING_ENV, get_sanitized_env
+
+    for k in NON_PAGING_ENV:
+        monkeypatch.setenv(k, "less")
+
+    env = get_sanitized_env()
+    assert env["PAGER"] == "cat"
+    assert env["GIT_PAGER"] == "cat"
+    assert env["MANPAGER"] == "cat"
+    assert env["SYSTEMD_PAGER"] == "cat"
+    assert env["DELTA_PAGER"] == "cat"
+    assert env["BAT_PAGER"] == "cat"
+    assert env["LESS"] == "-FRX"
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+
+    cfg = Config()
+    cfg.mode = "sandbox"
+    cfg.sandbox.workspace_dir = str(tmp_path / "ws")
+    cfg_path = tmp_path / "cfg.toml"
+    save_config(cfg, cfg_path)
+    mgr = StatefulShellManager(config_manager=ConfigManager(config_path=cfg_path))
+    try:
+        bwrap_cmd = mgr._build_bwrap_command(cfg.sandbox.workspace_dir, True)
+        for k, v in NON_PAGING_ENV.items():
+            idx = bwrap_cmd.index(k)
+            assert bwrap_cmd[idx - 1] == "--setenv"
+            assert bwrap_cmd[idx + 1] == v
+    finally:
+        mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_pty_non_paging_env_winsize_and_no_onlcr(shell_manager: StatefulShellManager):
+    res = await shell_manager.exec_command(
+        'echo "$PAGER|$GIT_PAGER|$MANPAGER|$SYSTEMD_PAGER|$DELTA_PAGER|$BAT_PAGER|$LESS|$GIT_TERMINAL_PROMPT"; '
+        "stty size; stty -a"
+    )
+    assert res.exit_code == 0
+    assert "cat|cat|cat|cat|cat|cat|-FRX|0" in res.output
+    assert "40 120" in res.output
+    assert "-onlcr" in res.output
+
+
+@pytest.mark.asyncio
+async def test_raw_pty_vs_clean_line_endings_and_ansi(shell_manager: StatefulShellManager):
+    cmd = "printf '\\x1b[31mRED\\x1b[0m\\x1b]0;TITLE\\x07\\r\\nLINE2\\r\\n'"
+
+    clean_res = await shell_manager.exec_command(cmd)
+    assert clean_res.exit_code == 0
+    assert "\x1b" not in clean_res.output
+    assert "\r\n" not in clean_res.output
+    assert clean_res.output == "RED\nLINE2\n"
+
+    raw_res = await shell_manager.exec_command(cmd, raw_pty=True)
+    assert raw_res.exit_code == 0
+    assert "\x1b[31mRED\x1b[0m" in raw_res.output
+    assert "\r\n" in raw_res.output
+
+    # Also verify raw_pty=False vs True in write_stdin
+    y_clean = await shell_manager.exec_command(
+        "read -r line; printf '\\x1b[32m%s\\x1b[0m\\r\\n' \"$line\"",
+        yield_time_ms=100,
+    )
+    assert y_clean.running is True
+    done_clean = await shell_manager.write_stdin(
+        y_clean.session_id, chars="hello\n", raw_pty=False
+    )
+    assert done_clean.running is False
+    assert "\x1b" not in done_clean.output
+    assert "\r\n" not in done_clean.output
+    assert "hello" in done_clean.output
+
+    y_raw = await shell_manager.exec_command(
+        "read -r line; printf '\\x1b[32m%s\\x1b[0m\\r\\n' \"$line\"",
+        yield_time_ms=100,
+    )
+    assert y_raw.running is True
+    done_raw = await shell_manager.write_stdin(
+        y_raw.session_id, chars="hello\n", raw_pty=True
+    )
+    assert done_raw.running is False
+    assert "\x1b[32mhello\x1b[0m\r\n" in done_raw.output
+
+
+@pytest.mark.asyncio
+async def test_surgical_kill_session(shell_manager: StatefulShellManager, tmp_path):
+    target_dir = tmp_path / "subdir"
+    target_dir.mkdir()
+    r1 = await shell_manager.exec_command(f"cd {target_dir} && export KEEP_ENV=yes")
+    assert r1.exit_code == 0
+    assert r1.cwd == str(target_dir)
+
+    # Start primary running sleep 20 (yields)
+    r_prim = await shell_manager.exec_command("sleep 20", yield_time_ms=150)
+    assert r_prim.running is True
+    prim_id = r_prim.session_id
+
+    # Secondary session starts because primary is busy
+    r_sec = await shell_manager.exec_command("sleep 20", yield_time_ms=150)
+    assert r_sec.running is True
+    sec_id = r_sec.session_id
+    assert sec_id != prim_id
+    assert shell_manager.has_session(prim_id)
+    assert shell_manager.has_session(sec_id)
+
+    # Kill secondary with SIGTERM; primary must remain intact
+    kill_sec = await shell_manager.kill_session(sec_id, sig="SIGTERM")
+    assert kill_sec["killed_session_id"] == sec_id
+    assert kill_sec["signal"] == "SIGTERM"
+    assert kill_sec["was_primary"] is False
+    assert kill_sec["respawned_session_id"] is None
+    assert not shell_manager.has_session(sec_id)
+    assert shell_manager.has_session(prim_id)
+
+    # Start another secondary, then surgically kill primary; secondary must stay alive
+    r_sec2 = await shell_manager.exec_command("sleep 20", yield_time_ms=150)
+    assert r_sec2.running is True
+    sec2_id = r_sec2.session_id
+
+    kill_prim = await shell_manager.kill_session(prim_id, sig="SIGKILL")
+    assert kill_prim["killed_session_id"] == prim_id
+    assert kill_prim["was_primary"] is True
+    new_prim_id = kill_prim["respawned_session_id"]
+    assert new_prim_id is not None and new_prim_id != prim_id
+    assert kill_prim["cwd"] == str(target_dir)
+    assert not shell_manager.has_session(prim_id)
+    assert shell_manager.has_session(new_prim_id)
+    assert shell_manager.has_session(sec2_id)
+
+    # New primary is usable at self.cwd
+    r_pwd = await shell_manager.exec_command("pwd")
+    assert r_pwd.exit_code == 0
+    assert r_pwd.cwd == str(target_dir)
+    assert str(target_dir) in r_pwd.output
+    assert r_pwd.session_id == new_prim_id
+
+    # Secondary sec2 is still alive and killable with SIGINT
+    kill_sec2 = await shell_manager.kill_session(sec2_id, sig="SIGINT")
+    assert kill_sec2["signal"] == "SIGINT"
+    assert not shell_manager.has_session(sec2_id)
+
+    with pytest.raises(KeyError):
+        await shell_manager.kill_session("sess_nonexistent")
+    with pytest.raises(ValueError):
+        await shell_manager.kill_session(new_prim_id, sig="SIGUSR1")
+
+
+@pytest.mark.asyncio
+async def test_streaming_spillover_no_dropped_bytes_and_metadata(tmp_path):
+    from mcp_term.config import ConfigManager, save_config
+    from mcp_term.shell import _OutputAccumulator, SPILLOVER_ID_RE
+
+    config_file = tmp_path / "config.toml"
+    cfg = Config()
+    cfg.mode = "unrestricted"
+    cfg.shell.max_output_bytes = 32768
+    save_config(cfg, config_file)
+
+    spill_dir = tmp_path / "spillover" / "ws_test"
+    mgr = StatefulShellManager(
+        config_manager=ConfigManager(config_path=config_file),
+        spillover_dir=spill_dir,
+    )
+    try:
+        # Small output: not truncated, no spillover file created
+        small = await mgr.exec_command("printf 'a\\nb\\n'")
+        assert small.truncated is False
+        assert small.spillover_id is None
+        assert small.total_bytes == small.shown_bytes == 4
+        assert small.total_lines == 2
+
+        # Large output (> 180 KB, well past inflight_limit): must stream ALL lines to spillover
+        res = await mgr.exec_command(
+            "python3 -c 'for i in range(3000): print(f\"LINE_{i:04d}_\" + \"x\" * 50)'",
+            max_output_bytes=1024,
+        )
+        assert res.exit_code == 0
+        assert res.truncated is True
+        assert res.spillover_id is not None
+        assert SPILLOVER_ID_RE.match(res.spillover_id)
+        assert res.shown_bytes <= 1024
+        assert res.shown_bytes == len(res.output.encode("utf-8"))
+        assert res.total_lines == 3000
+        assert res.total_bytes > 180000
+        assert "[... truncated" in res.output
+
+        spill_file = spill_dir / f"{res.spillover_id}.txt"
+        assert spill_file.exists()
+        assert (spill_file.stat().st_mode & 0o777) == 0o600
+        full_text = spill_file.read_text(encoding="utf-8")
+        lines = full_text.splitlines()
+        assert len(lines) == 3000
+        assert lines[0].startswith("LINE_0000_")
+        assert lines[1500].startswith("LINE_1500_")
+        assert lines[2999].startswith("LINE_2999_")
+
+        # Disk cap enforcement test on _OutputAccumulator
+        acc = _OutputAccumulator(
+            output_cap=256,
+            raw_pty=False,
+            spillover_dir_provider=lambda: spill_dir,
+            max_disk_bytes=1024,
+        )
+        big_buf = bytearray(
+            b"".join(
+                (f"row_{i:04d}_" + "y" * 40 + "\n").encode("utf-8")
+                for i in range(2000)
+            )
+        )
+        acc.flush_from_buffer(big_buf)
+        capped_out = acc.finalize(bytes(big_buf), strip_synthetic_nl=False)
+        assert capped_out.truncated is True
+        assert capped_out.spillover_id is not None
+        assert (spill_dir / f"{capped_out.spillover_id}.txt").stat().st_size == 1024
+        assert capped_out.total_lines == 2000
+    finally:
+        mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_non_interactive_subprocess_mode(shell_manager: StatefulShellManager, tmp_path):
+    # Establish initial cwd and env in primary PTY
+    init_dir = tmp_path / "base"
+    init_dir.mkdir()
+    await shell_manager.exec_command(f"cd {init_dir} && export PTY_ONLY=from_pty")
+
+    # pty=False must be stateless wrt cd/env, clean CRLF, and close stdin (DEVNULL)
+    sub1 = await shell_manager.exec_command(
+        "cd /tmp && export PTY_ONLY=from_sub && printf 'sub\\r\\nok\\n' && cat",
+        pty=False,
+    )
+    assert sub1.exit_code == 0
+    assert sub1.running is False
+    assert sub1.session_id == ""
+    assert sub1.cwd == str(init_dir)
+    assert sub1.output == "sub\nok\n"
+
+    # Primary PTY cwd & env must remain unaffected
+    pty_check = await shell_manager.exec_command('pwd; echo "$PTY_ONLY"')
+    assert pty_check.cwd == str(init_dir)
+    assert "from_pty" in pty_check.output
+    assert "from_sub" not in pty_check.output
+
+    # Timeout support in pty=False
+    sub_to = await shell_manager.exec_command(
+        "echo start; sleep 10", yield_time_ms=200, pty=False
+    )
+    assert sub_to.timed_out is True
+    assert sub_to.exit_code is None
+    assert sub_to.running is False
+    assert "start" in sub_to.output
+
+    # Spillover works in pty=False
+    sub_spill = await shell_manager.exec_command(
+        "python3 -c 'for i in range(2500): print(f\"SUB_{i:04d}_\" + \"z\" * 40)'",
+        max_output_bytes=512,
+        pty=False,
+    )
+    assert sub_spill.exit_code == 0
+    assert sub_spill.truncated is True
+    assert sub_spill.spillover_id is not None
+    assert sub_spill.total_lines == 2500
+    assert sub_spill.shown_bytes <= 512
+
+
+@pytest.mark.asyncio
+async def test_pty_false_in_sandbox_and_utf8_spillover(tmp_path):
+    from mcp_term.config import ConfigManager, save_config
+
+    config_file = tmp_path / "sb_config.toml"
+    ws_dir = tmp_path / "sb_ws"
+    ws_dir.mkdir()
+    (ws_dir / "hello.txt").write_text("sandbox-sub-ok\n", encoding="utf-8")
+
+    cfg = Config()
+    cfg.mode = "sandbox"
+    cfg.sandbox.workspace_dir = str(ws_dir)
+    save_config(cfg, config_file)
+
+    mgr = StatefulShellManager(
+        config_manager=ConfigManager(config_path=config_file),
+        initial_cwd="/workspace",
+        spillover_dir=tmp_path / "sb_spill",
+    )
+    try:
+        res = await mgr.exec_command("pwd; cat /workspace/hello.txt", pty=False)
+        assert res.exit_code == 0
+        assert "/workspace" in res.output
+        assert "sandbox-sub-ok" in res.output
+
+        # Multi-byte UTF-8 across truncation & spillover boundaries
+        utf8_res = await mgr.exec_command(
+            "python3 -c 'print((\"αβγδεζηθ\" * 3000))'",
+            max_output_bytes=512,
+            pty=False,
+        )
+        assert utf8_res.exit_code == 0
+        assert utf8_res.truncated is True
+        assert utf8_res.spillover_id is not None
+        assert "\ufffd" not in utf8_res.output
+        assert utf8_res.shown_bytes <= 512
+    finally:
+        mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_kill_session_while_exec_reading_no_fd_race(shell_manager: StatefulShellManager):
+    """Calls kill_session while exec_command is actively reading PTY output, verifying no FD-reuse race or deadlock."""
+    r1 = await shell_manager.exec_command("echo READY")
+    assert r1.exit_code == 0
+    prim_id = r1.session_id
+
+    async def _run_streaming():
+        return await shell_manager.exec_command(
+            "python3 -c 'import time, sys\nfor i in range(50):\n print(f\"STREAM_{i}\", flush=True)\n time.sleep(0.03)'",
+            yield_time_ms=5000,
+        )
+
+    read_task = asyncio.create_task(_run_streaming())
+    await asyncio.sleep(0.12)
+    kill_res = await shell_manager.kill_session(prim_id, sig="SIGKILL")
+    assert kill_res["was_primary"] is True
+    new_prim_id = kill_res["respawned_session_id"]
+    assert new_prim_id and new_prim_id != prim_id
+
+    exec_res = await read_task
+    assert exec_res.running is False
+    assert exec_res.session_reset is True
+
+    # New primary PTY must work cleanly without cross-talk
+    r_after = await shell_manager.exec_command("echo CLEAN_AFTER_KILL")
+    assert r_after.exit_code == 0
+    assert "CLEAN_AFTER_KILL" in r_after.output
+    assert "STREAM_" not in r_after.output
+
+
+def test_output_accumulator_sets_spillover_truncated_flag(tmp_path):
+    from mcp_term.shell import _OutputAccumulator
+
+    spill_dir = tmp_path / "spill_cap"
+    acc = _OutputAccumulator(
+        output_cap=256,
+        raw_pty=True,
+        spillover_dir_provider=lambda: spill_dir,
+        max_disk_bytes=512,
+    )
+    chunk = (b"X" * 63 + b"\n") * 20  # 1280 bytes > 512 max_disk_bytes
+    buf = bytearray(chunk)
+    acc.flush_from_buffer(buf)
+    res = acc.finalize(bytes(buf), strip_synthetic_nl=False)
+    assert res.truncated is True
+    assert res.spillover_truncated is True
+    assert res.spillover_id is not None
+    assert (spill_dir / f"{res.spillover_id}.txt").stat().st_size == 512
+
+
 
 
