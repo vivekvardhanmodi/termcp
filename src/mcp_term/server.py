@@ -16,6 +16,7 @@ from mcp_term.config import ConfigManager, load_secrets
 from mcp_term.context import ContextHarness
 from mcp_term.control_ipc import ControlSocketServer
 from mcp_term.lifecycle import LOOPBACK_HOSTS, clear_serve_pid_file, write_serve_pid_file
+from mcp_term.media import EphemeralMediaStore
 from mcp_term.tools import ToolContext, register_all_tools
 from mcp_term.workspace import WorkspaceManager, cleanup_orphaned_spillover_dirs
 
@@ -46,6 +47,8 @@ def create_mcp_server(
     allowed_email: str | Sequence[str] | None = None,
     context_harness: ContextHarness | None = None,
     workspace_manager: WorkspaceManager | None = None,
+    public_base_url: str | None = None,
+    media_store: EphemeralMediaStore | None = None,
 ) -> FastMCP:
     """Factory function creating the FastMCP server instance and registering the MCP tools."""
     cm = config_manager or ConfigManager()
@@ -53,12 +56,16 @@ def create_mcp_server(
         config_manager=cm,
         default_context_harness=context_harness,
     )
+    normalized_base_url = public_base_url.strip().rstrip("/") if public_base_url else None
+    store = media_store or (EphemeralMediaStore() if normalized_base_url else None)
 
     @asynccontextmanager
     async def _lifespan(_server: FastMCP):
         try:
             yield
         finally:
+            if store is not None:
+                store.clear()
             wm.close_all()
 
     mcp = FastMCP(
@@ -73,8 +80,11 @@ def create_mcp_server(
         wm=wm,
         configured_allowed_emails=parse_allowed_emails(allowed_email),
         auth_required=auth_provider is not None,
+        media_store=store,
+        public_base_url=normalized_base_url,
     )
     register_all_tools(mcp, ctx)
+    setattr(mcp, "_mcp_term_media_store", store)
     return mcp
 
 
@@ -84,8 +94,11 @@ def create_http_app(
     *,
     stateless_http: bool = True,
     json_response: bool = True,
+    media_store: EphemeralMediaStore | None = None,
 ):
     """Creates the Starlette HTTP app and ensures root /.well-known/oauth-protected-resource alias is mounted."""
+    from starlette.requests import Request
+    from starlette.responses import Response
     from starlette.routing import Route
 
     app = mcp.http_app(
@@ -110,6 +123,40 @@ def create_http_app(
                     )
                 )
                 break
+
+    store = media_store or getattr(mcp, "_mcp_term_media_store", None)
+    if store is not None:
+        async def _serve_ephemeral_media(request: Request) -> Response:
+            if request.method != "GET":
+                return Response(
+                    status_code=405,
+                    headers={"Allow": "GET", "Cache-Control": "no-store"},
+                )
+            token = request.path_params.get("token", "")
+            item = store.pop(token)
+            if item is None:
+                return Response(
+                    status_code=404,
+                    headers={"Cache-Control": "no-store"},
+                )
+            data, mime_type = item
+            return Response(
+                content=data,
+                media_type=mime_type,
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
+                    "Referrer-Policy": "no-referrer",
+                },
+            )
+
+        app.routes.append(
+            Route(
+                "/media/{token}",
+                endpoint=_serve_ephemeral_media,
+                methods=["GET"],
+            )
+        )
     return app
 
 
@@ -166,6 +213,7 @@ def run_server(host: str = "127.0.0.1", port: int = 8000) -> None:
         config_manager=cm,
         allowed_email=allowed_emails,
         workspace_manager=wm,
+        public_base_url=base_url or None,
     )
     app = create_http_app(mcp, path="/mcp")
 

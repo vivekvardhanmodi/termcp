@@ -13,6 +13,7 @@ from mcp_term.audit import log_audit
 from mcp_term.auth import parse_allowed_emails
 from mcp_term.config import Config, ConfigManager
 from mcp_term.fs import FsError
+from mcp_term.media import EphemeralMediaStore
 from mcp_term.workspace import (
     WorkspaceManager,
     WorkspaceNotFoundError,
@@ -28,6 +29,8 @@ class ToolContext:
     wm: WorkspaceManager
     configured_allowed_emails: set[str]
     auth_required: bool
+    media_store: EphemeralMediaStore | None = None
+    public_base_url: str | None = None
 
     def authenticate(self) -> tuple[Config, str, str | None]:
         """Reads current config and verifies the caller's OAuth token when required."""
