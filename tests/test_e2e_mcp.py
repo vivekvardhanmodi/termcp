@@ -1469,3 +1469,586 @@ async def test_gemini_rules_plugins_and_disable_model_invocation_e2e(test_enviro
         assert not_found["available_skill_names"] == ["plugin-active"]
     finally:
         wm.close_all()
+
+
+@pytest.mark.asyncio
+async def test_stateless_http_json_response_round_trip(test_environment):
+    """Verifies create_http_app uses stateless_http=True and json_response=True over ASGI."""
+    config_file = test_environment["config_file"]
+    cm = test_environment["config_manager"]
+    ch = test_environment["context_harness"]
+    tmp_path = test_environment["tmp_path"]
+
+    cfg = cm.get_config()[0]
+    cfg.mode = "unrestricted"
+    save_config(cfg, config_file)
+
+    wm = WorkspaceManager(config_manager=cm, default_context_harness=ch)
+    mcp = create_mcp_server(
+        auth_provider=None,
+        config_manager=cm,
+        allowed_email="owner@example.com",
+        workspace_manager=wm,
+    )
+    app = create_http_app(mcp, path="/mcp")
+    headers = {"Accept": "application/json, text/event-stream"}
+
+    try:
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+            ) as client:
+                r_init = await client.post(
+                    "/mcp",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": {},
+                            "clientInfo": {"name": "e2e-test", "version": "1.0"},
+                        },
+                    },
+                    headers=headers,
+                )
+                assert r_init.status_code == 200
+                assert "application/json" in r_init.headers.get("content-type", "")
+                assert r_init.headers.get("mcp-session-id") is None
+
+                # Direct tools/call without Mcp-Session-Id must succeed (no session-id 404)
+                r_ws = await client.post(
+                    "/mcp",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "create_workspace",
+                            "arguments": {"path": str(tmp_path)},
+                        },
+                    },
+                    headers=headers,
+                )
+                assert r_ws.status_code == 200
+                assert "application/json" in r_ws.headers.get("content-type", "")
+                ws_res = r_ws.json()["result"]["structuredContent"]
+                assert ws_res["allowed"] is True
+                ws_id = ws_res["workspace_id"]
+
+                r_exec = await client.post(
+                    "/mcp",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "exec_command",
+                            "arguments": {
+                                "command": "echo stateless_ok",
+                                "workspace_id": ws_id,
+                            },
+                        },
+                    },
+                    headers=headers,
+                )
+                assert r_exec.status_code == 200
+                exec_res = r_exec.json()["result"]["structuredContent"]
+                assert exec_res["exit_code"] == 0
+                assert "stateless_ok" in exec_res["output"]
+    finally:
+        wm.close_all()
+
+
+@pytest.mark.asyncio
+async def test_workspace_reattach_and_close_workspace_e2e(test_environment):
+    """Verifies create_workspace key/reuse_existing reattach and close_workspace cleanup."""
+    config_file = test_environment["config_file"]
+    cm = test_environment["config_manager"]
+    ch = test_environment["context_harness"]
+    tmp_path = test_environment["tmp_path"]
+
+    cfg = cm.get_config()[0]
+    cfg.mode = "unrestricted"
+    save_config(cfg, config_file)
+
+    proj = tmp_path / "reattach_proj"
+    proj.mkdir()
+    other_proj = tmp_path / "other_proj"
+    other_proj.mkdir()
+    (proj / "GEMINI.md").write_text("Always use typed Python.\n", encoding="utf-8")
+    skill_dir = proj / ".agents" / "skills" / "reattach-skill"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: reattach-skill\ndescription: Skill for reattach delta check.\n---\nBody\n",
+        encoding="utf-8",
+    )
+
+    wm = WorkspaceManager(config_manager=cm, default_context_harness=ch)
+    mcp = create_mcp_server(
+        auth_provider=None,
+        config_manager=cm,
+        allowed_email="owner@example.com",
+        workspace_manager=wm,
+    )
+
+    try:
+        # 1. Create with key -> reattached=False, emits initial rules & skills
+        w1 = _unwrap(
+            await mcp.call_tool(
+                "create_workspace", {"path": str(proj), "key": "conv-1"}
+            )
+        )
+        assert w1["allowed"] is True
+        assert w1["reattached"] is False
+        assert any(
+            "Always use typed Python." in r.get("content", "")
+            for r in w1.get("project_rules", [])
+        )
+        assert any(s["name"] == "reattach-skill" for s in w1.get("available_skills", []))
+        ws_id = w1["workspace_id"]
+
+        # Mutate shell env in ws_id
+        _unwrap(
+            await mcp.call_tool(
+                "exec_command", {"command": "export REATTACH_VAR=yes", "workspace_id": ws_id}
+            )
+        )
+
+        # 2. Reattach with same key -> same workspace_id, reattached=True, unchanged rules/skills omitted
+        w2 = _unwrap(
+            await mcp.call_tool(
+                "create_workspace", {"path": str(proj), "key": "conv-1"}
+            )
+        )
+        assert w2["reattached"] is True
+        assert w2["workspace_id"] == ws_id
+        assert "available_skills" not in w2
+        assert "project_rules" not in w2
+
+        # 2b. Reusing same key for a different path must fail closed
+        w_mismatch = _unwrap(
+            await mcp.call_tool(
+                "create_workspace", {"path": str(other_proj), "key": "conv-1"}
+            )
+        )
+        assert w_mismatch["allowed"] is False
+        assert w_mismatch["workspace_id"] is None
+        assert "already bound" in w_mismatch["error"]
+
+        # 3. reuse_existing=True without key also reattaches
+        w3 = _unwrap(
+            await mcp.call_tool(
+                "create_workspace", {"path": str(proj), "reuse_existing": True}
+            )
+        )
+        assert w3["reattached"] is True
+        assert w3["workspace_id"] == ws_id
+
+        # State survived reattach
+        d_env = _unwrap(
+            await mcp.call_tool(
+                "exec_command", {"command": "echo $REATTACH_VAR", "workspace_id": ws_id}
+            )
+        )
+        assert "yes" in d_env["output"]
+
+        # 4. close_workspace closes it and cleans up spillover_dir
+        spill_dir = wm._workspaces[ws_id].spillover_dir
+        assert spill_dir is not None and spill_dir.exists()
+
+        c1 = _unwrap(
+            await mcp.call_tool("close_workspace", {"workspace_id": ws_id})
+        )
+        assert c1["closed"] is True
+        assert not spill_dir.exists()
+
+        # Idempotent close on already-closed workspace returns closed=False
+        c2 = _unwrap(
+            await mcp.call_tool("close_workspace", {"workspace_id": ws_id})
+        )
+        assert c2["closed"] is False
+
+        # Further tool calls on closed workspace fail cleanly
+        after = _unwrap(
+            await mcp.call_tool(
+                "exec_command", {"command": "pwd", "workspace_id": ws_id}
+            )
+        )
+        assert after["allowed"] is False
+        assert "Unknown or expired workspace_id" in after["error"]
+    finally:
+        wm.close_all()
+
+
+@pytest.mark.asyncio
+async def test_fs_tools_fuzzy_patch_and_parallel_executor_e2e(
+    test_environment, monkeypatch
+):
+    """Verifies read_file, write_file, fuzzy apply_patch diagnostics,
+    and parallel apply_patch + exec_command cwd safety."""
+    config_file = test_environment["config_file"]
+    cm = test_environment["config_manager"]
+    ch = test_environment["context_harness"]
+    audit_path = test_environment["audit_path"]
+    tmp_path = test_environment["tmp_path"]
+
+    proj = tmp_path / "fs_proj"
+    proj.mkdir()
+
+    # Allowlist mode: read_file works WITHOUT apply_patch in allowlist.commands,
+    # while write_file requires write_file or apply_patch.
+    cfg = cm.get_config()[0]
+    cfg.mode = "allowlist"
+    cfg.allowlist.commands = ["pwd", "sleep"]
+    cfg.allowlist.allowed_roots = [str(proj)]
+    save_config(cfg, config_file)
+
+    wm = WorkspaceManager(config_manager=cm, default_context_harness=ch)
+    mcp = create_mcp_server(
+        auth_provider=None,
+        config_manager=cm,
+        allowed_email="owner@example.com",
+        workspace_manager=wm,
+    )
+
+    try:
+        ws_id = (await _create_ws(mcp, proj))["workspace_id"]
+        (proj / "alpha.py").write_text(
+            "def compute_total(x):\n    return x + 1\n# needle_token\n",
+            encoding="utf-8",
+        )
+        (proj / "sub").mkdir()
+        (proj / "sub" / "beta.txt").write_text("hello needle_token\n", encoding="utf-8")
+
+        # 1. Mode 1: write_file blocked without 'write_file' or 'apply_patch' in allowlist
+        w_blk = _unwrap(
+            await mcp.call_tool(
+                "write_file",
+                {"path": "new.txt", "content": "hi", "workspace_id": ws_id},
+            )
+        )
+        assert w_blk["allowed"] is False
+        assert "Blocked:" in w_blk["error"]
+
+        # 2. Mode 1: read_file allowed inside allowed_roots
+        r_ok = _unwrap(
+            await mcp.call_tool(
+                "read_file",
+                {"path": "alpha.py", "start_line": 1, "end_line": 2, "workspace_id": ws_id},
+            )
+        )
+        assert r_ok["allowed"] is True
+        assert "1: def compute_total(x):" in r_ok["content"]
+        assert r_ok["total_lines"] == 3
+
+        # Outside allowed_roots blocked
+        r_out = _unwrap(
+            await mcp.call_tool(
+                "read_file", {"path": "/etc/hosts", "workspace_id": ws_id}
+            )
+        )
+        assert r_out["allowed"] is False
+
+        # 3. Unrestricted: write_file overwrite=False / overwrite=True + protected dir block
+        cfg.mode = "unrestricted"
+        save_config(cfg, config_file)
+
+        w1 = _unwrap(
+            await mcp.call_tool(
+                "write_file",
+                {"path": "sub/new.txt", "content": "v1\n", "workspace_id": ws_id},
+            )
+        )
+        assert w1["allowed"] is True
+        assert w1["bytes_written"] == 3
+
+        w_dup = _unwrap(
+            await mcp.call_tool(
+                "write_file",
+                {"path": "sub/new.txt", "content": "v2\n", "workspace_id": ws_id},
+            )
+        )
+        assert w_dup["error"] is not None
+        assert (proj / "sub" / "new.txt").read_text(encoding="utf-8") == "v1\n"
+
+        w_ov = _unwrap(
+            await mcp.call_tool(
+                "write_file",
+                {
+                    "path": "sub/new.txt",
+                    "content": "v2\n",
+                    "overwrite": True,
+                    "workspace_id": ws_id,
+                },
+            )
+        )
+        assert w_ov["error"] is None
+        assert (proj / "sub" / "new.txt").read_text(encoding="utf-8") == "v2\n"
+
+        # 4. Fuzzy apply_patch mismatch includes closest-match line diagnostics
+        bad_patch = (
+            "*** Begin Patch\n"
+            "*** Update File: alpha.py\n"
+            "@@\n"
+            " def compute_total(x):\n"
+            "-    return x + 999\n"
+            "+    return x + 2\n"
+            "*** End Patch"
+        )
+        p_err = _unwrap(
+            await mcp.call_tool(
+                "apply_patch", {"patch": bad_patch, "workspace_id": ws_id}
+            )
+        )
+        assert p_err["applied"] is False
+        assert "Closest match" in p_err["error"] or "line" in p_err["error"].lower()
+        assert "return x + 1" in p_err["error"]
+
+        # 5. Parallel exec_command + apply_patch doesn't block or race on cwd
+        t_exec = asyncio.create_task(
+            mcp.call_tool(
+                "exec_command",
+                {"command": "sleep 0.4 && echo DONE_PAR", "workspace_id": ws_id},
+            )
+        )
+        t_patch = asyncio.create_task(
+            mcp.call_tool(
+                "apply_patch",
+                {
+                    "patch": "*** Begin Patch\n*** Add File: par.txt\n+ok\n*** End Patch",
+                    "workspace_id": ws_id,
+                },
+            )
+        )
+        res_exec_raw, res_patch_raw = await asyncio.gather(t_exec, t_patch)
+        assert _unwrap(res_exec_raw)["exit_code"] == 0
+        assert _unwrap(res_patch_raw)["applied"] is True
+        assert (proj / "par.txt").read_text(encoding="utf-8").strip() == "ok"
+
+        # 6. Structured tool telemetry logged to audit.jsonl
+        records = read_audit_records(tail=20, audit_file=audit_path)
+        tools_logged = {r.get("tool") for r in records}
+        assert {"create_workspace", "read_file", "write_file", "apply_patch", "exec_command"} <= tools_logged
+    finally:
+        wm.close_all()
+
+
+@pytest.mark.asyncio
+async def test_kill_session_spillover_pty_false_raw_pty_and_skipped_items_e2e(
+    test_environment,
+):
+    """Verifies kill_session, streaming spillover + read_file(spillover_id=...), pty=False,
+    raw_pty=False vs True, and confirms skipped items (read_image, skill preload/catalog) are absent."""
+    config_file = test_environment["config_file"]
+    cm = test_environment["config_manager"]
+    ch = test_environment["context_harness"]
+    audit_path = test_environment["audit_path"]
+    tmp_path = test_environment["tmp_path"]
+
+    cfg = cm.get_config()[0]
+    cfg.mode = "unrestricted"
+    save_config(cfg, config_file)
+
+    proj = tmp_path / "shell_e2e"
+    proj.mkdir()
+
+    wm = WorkspaceManager(config_manager=cm, default_context_harness=ch)
+    mcp = create_mcp_server(
+        auth_provider=None,
+        config_manager=cm,
+        allowed_email="owner@example.com",
+        workspace_manager=wm,
+    )
+
+    try:
+        # 0. Verify removed/skipped tools/options remain absent
+        tools = await mcp.list_tools()
+        tool_map = {t.name: t for t in tools}
+        assert "read_image" not in tool_map
+        assert "search_code" not in tool_map
+        assert "find_files" not in tool_map
+        assert "fd" in Config().allowlist.commands
+        cw_props = set(tool_map["create_workspace"].parameters.get("properties", {}).keys())
+        assert not (cw_props & {"preload_skills", "skill_catalog", "skills_mode", "preload"})
+
+        ws_id = (await _create_ws(mcp, proj))["workspace_id"]
+        ws_other = (await _create_ws(mcp, tmp_path))["workspace_id"]
+
+        # 1. Streaming spillover + read_file(spillover_id=...)
+        d_sp = _unwrap(
+            await mcp.call_tool(
+                "exec_command",
+                {
+                    "command": "python3 -c \"for i in range(1, 201): print(f'LINE_{i:03d}_PAYLOAD')\"",
+                    "max_output_bytes": 512,
+                    "workspace_id": ws_id,
+                },
+            )
+        )
+        assert d_sp["exit_code"] == 0
+        assert d_sp["truncated"] is True
+        assert d_sp["total_bytes"] > d_sp["shown_bytes"]
+        assert d_sp["total_lines"] >= 200
+        sp_id = d_sp["spillover_id"]
+        assert sp_id and sp_id.startswith("out_")
+
+        # Read middle lines from spillover_id via read_file
+        d_rf_sp = _unwrap(
+            await mcp.call_tool(
+                "read_file",
+                {
+                    "spillover_id": sp_id,
+                    "start_line": 100,
+                    "end_line": 102,
+                    "workspace_id": ws_id,
+                },
+            )
+        )
+        assert d_rf_sp["allowed"] is True
+        assert "LINE_100_PAYLOAD" in d_rf_sp["content"]
+        assert "LINE_102_PAYLOAD" in d_rf_sp["content"]
+
+        # Spillover is workspace-scoped: ws_other cannot read ws_id's spillover_id
+        d_rf_cross = _unwrap(
+            await mcp.call_tool(
+                "read_file",
+                {"spillover_id": sp_id, "workspace_id": ws_other},
+            )
+        )
+        assert d_rf_cross["error"] is not None
+
+        # Audit recorded spillover telemetry
+        records = read_audit_records(tail=10, audit_file=audit_path)
+        assert any(
+            r.get("tool") == "exec_command"
+            and r.get("truncated") is True
+            and r.get("spillover_id") == sp_id
+            for r in records
+        )
+
+        # 2. pty=False stateless subprocess (cd & env do not persist)
+        d_sub1 = _unwrap(
+            await mcp.call_tool(
+                "exec_command",
+                {
+                    "command": "cd /tmp && export SUB_ONLY=1 && pwd",
+                    "pty": False,
+                    "workspace_id": ws_id,
+                },
+            )
+        )
+        assert d_sub1["exit_code"] == 0
+        assert d_sub1["session_id"] == ""
+        assert d_sub1["running"] is False
+        assert "/tmp" in d_sub1["output"]
+
+        d_sub2 = _unwrap(
+            await mcp.call_tool(
+                "exec_command",
+                {"command": "pwd && echo VAL=${SUB_ONLY:-unset}", "pty": False, "workspace_id": ws_id},
+            )
+        )
+        assert str(proj.resolve()) in d_sub2["output"]
+        assert "VAL=unset" in d_sub2["output"]
+
+        # 3. raw_pty=False strips ANSI/CRLF vs raw_pty=True preserves ANSI
+        d_clean = _unwrap(
+            await mcp.call_tool(
+                "exec_command",
+                {
+                    "command": "printf '\\033[31mRED_TEXT\\033[0m\\r\\n'",
+                    "raw_pty": False,
+                    "workspace_id": ws_id,
+                },
+            )
+        )
+        assert "RED_TEXT" in d_clean["output"]
+        assert "\x1b[" not in d_clean["output"]
+        assert "\r" not in d_clean["output"]
+
+        d_raw = _unwrap(
+            await mcp.call_tool(
+                "exec_command",
+                {
+                    "command": "printf '\\033[31mRAW_TEXT\\033[0m\\r\\n'",
+                    "raw_pty": True,
+                    "workspace_id": ws_id,
+                },
+            )
+        )
+        assert "RAW_TEXT" in d_raw["output"]
+        assert "\x1b[31m" in d_raw["output"]
+
+        # 4. Surgical kill_session: yield primary, yield secondary, kill primary -> primary respawns, secondary stays alive
+        d_pri = _unwrap(
+            await mcp.call_tool(
+                "exec_command",
+                {"command": "sleep 10", "yield_time_ms": 150, "workspace_id": ws_id},
+            )
+        )
+        assert d_pri["running"] is True
+        pri_sid = d_pri["session_id"]
+
+        d_sec = _unwrap(
+            await mcp.call_tool(
+                "exec_command",
+                {
+                    "command": "sleep 0.5; echo SEC_SURVIVED",
+                    "yield_time_ms": 150,
+                    "workspace_id": ws_id,
+                },
+            )
+        )
+        assert d_sec["running"] is True
+        sec_sid = d_sec["session_id"]
+        assert sec_sid != pri_sid
+
+        # Cross-workspace kill_session blocked
+        d_k_cross = _unwrap(
+            await mcp.call_tool(
+                "kill_session",
+                {"session_id": pri_sid, "workspace_id": ws_other},
+            )
+        )
+        assert d_k_cross["allowed"] is False
+        assert d_k_cross["killed"] is False
+
+        # Invalid signal rejected
+        d_k_sig = _unwrap(
+            await mcp.call_tool(
+                "kill_session",
+                {"session_id": pri_sid, "workspace_id": ws_id, "signal": "SIGFOO"},
+            )
+        )
+        assert d_k_sig["allowed"] is False
+        assert d_k_sig["killed"] is False
+
+        # Kill primary session surgically
+        d_k_ok = _unwrap(
+            await mcp.call_tool(
+                "kill_session",
+                {"session_id": pri_sid, "workspace_id": ws_id, "signal": "SIGKILL"},
+            )
+        )
+        assert d_k_ok["killed"] is True
+        assert d_k_ok["was_primary"] is True
+        assert d_k_ok["respawned_session_id"] and d_k_ok["respawned_session_id"] != pri_sid
+
+        # Secondary session still finishes cleanly via write_stdin
+        d_sec_done = _unwrap(
+            await mcp.call_tool(
+                "write_stdin",
+                {
+                    "session_id": sec_sid,
+                    "workspace_id": ws_id,
+                    "chars": "",
+                    "yield_time_ms": 3000,
+                },
+            )
+        )
+        assert d_sec_done["running"] is False
+        assert "SEC_SURVIVED" in d_sec_done["output"]
+    finally:
+        wm.close_all()

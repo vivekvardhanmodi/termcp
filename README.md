@@ -1,20 +1,23 @@
 # `mcp-term` — Remote Stateful Terminal MCP Server for Gemini
 
-A secure, remote-accessible **Model Context Protocol (MCP)** server running on **Arch Linux** that exposes a single **stateful** `run_command` tool to the Gemini web and mobile apps over **Streamable HTTP**.
+A secure, remote-accessible **Model Context Protocol (MCP)** server running on **Arch Linux** that exposes isolated **stateful** terminal workspaces, atomic patching, file read/write tools, and delta-only project context/skill loading over **Streamable HTTP**.
 
 ---
 
 ## 1. Features & Architecture
 
-- **Single Stateful MCP Tool:** `run_command` executes shell commands in a persistent PTY session (`bash`), maintaining working directory (`cd`) and environment variables across calls.
+- **Isolated Workspaces (`create_workspace`, `close_workspace`):** Each conversation/tab gets an isolated `workspace_id` (`ws_<8hex>`) with its own `cwd`, environment variables, PTYs, spillover directory, and skill-load cache, plus configurable `max_workspaces` eviction and `idle_ttl_seconds` reaping.
+- **Stateful Persistent Shell (`exec_command`, `write_stdin`, `kill_session`):** Runs commands in an event-loop-driven persistent PTY (`bash`), maintaining working directory (`cd`) and environment variables across calls, yielding live `session_id` (`sess_...`) handles for long-running commands, supporting stateless `pty=False` execution, and streaming large output to workspace-scoped spillover files.
+- **Atomic File & Patch Tools (`apply_patch`, `read_file`, `write_file`):** Unified patch application, line-numbered file/spillover reading, and atomic writes respecting active security mode boundaries (including `O_NOFOLLOW` sandbox confinement).
+- **Delta Project Context & Lazy Skills (`load_skill`):** Automatically injects `project_rules` and `available_skills` on change, omitting unchanged payloads on reattach, with on-demand SHA-256 deduplicated skill loading.
 - **Three Runtime Security Modes (Hot-Switched without restart):**
-  - **Mode 1 (`allowlist`):** Strict CST/AST-validated command chaining (`|`, `&&`, `||`, `;`) via `tree-sitter-bash`. Disallows command substitutions, expansions, subshells, explicit paths, and file redirections.
-  - **Mode 2 (`sandbox`):** Full Bubblewrap (`bwrap`) container isolation with outbound network access (`--share-net`), isolated `/workspace`, disposable `/tmp`, and host directories (`$HOME`, `~/.ssh`, `~/.config/mcp-term`) unmounted.
+  - **Mode 1 (`allowlist`):** Strict CST/AST-validated command chaining (`|`, `&&`, `||`, `;`) via `tree-sitter-bash` (default allowlist includes `ls`, `pwd`, `cat`, `head`, `tail`, `grep`, `rg`, `fd`, `git`, `cd`). Disallows command substitutions, expansions, subshells, explicit paths, and file redirections.
+  - **Mode 2 (`sandbox`):** Full Bubblewrap (`bwrap`) container isolation with optional outbound network access (`--share-net`), isolated `/workspace`, disposable `/tmp`, and host directories (`$HOME`, `~/.ssh`, `~/.config/mcp-term`) unmounted.
   - **Mode 3 (`unrestricted`):** Direct host execution with configurable `block_sudo` protection.
 - **Strict Single-User Authentication (OAuth 2.1 + Google OIDC):**
   - FastMCP `OAuthProxy` with PKCE `S256` and upstream token revocation forwarding (`https://oauth2.googleapis.com/revoke`).
-  - Strict `AllowlistedGoogleTokenVerifier` that rejects unverified Google emails and any email not matching `ALLOWED_EMAIL`.
-  - Second-layer belt-and-suspenders check inside `run_command` using `get_access_token()`.
+  - Strict `AllowlistedGoogleTokenVerifier` that rejects unverified Google emails and any email not matching `ALLOWED_EMAIL` / `allowed_emails`.
+  - Second-layer belt-and-suspenders verification inside every MCP tool invocation using `get_access_token()`.
   - Persistent Fernet-encrypted token and client store at rest (`~/.local/share/mcp-term/oauth/`).
 - **Log & Secret Hygiene:** Automatic redaction of bearer tokens and access tokens from logs; sensitive environment variables (`GOOGLE_*`, `JWT_*`, `*_SECRET*`, `*_TOKEN*`, `*_KEY*`) are completely stripped from child shells.
 - **Audit Logging:** Append-only structured JSONL audit trail at `~/.local/share/mcp-term/audit.jsonl` with `0600` permissions.
@@ -114,7 +117,7 @@ Then update `BASE_URL` in `~/.config/mcp-term/secrets.env` and the Google OAuth 
    https://<node>.<tailnet>.ts.net/mcp
    ```
 4. Click Connect. You will be redirected to Google OAuth to authorize the connection with your allowlisted Gmail account.
-5. Once authorized, Gemini can call `run_command` in your terminal!
+5. Once authorized, Gemini can create a workspace via `create_workspace` and run commands/edits across your terminal!
 
 ---
 
@@ -147,7 +150,9 @@ uv run pytest -v
 
 The test suite covers:
 - **`test_policy.py`:** CST/AST tree-sitter allowlist validation, blocked operators, substitutions, subshells, path guards, directory escape attempts.
-- **`test_shell.py`:** Stateful persistence (`cd`, env vars), timeout recovery (`SIGINT`), session resets, and automatic respawn on mode change.
+- **`test_shell.py`:** Stateful persistence (`cd`, env vars), event-loop PTY I/O, timeout recovery (`SIGINT`), surgical `kill_session`, spillover truncation, and automatic respawn on mode change.
 - **`test_sandbox.py`:** Bubblewrap filesystem isolation, `/workspace` confinement, outbound internet access, env var token stripping, and output truncation.
+- **`test_fs.py` & `test_patch.py`:** Shared boundary validation, `read_file`/`write_file` safety, umask handling, and atomic unified patching.
+- **`test_workspace_telemetry.py`:** Multi-workspace capacity/eviction, reattach key validation, draining close, orphaned spillover cleanup, and audit summary telemetry.
 - **`test_auth.py`:** Strict allowlisted Google email verification, unverified email rejection, unauthorized email rejection, and token log redaction.
-- **`test_e2e_mcp.py`:** OAuth 2.1 discovery metadata (`/.well-known/...`), unauthenticated 401 challenge, tool invocation, and JSONL audit logging.
+- **`test_e2e_mcp.py`:** OAuth 2.1 discovery metadata (`/.well-known/...`), unauthenticated 401 challenge, full MCP tool invocation, and JSONL audit logging.
