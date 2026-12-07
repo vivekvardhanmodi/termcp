@@ -211,6 +211,10 @@ dialog::backdrop {
     font-weight: 600;
     color: var(--muted);
   }
+
+  .audit-table td[data-label="Time"] {
+    white-space: normal;
+  }
 }
 
 @layer components {

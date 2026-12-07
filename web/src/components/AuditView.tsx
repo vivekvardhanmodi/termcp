@@ -1,7 +1,23 @@
-import { Fragment, useCallback, useEffect, useId, useRef, useState } from "react";
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { ChevronDown, ChevronRight, RefreshCw, Search } from "lucide-react";
 import { api } from "../api";
 import type { AuditRecord, AuditSummary, OverviewSnapshot } from "../types";
+import {
+  AUDIT_TIMEZONE_STORAGE_KEY,
+  formatAuditTimestamp,
+  getLocalTimeZone,
+  getTimeZoneGroups,
+  isValidTimeZone,
+  loadSavedTimeZonePref,
+} from "../utils/timezone";
 
 interface AuditViewProps {
   snapshot: OverviewSnapshot;
@@ -16,11 +32,42 @@ export function AuditView({ snapshot, onNotify }: AuditViewProps) {
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [tail, setTail] = useState(100);
+  const [timezonePref, setTimezonePref] = useState<string>(() =>
+    loadSavedTimeZonePref(),
+  );
   const [loading, setLoading] = useState(false);
+
+  const localTimeZone = useMemo(() => getLocalTimeZone(), []);
+  const timezoneGroups = useMemo(() => getTimeZoneGroups(), []);
+  const activeTimeZone = useMemo(
+    () =>
+      timezonePref === "local" || !isValidTimeZone(timezonePref)
+        ? localTimeZone
+        : timezonePref,
+    [timezonePref, localTimeZone],
+  );
+  const hasSelectedOption = useMemo(
+    () =>
+      timezonePref === "local" ||
+      timezonePref === "UTC" ||
+      timezoneGroups.some((g) => g.zones.includes(timezonePref)),
+    [timezonePref, timezoneGroups],
+  );
+
+  function handleTimezoneChange(nextPref: string) {
+    setTimezonePref(nextPref);
+    try {
+      localStorage.setItem(AUDIT_TIMEZONE_STORAGE_KEY, nextPref);
+    } catch {
+      // ignore storage access errors
+    }
+  }
 
   const [records, setRecords] = useState<AuditRecord[]>(snapshot.recent_audit);
   const [summary, setSummary] = useState<AuditSummary>(snapshot.audit_summary);
-  const [totalMatching, setTotalMatching] = useState(snapshot.audit_summary.total_records);
+  const [totalMatching, setTotalMatching] = useState(
+    snapshot.audit_summary.total_records,
+  );
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
 
   const requestSeqRef = useRef(0);
@@ -55,7 +102,10 @@ export function AuditView({ snapshot, onNotify }: AuditViewProps) {
         setTotalMatching(res.total_matching);
       }
     } catch (err) {
-      if ((err as Error).name !== "AbortError" && seq === requestSeqRef.current) {
+      if (
+        (err as Error).name !== "AbortError" &&
+        seq === requestSeqRef.current
+      ) {
         onNotify(err instanceof Error ? err.message : String(err), true);
       }
     } finally {
@@ -77,35 +127,58 @@ export function AuditView({ snapshot, onNotify }: AuditViewProps) {
   return (
     <div className="space-y-5">
       {/* Telemetry Cards */}
-      <section className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3" aria-label="Audit Telemetry">
+      <section
+        className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3"
+        aria-label="Audit Telemetry"
+      >
         <div className="card p-3.5">
-          <div className="text-xs" style={{ color: "var(--muted)" }}>Matching Calls</div>
+          <div className="text-xs" style={{ color: "var(--muted)" }}>
+            Matching Calls
+          </div>
           <div className="text-xl font-bold mt-0.5">{totalMatching}</div>
         </div>
         <div className="card p-3.5">
-          <div className="text-xs" style={{ color: "var(--muted)" }}>Allowed</div>
-          <div className="text-xl font-bold mt-0.5 text-emerald-500">{summary.allowed}</div>
+          <div className="text-xs" style={{ color: "var(--muted)" }}>
+            Allowed
+          </div>
+          <div className="text-xl font-bold mt-0.5 text-emerald-500">
+            {summary.allowed}
+          </div>
         </div>
         <div className="card p-3.5">
-          <div className="text-xs" style={{ color: "var(--muted)" }}>Blocked</div>
-          <div className="text-xl font-bold mt-0.5 text-red-500">{summary.blocked}</div>
+          <div className="text-xs" style={{ color: "var(--muted)" }}>
+            Blocked
+          </div>
+          <div className="text-xl font-bold mt-0.5 text-red-500">
+            {summary.blocked}
+          </div>
         </div>
         <div className="card p-3.5">
-          <div className="text-xs" style={{ color: "var(--muted)" }}>Errors / Non-0</div>
+          <div className="text-xs" style={{ color: "var(--muted)" }}>
+            Errors / Non-0
+          </div>
           <div className="text-xl font-bold mt-0.5 text-amber-500">
             {summary.errors} / {summary.nonzero_exits}
           </div>
         </div>
         <div className="card p-3.5">
-          <div className="text-xs" style={{ color: "var(--muted)" }}>Latency p50</div>
+          <div className="text-xs" style={{ color: "var(--muted)" }}>
+            Latency p50
+          </div>
           <div className="text-xl font-bold mt-0.5 mono">
-            {summary.p50_duration_ms !== null ? `${summary.p50_duration_ms}ms` : "—"}
+            {summary.p50_duration_ms !== null
+              ? `${summary.p50_duration_ms}ms`
+              : "—"}
           </div>
         </div>
         <div className="card p-3.5">
-          <div className="text-xs" style={{ color: "var(--muted)" }}>Latency p95</div>
+          <div className="text-xs" style={{ color: "var(--muted)" }}>
+            Latency p95
+          </div>
           <div className="text-xl font-bold mt-0.5 mono">
-            {summary.p95_duration_ms !== null ? `${summary.p95_duration_ms}ms` : "—"}
+            {summary.p95_duration_ms !== null
+              ? `${summary.p95_duration_ms}ms`
+              : "—"}
           </div>
         </div>
       </section>
@@ -120,11 +193,17 @@ export function AuditView({ snapshot, onNotify }: AuditViewProps) {
           className="card p-4 flex flex-wrap items-end gap-3"
         >
           <div className="flex-1 min-w-52">
-            <label htmlFor="audit-search" className="text-xs font-medium block mb-1">
+            <label
+              htmlFor="audit-search"
+              className="text-xs font-medium block mb-1"
+            >
               Search command, output, or path
             </label>
             <div className="relative">
-              <Search className="w-4 h-4 absolute left-3 top-3" style={{ color: "var(--muted)" }} />
+              <Search
+                className="w-4 h-4 absolute left-3 top-3"
+                style={{ color: "var(--muted)" }}
+              />
               <input
                 id="audit-search"
                 type="search"
@@ -140,7 +219,10 @@ export function AuditView({ snapshot, onNotify }: AuditViewProps) {
           </div>
 
           <div>
-            <label htmlFor="audit-mode" className="text-xs font-medium block mb-1">
+            <label
+              htmlFor="audit-mode"
+              className="text-xs font-medium block mb-1"
+            >
               Mode
             </label>
             <select
@@ -157,7 +239,10 @@ export function AuditView({ snapshot, onNotify }: AuditViewProps) {
           </div>
 
           <div>
-            <label htmlFor="audit-allowed" className="text-xs font-medium block mb-1">
+            <label
+              htmlFor="audit-allowed"
+              className="text-xs font-medium block mb-1"
+            >
               Decision
             </label>
             <select
@@ -173,7 +258,10 @@ export function AuditView({ snapshot, onNotify }: AuditViewProps) {
           </div>
 
           <div>
-            <label htmlFor="audit-tool" className="text-xs font-medium block mb-1">
+            <label
+              htmlFor="audit-tool"
+              className="text-xs font-medium block mb-1"
+            >
               Tool
             </label>
             <select
@@ -192,7 +280,10 @@ export function AuditView({ snapshot, onNotify }: AuditViewProps) {
           </div>
 
           <div>
-            <label htmlFor="audit-tail" className="text-xs font-medium block mb-1">
+            <label
+              htmlFor="audit-tail"
+              className="text-xs font-medium block mb-1"
+            >
               Limit
             </label>
             <select
@@ -208,7 +299,40 @@ export function AuditView({ snapshot, onNotify }: AuditViewProps) {
             </select>
           </div>
 
-          <button type="submit" className="btn-secondary inline-flex items-center gap-1.5 text-sm">
+          <div>
+            <label
+              htmlFor="audit-timezone"
+              className="text-xs font-medium block mb-1"
+            >
+              Timezone
+            </label>
+            <select
+              id="audit-timezone"
+              className="input-ctrl text-sm max-w-56"
+              value={timezonePref}
+              onChange={(e) => handleTimezoneChange(e.target.value)}
+            >
+              <option value="local">Local ({localTimeZone})</option>
+              <option value="UTC">UTC</option>
+              {!hasSelectedOption && (
+                <option value={timezonePref}>{timezonePref}</option>
+              )}
+              {timezoneGroups.map((group) => (
+                <optgroup key={group.region} label={group.region}>
+                  {group.zones.map((tz) => (
+                    <option key={tz} value={tz}>
+                      {tz}
+                    </option>
+                  ))}
+                </optgroup>
+              ))}
+            </select>
+          </div>
+
+          <button
+            type="submit"
+            className="btn-secondary inline-flex items-center gap-1.5 text-sm"
+          >
             <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
             Filter
           </button>
@@ -239,7 +363,11 @@ export function AuditView({ snapshot, onNotify }: AuditViewProps) {
           <tbody>
             {records.length === 0 ? (
               <tr>
-                <td colSpan={6} className="text-center py-8" style={{ color: "var(--muted)" }}>
+                <td
+                  colSpan={6}
+                  className="text-center py-8"
+                  style={{ color: "var(--muted)" }}
+                >
                   No matching audit records found.
                 </td>
               </tr>
@@ -247,38 +375,57 @@ export function AuditView({ snapshot, onNotify }: AuditViewProps) {
               records.map((rec, idx) => {
                 const rowKey = `${rec.timestamp}|${rec.workspace_id ?? ""}|${rec.session_id}|${rec.command}`;
                 const isExpanded = expandedKey === rowKey;
+                const formattedTime = formatAuditTimestamp(
+                  rec.timestamp,
+                  activeTimeZone,
+                );
                 return (
                   <Fragment key={`${rowKey}-${idx}`}>
                     <tr
                       className="cursor-pointer"
                       onClick={() => setExpandedKey(isExpanded ? null : rowKey)}
                     >
-                      <td data-label="Time" className="mono text-xs whitespace-nowrap">
+                      <td
+                        data-label="Time"
+                        className="mono text-xs whitespace-nowrap"
+                      >
                         <button
                           type="button"
                           aria-expanded={isExpanded}
-                          aria-label={`${isExpanded ? "Collapse" : "Expand"} audit row for ${rec.command}`}
-                          className="inline-flex items-center gap-1 text-left cursor-pointer"
+                          aria-label={`${isExpanded ? "Collapse" : "Expand"} ${formattedTime.full} for ${rec.command}`}
+                          title={`${formattedTime.full}\nRecorded: ${rec.timestamp || "—"}`}
+                          className="inline-flex flex-wrap items-center gap-1 text-left cursor-pointer"
                           onClick={(e) => {
                             e.stopPropagation();
                             setExpandedKey(isExpanded ? null : rowKey);
                           }}
                         >
                           {isExpanded ? (
-                            <ChevronDown className="w-3.5 h-3.5" />
+                            <ChevronDown className="w-3.5 h-3.5 shrink-0" />
                           ) : (
-                            <ChevronRight className="w-3.5 h-3.5" />
+                            <ChevronRight className="w-3.5 h-3.5 shrink-0" />
                           )}
-                          {rec.timestamp.slice(0, 19).replace("T", " ")}
+                          <span>{formattedTime.dateTime}</span>
+                          {formattedTime.zoneName && (
+                            <span style={{ color: "var(--muted)" }}>
+                              {formattedTime.zoneName}
+                            </span>
+                          )}
                         </button>
                       </td>
-                      <td data-label="Tool / Workspace" className="mono text-xs whitespace-nowrap">
+                      <td
+                        data-label="Tool / Workspace"
+                        className="mono text-xs whitespace-nowrap"
+                      >
                         <div>{rec.tool || "exec_command"}</div>
                         <div style={{ color: "var(--muted)" }}>
                           {rec.workspace_id || "—"}
                         </div>
                       </td>
-                      <td data-label="Mode" className="mono text-xs whitespace-nowrap">
+                      <td
+                        data-label="Mode"
+                        className="mono text-xs whitespace-nowrap"
+                      >
                         {rec.mode}
                       </td>
                       <td data-label="Command" className="mono text-xs">
@@ -286,37 +433,71 @@ export function AuditView({ snapshot, onNotify }: AuditViewProps) {
                           {rec.command}
                         </div>
                       </td>
-                      <td data-label="Status" className="text-xs whitespace-nowrap">
+                      <td
+                        data-label="Status"
+                        className="text-xs whitespace-nowrap"
+                      >
                         {rec.allowed ? (
                           <span className="text-emerald-500 font-semibold">
-                            OK{rec.exit_code !== null ? ` (${rec.exit_code})` : ""}
+                            OK
+                            {rec.exit_code !== null
+                              ? ` (${rec.exit_code})`
+                              : ""}
                           </span>
                         ) : (
-                          <span className="text-red-500 font-semibold">BLOCKED</span>
+                          <span className="text-red-500 font-semibold">
+                            BLOCKED
+                          </span>
                         )}
-                        {rec.timed_out && <span className="text-amber-500"> · timeout</span>}
-                        {rec.running && <span className="text-sky-500"> · yielded</span>}
+                        {rec.timed_out && (
+                          <span className="text-amber-500"> · timeout</span>
+                        )}
+                        {rec.running && (
+                          <span className="text-sky-500"> · yielded</span>
+                        )}
                       </td>
-                      <td data-label="Duration" className="mono text-xs whitespace-nowrap">
-                        {rec.duration_ms !== null ? `${rec.duration_ms}ms` : "—"}
+                      <td
+                        data-label="Duration"
+                        className="mono text-xs whitespace-nowrap"
+                      >
+                        {rec.duration_ms !== null
+                          ? `${rec.duration_ms}ms`
+                          : "—"}
                       </td>
                     </tr>
                     {isExpanded && (
                       <tr>
-                        <td colSpan={6} className="p-4" style={{ backgroundColor: "var(--surface-2)" }}>
+                        <td
+                          colSpan={6}
+                          className="p-4"
+                          style={{ backgroundColor: "var(--surface-2)" }}
+                        >
                           <div className="space-y-2 text-xs">
-                            <div className="flex flex-wrap gap-4 mono" style={{ color: "var(--muted)" }}>
+                            <div
+                              className="flex flex-wrap gap-4 mono"
+                              style={{ color: "var(--muted)" }}
+                            >
+                              <span>time: {formattedTime.full}</span>
+                              <span>recorded: {rec.timestamp || "—"}</span>
                               <span>cwd: {rec.cwd || "—"}</span>
                               <span>session: {rec.session_id || "—"}</span>
                               {rec.user && <span>user: {rec.user}</span>}
-                              {rec.spillover_id && <span>spillover: {rec.spillover_id}</span>}
+                              {rec.spillover_id && (
+                                <span>spillover: {rec.spillover_id}</span>
+                              )}
                             </div>
                             {rec.error && (
                               <div className="p-2 rounded bg-red-500/10 border border-red-500/30 text-red-500 mono">
                                 Error: {rec.error}
                               </div>
                             )}
-                            <pre className="p-3 rounded border mono overflow-auto max-h-64 whitespace-pre-wrap break-words" style={{ backgroundColor: "var(--bg)", borderColor: "var(--border)" }}>
+                            <pre
+                              className="p-3 rounded border mono overflow-auto max-h-64 whitespace-pre-wrap break-words"
+                              style={{
+                                backgroundColor: "var(--bg)",
+                                borderColor: "var(--border)",
+                              }}
+                            >
                               {rec.output || "[No stdout/stderr recorded]"}
                             </pre>
                           </div>
