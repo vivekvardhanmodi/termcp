@@ -1654,21 +1654,20 @@ async def test_workspace_reattach_and_close_workspace_e2e(test_environment):
         )
         assert "yes" in d_env["output"]
 
-        # 4. close_workspace closes it and cleans up spillover_dir
+        # 4. close_workspace is NOT exposed as an MCP tool (managed via Control Plane / TTL)
+        tools = await mcp.list_tools()
+        tool_names = {t.name for t in tools}
+        assert "close_workspace" not in tool_names
+
+        # Internal / Control Plane close_workspace still closes it and cleans up spillover_dir
         spill_dir = wm._workspaces[ws_id].spillover_dir
         assert spill_dir is not None and spill_dir.exists()
 
-        c1 = _unwrap(
-            await mcp.call_tool("close_workspace", {"workspace_id": ws_id})
-        )
-        assert c1["closed"] is True
+        assert wm.close_workspace(ws_id) is True
         assert not spill_dir.exists()
 
-        # Idempotent close on already-closed workspace returns closed=False
-        c2 = _unwrap(
-            await mcp.call_tool("close_workspace", {"workspace_id": ws_id})
-        )
-        assert c2["closed"] is False
+        # Idempotent close on already-closed workspace returns False
+        assert wm.close_workspace(ws_id) is False
 
         # Further tool calls on closed workspace fail cleanly
         after = _unwrap(

@@ -1,4 +1,4 @@
-"""Workspace lifecycle MCP tools (create_workspace, close_workspace)."""
+"""Workspace lifecycle MCP tools (create_workspace)."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from mcp_term.workspace import (
 
 
 def register_workspace_tools(mcp: FastMCP, ctx: ToolContext) -> None:
-    """Registers create_workspace and close_workspace on the FastMCP server."""
+    """Registers create_workspace on the FastMCP server."""
 
     @mcp.tool(
         name="create_workspace",
@@ -148,65 +148,3 @@ def register_workspace_tools(mcp: FastMCP, ctx: ToolContext) -> None:
         }
         payload.update(delta)
         return payload
-
-    @mcp.tool(
-        name="close_workspace",
-        description=(
-            "Closes and removes an active workspace by workspace_id, terminating any active PTY sessions "
-            "and cleaning up its spillover directory."
-        ),
-        annotations={
-            "title": "Close Workspace",
-            "readOnlyHint": False,
-            "destructiveHint": True,
-            "idempotentHint": True,
-            "openWorldHint": False,
-        },
-    )
-    async def close_workspace(
-        workspace_id: Annotated[
-            str,
-            Field(
-                description="Required workspace_id (ws_<8hex>) to close and clean up."
-            ),
-        ],
-    ) -> dict[str, Any]:
-        """Closes and removes an active workspace, releasing its PTYs and spillover files."""
-        start_time = time.perf_counter()
-        _config, current_mode, user_email = ctx.authenticate()
-
-        cleaned_id = workspace_id.strip() if isinstance(workspace_id, str) else ""
-        ws_mode = ctx.wm.peek_workspace_mode(cleaned_id, _config) or current_mode
-        closed = ctx.wm.close_workspace(cleaned_id)
-        err_msg: str | None = None
-        if not closed:
-            err_msg = (
-                "Invalid empty workspace_id."
-                if not cleaned_id
-                else f"Unknown or expired workspace_id '{cleaned_id}'."
-            )
-
-        duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
-        log_audit(
-            command=f"<close_workspace:{cleaned_id}>",
-            mode=ws_mode,
-            allowed=True,
-            session_id="",
-            workspace_id=cleaned_id or None,
-            duration_ms=duration_ms,
-            output="closed" if closed else "not_found",
-            exit_code=0 if closed else 1,
-            cwd="",
-            timed_out=False,
-            session_reset=False,
-            error=err_msg,
-            user=user_email,
-            tool="close_workspace",
-        )
-        return {
-            "mode": ws_mode,
-            "allowed": True,
-            "workspace_id": cleaned_id or None,
-            "closed": closed,
-            "error": err_msg,
-        }
