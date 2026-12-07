@@ -118,7 +118,7 @@ def register_shell_tools(mcp: FastMCP, ctx: ToolContext) -> None:
                     config, _ = ctx.cm.get_config()
                     ws_config = ws.effective_config(config)
                     ws_mode = ws_config.mode
-                    sb_root_check = None if ws.pinned_sandbox_rule else ws.sandbox_root
+                    sb_root_check = ws.validation_sandbox_root(config)
 
                     # Standalone reset
                     if reset and not command.strip():
@@ -127,6 +127,7 @@ def register_shell_tools(mcp: FastMCP, ctx: ToolContext) -> None:
                             ws.root_path,
                             ws_config,
                             sandbox_root=sb_root_check,
+                            configured_sandbox_dir=config.sandbox.workspace_dir,
                         )
                         if not cwd_ok:
                             return shell_error_response(
@@ -223,6 +224,7 @@ def register_shell_tools(mcp: FastMCP, ctx: ToolContext) -> None:
                         ws.root_path,
                         ws_config,
                         sandbox_root=sb_root_check,
+                        configured_sandbox_dir=config.sandbox.workspace_dir,
                     )
                     if not cwd_ok:
                         return shell_error_response(

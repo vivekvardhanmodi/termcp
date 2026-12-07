@@ -161,7 +161,8 @@ async def run_workspace_fs_tool(
                 snap_cwd,
                 ws.root_path,
                 ws_config,
-                sandbox_root=None if ws.pinned_sandbox_rule else ws.sandbox_root,
+                sandbox_root=ws.validation_sandbox_root(config),
+                configured_sandbox_dir=config.sandbox.workspace_dir,
             )
             if not cwd_ok:
                 duration_ms = round((time.perf_counter() - start_time) * 1000, 2)

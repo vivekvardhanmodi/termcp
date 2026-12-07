@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 import logging
-from typing import Sequence
+import socket
+from typing import Awaitable, Callable, Sequence
 
 from fastmcp import FastMCP
 from fastmcp.server.auth import AuthProvider
@@ -130,8 +131,9 @@ def run_server(host: str = "127.0.0.1", port: int = 8000) -> None:
 
     cm = ConfigManager()
     config, _ = cm.get_config()
+    secrets_allowed_emails = parse_allowed_emails(allowed_email)
     allowed_emails = sorted(
-        parse_allowed_emails(allowed_email)
+        secrets_allowed_emails
         | parse_allowed_emails(config.allowed_emails)
     )
 
@@ -153,6 +155,10 @@ def run_server(host: str = "127.0.0.1", port: int = 8000) -> None:
             base_url=base_url,
             jwt_signing_key=jwt_key,
             storage_encryption_key=storage_key,
+            allowed_emails_provider=lambda: (
+                secrets_allowed_emails
+                | parse_allowed_emails(cm.get_config()[0].allowed_emails)
+            ),
         )
 
     wm = WorkspaceManager(config_manager=cm)
@@ -181,11 +187,29 @@ def run_server(host: str = "127.0.0.1", port: int = 8000) -> None:
         access_log=False,
         timeout_keep_alive=120,
     )
-    server = uvicorn.Server(uvicorn_cfg)
+    class _ControlAwareServer(uvicorn.Server):
+        """Starts ControlSocketServer and writes serve.pid only after uvicorn binds (host, port)."""
 
-    async def _serve() -> None:
+        def __init__(
+            self,
+            uv_cfg: uvicorn.Config,
+            on_started: Callable[[], Awaitable[None]],
+        ) -> None:
+            super().__init__(uv_cfg)
+            self._on_started = on_started
+
+        async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+            await super().startup(sockets=sockets)
+            if self.started:
+                await self._on_started()
+
+    async def _on_http_bound() -> None:
         write_serve_pid_file(host, port, control_server.started_at)
         await control_server.start()
+
+    server = _ControlAwareServer(uvicorn_cfg, _on_http_bound)
+
+    async def _serve() -> None:
         try:
             await server.serve()
         finally:

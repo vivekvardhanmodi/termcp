@@ -7,7 +7,7 @@ import { ConfirmDialog } from "./ConfirmDialog";
 interface SetupViewProps {
   snapshot: OverviewSnapshot;
   onNotify: (msg: string, isError?: boolean) => void;
-  onRefresh: () => Promise<void>;
+  onRefresh: () => Promise<boolean>;
 }
 
 export function SetupView({ snapshot, onNotify, onRefresh }: SetupViewProps) {
@@ -17,20 +17,41 @@ export function SetupView({ snapshot, onNotify, onRefresh }: SetupViewProps) {
   const [googleClientSecret, setGoogleClientSecret] = useState("");
   const [allowedEmail, setAllowedEmail] = useState(secrets.allowed_email);
   const [baseUrl, setBaseUrl] = useState(secrets.base_url);
+  const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [initBusy, setInitBusy] = useState(false);
+  const [restartBusy, setRestartBusy] = useState(false);
   const [regenOpen, setRegenOpen] = useState(false);
 
   useEffect(() => {
-    setAllowedEmail(secrets.allowed_email);
-    setBaseUrl(secrets.base_url);
-  }, [secrets.allowed_email, secrets.base_url]);
+    if (!dirty) {
+      setAllowedEmail(secrets.allowed_email);
+      setBaseUrl(secrets.base_url);
+    }
+  }, [secrets.allowed_email, secrets.base_url, dirty]);
 
+  const trimmedBase = baseUrl.trim().replace(/\/+$/, "");
+  const hasPlaceholderBase =
+    trimmedBase.includes("<machine>") || trimmedBase.includes("<tailnet>");
   const effectiveBase =
-    baseUrl.trim().replace(/\/+$/, "") ||
+    (!hasPlaceholderBase && trimmedBase) ||
     (tunnel.dns_name ? `https://${tunnel.dns_name}` : "");
   const redirectUri = effectiveBase ? `${effectiveBase}/auth/callback` : "";
   const mcpUrl = effectiveBase ? `${effectiveBase}/mcp` : "";
+  const anyBusy = saving || initBusy || restartBusy;
+
+  const missingOAuthParts: string[] = [];
+  if (!secrets.google_client_id_set) missingOAuthParts.push("Client ID");
+  if (!secrets.google_client_secret_set) missingOAuthParts.push("Client Secret");
+  if (!secrets.allowed_email) missingOAuthParts.push("Allowed Email");
+  if (!secrets.base_url || secrets.base_url.includes("<machine>")) {
+    missingOAuthParts.push("Base URL");
+  }
+  const oauthStatusLabel = secrets.oauth_configured
+    ? "Configured"
+    : missingOAuthParts.length > 0
+      ? `Needs ${missingOAuthParts.join(", ")}`
+      : "Incomplete";
 
   function copyValue(label: string, val: string) {
     navigator.clipboard
@@ -43,7 +64,11 @@ export function SetupView({ snapshot, onNotify, onRefresh }: SetupViewProps) {
     setInitBusy(true);
     try {
       const res = await api.initRuntime();
-      await onRefresh();
+      const refreshed = await onRefresh();
+      if (!refreshed) {
+        onNotify("Initialized runtime, but failed to refresh Control Plane state.", true);
+        return;
+      }
       onNotify(
         res.config_created
           ? "Initialized config.toml, secrets.env, and directories."
@@ -70,7 +95,12 @@ export function SetupView({ snapshot, onNotify, onRefresh }: SetupViewProps) {
       });
       setGoogleClientId("");
       setGoogleClientSecret("");
-      await onRefresh();
+      setDirty(false);
+      const refreshed = await onRefresh();
+      if (!refreshed) {
+        onNotify("Updated secrets.env, but failed to refresh Control Plane state.", true);
+        return;
+      }
       onNotify("Updated secrets.env (mode 0600).");
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), true);
@@ -80,16 +110,41 @@ export function SetupView({ snapshot, onNotify, onRefresh }: SetupViewProps) {
   }
 
   async function handleRegenerateKeys() {
-    setRegenOpen(false);
     setSaving(true);
     try {
       await api.updateSecrets({ regenerate_keys: true });
-      await onRefresh();
+      const refreshed = await onRefresh();
+      if (!refreshed) {
+        onNotify("Regenerated keys, but failed to refresh Control Plane state.", true);
+        return;
+      }
       onNotify("Regenerated JWT & storage encryption keys. Restart serve to apply.");
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), true);
     } finally {
       setSaving(false);
+      setRegenOpen(false);
+    }
+  }
+
+  async function handleRestartServer() {
+    setRestartBusy(true);
+    try {
+      const res = await api.restartServe(serve.host || "127.0.0.1", serve.port || 8000);
+      const refreshed = await onRefresh();
+      if (!res.serve.running) {
+        onNotify("MCP Server failed to stay running after restart. Check Server Log Tail.", true);
+        return;
+      }
+      if (!refreshed) {
+        onNotify("MCP Server restarted, but failed to refresh Control Plane state.", true);
+        return;
+      }
+      onNotify("MCP Server restarted.");
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setRestartBusy(false);
     }
   }
 
@@ -107,7 +162,7 @@ export function SetupView({ snapshot, onNotify, onRefresh }: SetupViewProps) {
           <button
             type="button"
             className="btn-secondary text-sm inline-flex items-center gap-1.5"
-            disabled={initBusy}
+            disabled={anyBusy}
             onClick={handleInit}
           >
             <Wrench className="w-4 h-4" />
@@ -150,9 +205,7 @@ export function SetupView({ snapshot, onNotify, onRefresh }: SetupViewProps) {
             />
             <div>
               <div className="font-semibold">3. Google OAuth</div>
-              <div style={{ color: "var(--muted)" }}>
-                {secrets.oauth_configured ? "Configured" : "Needs Client ID & Email"}
-              </div>
+              <div style={{ color: "var(--muted)" }}>{oauthStatusLabel}</div>
             </div>
           </div>
         </div>
@@ -203,17 +256,10 @@ export function SetupView({ snapshot, onNotify, onRefresh }: SetupViewProps) {
           <button
             type="button"
             className="btn-primary text-xs shrink-0"
-            onClick={async () => {
-              try {
-                await api.restartServe(serve.host || "127.0.0.1", serve.port || 8000);
-                await onRefresh();
-                onNotify("MCP Server restarted.");
-              } catch (err) {
-                onNotify(err instanceof Error ? err.message : String(err), true);
-              }
-            }}
+            disabled={anyBusy}
+            onClick={handleRestartServer}
           >
-            Restart Server
+            {restartBusy ? "Restarting..." : "Restart Server"}
           </button>
         </div>
       )}
@@ -298,7 +344,10 @@ export function SetupView({ snapshot, onNotify, onRefresh }: SetupViewProps) {
               autoCapitalize="none"
               spellCheck={false}
               value={allowedEmail}
-              onChange={(e) => setAllowedEmail(e.target.value)}
+              onChange={(e) => {
+                setDirty(true);
+                setAllowedEmail(e.target.value);
+              }}
             />
           </div>
 
@@ -319,8 +368,18 @@ export function SetupView({ snapshot, onNotify, onRefresh }: SetupViewProps) {
               autoCapitalize="none"
               spellCheck={false}
               value={baseUrl}
-              onChange={(e) => setBaseUrl(e.target.value)}
+              onChange={(e) => {
+                setDirty(true);
+                setBaseUrl(e.target.value);
+              }}
             />
+            {hasPlaceholderBase && (
+              <p className="text-xs text-amber-500">
+                Replace the placeholder with your Tailscale HTTPS URL (e.g.{" "}
+                {tunnel.dns_name ? `https://${tunnel.dns_name}` : "https://<node>.<tailnet>.ts.net"}
+                ) and save.
+              </p>
+            )}
           </div>
         </div>
 
@@ -342,7 +401,7 @@ export function SetupView({ snapshot, onNotify, onRefresh }: SetupViewProps) {
             <button
               type="button"
               className="btn-secondary text-sm inline-flex items-center gap-1.5 text-amber-500"
-              disabled={saving}
+              disabled={anyBusy}
               onClick={() => setRegenOpen(true)}
             >
               <KeyRound className="w-4 h-4" />
@@ -351,7 +410,7 @@ export function SetupView({ snapshot, onNotify, onRefresh }: SetupViewProps) {
             <button
               type="submit"
               className="btn-primary text-sm inline-flex items-center gap-1.5"
-              disabled={saving}
+              disabled={anyBusy}
             >
               <RefreshCw className={`w-4 h-4 ${saving ? "animate-spin" : ""}`} />
               {saving ? "Saving..." : "Save Secrets"}
@@ -366,7 +425,9 @@ export function SetupView({ snapshot, onNotify, onRefresh }: SetupViewProps) {
         description="This replaces JWT_SIGNING_KEY and STORAGE_ENCRYPTION_KEY in secrets.env. Existing Gemini OAuth tokens stored on disk will become invalid and you will need to reconnect in Gemini after restarting the server."
         confirmLabel="Regenerate Keys"
         busy={saving}
-        onCancel={() => setRegenOpen(false)}
+        onCancel={() => {
+          if (!saving) setRegenOpen(false);
+        }}
         onConfirm={handleRegenerateKeys}
       />
     </div>

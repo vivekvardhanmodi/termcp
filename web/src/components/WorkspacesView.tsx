@@ -7,7 +7,7 @@ import { ConfirmDialog } from "./ConfirmDialog";
 interface WorkspacesViewProps {
   snapshot: OverviewSnapshot;
   onNotify: (msg: string, isError?: boolean) => void;
-  onRefresh: () => Promise<void>;
+  onRefresh: () => Promise<boolean>;
 }
 
 const MODE_BADGE: Record<string, string> = {
@@ -24,11 +24,16 @@ export function WorkspacesView({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [resetAllOpen, setResetAllOpen] = useState(false);
 
-  async function runOp(key: string, fn: () => Promise<void>) {
+  async function runOp(key: string, fn: () => Promise<string | void>) {
     setBusyId(key);
     try {
-      await fn();
-      await onRefresh();
+      const msg = await fn();
+      const refreshed = await onRefresh();
+      if (!refreshed) {
+        onNotify("Operation completed, but failed to refresh workspace state.", true);
+      } else if (msg) {
+        onNotify(msg);
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -43,11 +48,9 @@ export function WorkspacesView({
     const modePayload = next === "rule" ? null : next;
     await runOp(`mode:${ws.workspace_id}`, async () => {
       await api.setWorkspaceMode(ws.workspace_id, modePayload);
-      onNotify(
-        modePayload
-          ? `Workspace ${ws.workspace_id} overridden to ${modePayload}.`
-          : `Workspace ${ws.workspace_id} reverted to config rule (${ws.config_mode}).`,
-      );
+      return modePayload
+        ? `Workspace ${ws.workspace_id} overridden to ${modePayload}.`
+        : `Workspace ${ws.workspace_id} reverted to config rule (${ws.config_mode}).`;
     });
   }
 
@@ -80,9 +83,10 @@ export function WorkspacesView({
           <button
             type="button"
             className="btn-secondary text-sm inline-flex items-center gap-1.5"
+            disabled={busyId !== null}
             onClick={() => runOp("refresh", async () => {})}
           >
-            <RefreshCw className="w-4 h-4" />
+            <RefreshCw className={`w-4 h-4 ${busyId === "refresh" ? "animate-spin" : ""}`} />
             Refresh
           </button>
           <button
@@ -140,10 +144,14 @@ export function WorkspacesView({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  {ws.is_sandbox ? (
+                  {ws.is_sandbox || ws.config_mode === "sandbox" ? (
                     <span
                       className="text-xs inline-flex items-center gap-1.5 px-2.5 py-1.5 surface-sub"
-                      title="Sandbox containers isolate /workspace via Bubblewrap and cannot switch mid-flight."
+                      title={
+                        ws.is_sandbox
+                          ? "Sandbox containers isolate /workspace via Bubblewrap and cannot switch mid-flight."
+                          : "This workspace directory is pinned to sandbox by a Mode Rule. Close and reopen to enter sandbox."
+                      }
                     >
                       <FolderLock className="w-3.5 h-3.5" />
                       Sandbox locked
@@ -179,7 +187,7 @@ export function WorkspacesView({
                     onClick={() =>
                       runOp(`close:${ws.workspace_id}`, async () => {
                         await api.closeWorkspace(ws.workspace_id);
-                        onNotify(`Closed workspace ${ws.workspace_id}.`);
+                        return `Closed workspace ${ws.workspace_id}.`;
                       })
                     }
                   >
@@ -220,7 +228,7 @@ export function WorkspacesView({
                           <div className="flex items-center gap-2">
                             <span className="mono font-semibold">{sess.session_id}</span>
                             {sess.is_primary && (
-                              <span className="px-1.5 py-0.2 rounded bg-blue-500/15 text-blue-500">
+                              <span className="px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-500">
                                 primary
                               </span>
                             )}
@@ -245,7 +253,7 @@ export function WorkspacesView({
                             onClick={() =>
                               runOp(`kill:${sess.session_id}`, async () => {
                                 await api.killSession(ws.workspace_id, sess.session_id, "SIGTERM");
-                                onNotify(`Sent SIGTERM to ${sess.session_id}.`);
+                                return `Sent SIGTERM to ${sess.session_id}.`;
                               })
                             }
                           >
@@ -253,13 +261,13 @@ export function WorkspacesView({
                           </button>
                           <button
                             type="button"
-                            className="px-2 py-1 min-h-8 rounded-md bg-red-600 hover:bg-red-700 text-white text-xs inline-flex items-center gap-1 cursor-pointer"
+                            className="px-2 py-1 min-h-8 rounded-md bg-red-600 hover:bg-red-700 text-white text-xs inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                             title="Send SIGKILL"
                             disabled={busyId !== null}
                             onClick={() =>
                               runOp(`kill:${sess.session_id}`, async () => {
                                 await api.killSession(ws.workspace_id, sess.session_id, "SIGKILL");
-                                onNotify(`Killed PTY session ${sess.session_id}.`);
+                                return `Killed PTY session ${sess.session_id}.`;
                               })
                             }
                           >
@@ -283,13 +291,15 @@ export function WorkspacesView({
         description="This terminates every active Task Workspace and PTY session across all connected AI clients."
         confirmLabel="Close All"
         busy={busyId === "reset-all"}
-        onCancel={() => setResetAllOpen(false)}
-        onConfirm={() => {
-          setResetAllOpen(false);
-          runOp("reset-all", async () => {
+        onCancel={() => {
+          if (busyId !== "reset-all") setResetAllOpen(false);
+        }}
+        onConfirm={async () => {
+          await runOp("reset-all", async () => {
             const res = await api.resetAllWorkspaces();
-            onNotify(`Closed ${res.closed_count} active workspace(s).`);
+            return `Closed ${res.closed_count} active workspace(s).`;
           });
+          setResetAllOpen(false);
         }}
       />
     </div>

@@ -46,6 +46,7 @@ export function ConfirmDialog({
       }}
       onClose={() => {
         if (dialogRef.current) dialogRef.current.returnValue = "";
+        if (open && !busy) onCancel();
       }}
     >
       <div className="p-5 space-y-4">

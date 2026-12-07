@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useId, useState } from "react";
+import { Fragment, useCallback, useEffect, useId, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, RefreshCw, Search } from "lucide-react";
 import { api } from "../api";
 import type { AuditRecord, AuditSummary, OverviewSnapshot } from "../types";
@@ -23,43 +23,53 @@ export function AuditView({ snapshot, onNotify }: AuditViewProps) {
   const [totalMatching, setTotalMatching] = useState(snapshot.audit_summary.total_records);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
 
+  const requestSeqRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
   useEffect(() => {
     const id = window.setTimeout(() => setDebouncedQuery(query.trim()), 250);
     return () => window.clearTimeout(id);
   }, [query]);
 
-  const fetchAudit = useCallback(
-    async (signal?: AbortSignal) => {
-      setLoading(true);
-      try {
-        const res = await api.getAudit(
-          {
-            tail,
-            mode: modeFilter,
-            allowed: allowedFilter,
-            tool: toolFilter,
-            q: debouncedQuery || undefined,
-          },
-          signal,
-        );
+  const fetchAudit = useCallback(async () => {
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const seq = ++requestSeqRef.current;
+
+    setLoading(true);
+    try {
+      const res = await api.getAudit(
+        {
+          tail,
+          mode: modeFilter,
+          allowed: allowedFilter,
+          tool: toolFilter,
+          q: debouncedQuery || undefined,
+        },
+        controller.signal,
+      );
+      if (seq === requestSeqRef.current) {
         setRecords(res.records);
         setSummary(res.summary);
         setTotalMatching(res.total_matching);
-      } catch (err) {
-        if ((err as Error).name !== "AbortError") {
-          onNotify(err instanceof Error ? err.message : String(err), true);
-        }
-      } finally {
+      }
+    } catch (err) {
+      if ((err as Error).name !== "AbortError" && seq === requestSeqRef.current) {
+        onNotify(err instanceof Error ? err.message : String(err), true);
+      }
+    } finally {
+      if (seq === requestSeqRef.current) {
         setLoading(false);
       }
-    },
-    [tail, modeFilter, allowedFilter, toolFilter, debouncedQuery, onNotify],
-  );
+    }
+  }, [tail, modeFilter, allowedFilter, toolFilter, debouncedQuery, onNotify]);
 
   useEffect(() => {
-    const controller = new AbortController();
-    fetchAudit(controller.signal);
-    return () => controller.abort();
+    fetchAudit();
+    return () => {
+      abortControllerRef.current?.abort();
+    };
   }, [fetchAudit, snapshot.audit_summary.total_records]);
 
   const tools = Object.keys(snapshot.audit_summary.tool_counts);
@@ -244,16 +254,25 @@ export function AuditView({ snapshot, onNotify }: AuditViewProps) {
                       onClick={() => setExpandedKey(isExpanded ? null : rowKey)}
                     >
                       <td data-label="Time" className="mono text-xs whitespace-nowrap">
-                        <span className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          aria-expanded={isExpanded}
+                          aria-label={`${isExpanded ? "Collapse" : "Expand"} audit row for ${rec.command}`}
+                          className="inline-flex items-center gap-1 text-left cursor-pointer"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setExpandedKey(isExpanded ? null : rowKey);
+                          }}
+                        >
                           {isExpanded ? (
                             <ChevronDown className="w-3.5 h-3.5" />
                           ) : (
                             <ChevronRight className="w-3.5 h-3.5" />
                           )}
                           {rec.timestamp.slice(0, 19).replace("T", " ")}
-                        </span>
+                        </button>
                       </td>
-                      <td data-label="Tool" className="mono text-xs whitespace-nowrap">
+                      <td data-label="Tool / Workspace" className="mono text-xs whitespace-nowrap">
                         <div>{rec.tool || "exec_command"}</div>
                         <div style={{ color: "var(--muted)" }}>
                           {rec.workspace_id || "—"}
@@ -262,8 +281,10 @@ export function AuditView({ snapshot, onNotify }: AuditViewProps) {
                       <td data-label="Mode" className="mono text-xs whitespace-nowrap">
                         {rec.mode}
                       </td>
-                      <td data-label="Command" className="mono text-xs max-w-md truncate">
-                        {rec.command}
+                      <td data-label="Command" className="mono text-xs">
+                        <div className="max-w-md truncate" title={rec.command}>
+                          {rec.command}
+                        </div>
                       </td>
                       <td data-label="Status" className="text-xs whitespace-nowrap">
                         {rec.allowed ? (

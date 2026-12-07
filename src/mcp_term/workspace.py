@@ -344,6 +344,7 @@ def validate_active_workspace_cwd(
     config: Config,
     *,
     sandbox_root: str | None = None,
+    configured_sandbox_dir: str | None = None,
 ) -> tuple[bool, str | None]:
     """Re-verifies an existing workspace's cwd/root_path against the current active config after hot-reload."""
     is_virtual_sandbox = (
@@ -360,7 +361,8 @@ def validate_active_workspace_cwd(
                 "Call create_workspace(path='/workspace') to create a sandbox workspace.",
             )
         if sandbox_root is not None:
-            expected = _safe_resolve(Path(config.sandbox.workspace_dir).expanduser())
+            expected_raw = configured_sandbox_dir or config.sandbox.workspace_dir
+            expected = _safe_resolve(Path(expected_raw).expanduser())
             actual = _safe_resolve(Path(sandbox_root))
             if expected is None or actual is None or expected != actual:
                 return (
@@ -425,6 +427,21 @@ class Workspace:
             return matched.mode if matched.matched_rule_root is not None else base_config.mode
         target = self.host_root_path or self.root_path
         return match_mode_rule(target, base_config).mode
+
+    def validation_sandbox_root(self, base_config: Config) -> str | None:
+        """Returns sandbox_root to check against config.sandbox.workspace_dir, or None when actively pinned."""
+        if not self.is_sandbox:
+            return None
+        if self.pinned_sandbox_rule:
+            target = self.host_root_path or self.sandbox_root or base_config.sandbox.workspace_dir
+            matched = match_mode_rule(target, base_config)
+            if (
+                matched.mode == "sandbox"
+                and matched.sandbox_root is not None
+                and _safe_resolve(Path(matched.sandbox_root)) == _safe_resolve(Path(self.sandbox_root or ""))
+            ):
+                return None
+        return self.sandbox_root
 
     def effective_config(self, base_config: Config) -> Config:
         """Returns a Config view adjusted for this workspace's effective Security Mode and Sandbox Root."""
@@ -708,10 +725,11 @@ class WorkspaceManager:
         """Applies or clears an operator ModeOverride on an active host workspace."""
         self.reap_expired()
         ws = self._get_explicit_workspace(workspace_id)
-        if ws.is_sandbox:
+        cfg, _ = self._config_manager.get_config()
+        if ws.is_sandbox or ws.resolve_config_mode(cfg) == "sandbox":
             raise ValueError(
-                "Cannot switch a sandbox workspace to allowlist/unrestricted mid-flight. "
-                "Close and reopen the workspace instead."
+                "Cannot switch a sandbox workspace (or a workspace governed by a sandbox ModeRule) "
+                "to allowlist/unrestricted mid-flight. Close and reopen the workspace instead."
             )
         if mode is not None and mode not in ("allowlist", "unrestricted"):
             raise ValueError(
@@ -841,9 +859,18 @@ class WorkspaceManager:
         return [wid for wid, ws in self._workspaces.items() if not ws.closing]
 
     def close_all(self) -> None:
-        """Closes all managed workspaces."""
+        """Closes all managed workspaces immediately (for server shutdown)."""
         for wid in list(self._workspaces.keys()):
             self._remove_workspace(wid)
+
+    def close_all_draining(self) -> int:
+        """Marks all active workspaces closed, draining any with in-flight calls safely."""
+        wids = list(self.workspace_ids)
+        closed = 0
+        for wid in wids:
+            if self.close_workspace(wid):
+                closed += 1
+        return closed
 
 
 def cleanup_orphaned_spillover_dirs(data_dir: Path | None = None) -> int:

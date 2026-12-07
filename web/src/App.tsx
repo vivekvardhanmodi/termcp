@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   FileSearch,
@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { api } from "./api";
 import { AuditView } from "./components/AuditView";
+import { ConfirmDialog } from "./components/ConfirmDialog";
 import { OverviewView } from "./components/OverviewView";
 import { PolicyView } from "./components/PolicyView";
 import { SetupView } from "./components/SetupView";
@@ -26,10 +27,15 @@ export function App() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [sseConnected, setSseConnected] = useState(false);
   const [toast, setToast] = useState<{ msg: string; isError: boolean } | null>(null);
+  const [policyDirty, setPolicyDirty] = useState(false);
+  const [pendingTab, setPendingTab] = useState<TabId | null>(null);
   const [theme, setTheme] = useState<ThemePref>(() => {
     const saved = localStorage.getItem("mcp_term_theme");
     return saved === "light" || saved === "dark" ? saved : "system";
   });
+
+  const refreshReqIdRef = useRef(0);
+  const refreshInFlightRef = useRef(0);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -42,6 +48,16 @@ export function App() {
     }
   }, [theme]);
 
+  useEffect(() => {
+    if (!policyDirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [policyDirty]);
+
   const notify = useCallback((msg: string, isError = false) => {
     setToast({ msg, isError });
   }, []);
@@ -52,13 +68,23 @@ export function App() {
     return () => window.clearTimeout(id);
   }, [toast]);
 
-  const refresh = useCallback(async (refreshTunnel = false) => {
+  const refresh = useCallback(async (refreshTunnel = false): Promise<boolean> => {
+    const reqId = ++refreshReqIdRef.current;
+    refreshInFlightRef.current += 1;
     try {
       const data = await api.getOverview(refreshTunnel);
-      setSnapshot(data);
-      setLoadError(null);
+      if (reqId === refreshReqIdRef.current) {
+        setSnapshot(data);
+        setLoadError(null);
+      }
+      return true;
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : String(err));
+      if (reqId === refreshReqIdRef.current) {
+        setLoadError(err instanceof Error ? err.message : String(err));
+      }
+      return false;
+    } finally {
+      refreshInFlightRef.current = Math.max(0, refreshInFlightRef.current - 1);
     }
   }, []);
 
@@ -68,17 +94,45 @@ export function App() {
     es.addEventListener("snapshot", (ev) => {
       try {
         const parsed = JSON.parse((ev as MessageEvent).data) as OverviewSnapshot;
-        setSnapshot(parsed);
+        if (refreshInFlightRef.current === 0) {
+          setSnapshot(parsed);
+        }
         setLoadError(null);
         setSseConnected(true);
       } catch {
         // ignore malformed chunk
       }
     });
+    es.addEventListener("error", (ev) => {
+      const raw = "data" in ev ? (ev as MessageEvent).data : undefined;
+      if (typeof raw === "string" && raw) {
+        try {
+          const parsed = JSON.parse(raw) as { error?: string };
+          if (parsed.error) {
+            setLoadError(parsed.error);
+            return;
+          }
+        } catch {
+          // fall through to connection error
+        }
+      }
+      setSseConnected(false);
+    });
     es.onopen = () => setSseConnected(true);
-    es.onerror = () => setSseConnected(false);
     return () => es.close();
   }, [refresh]);
+
+  const navigateTo = useCallback(
+    (nextTab: TabId) => {
+      if (nextTab === tab) return;
+      if (tab === "policy" && policyDirty) {
+        setPendingTab(nextTab);
+        return;
+      }
+      setTab(nextTab);
+    },
+    [tab, policyDirty],
+  );
 
   const navItems: { id: TabId; label: string; icon: typeof Terminal; badge?: number }[] = [
     { id: "overview", label: "Overview", icon: Activity },
@@ -130,7 +184,7 @@ export function App() {
                 key={item.id}
                 type="button"
                 aria-current={active ? "page" : undefined}
-                onClick={() => setTab(item.id)}
+                onClick={() => navigateTo(item.id)}
                 className={`px-3 py-1.5 rounded-lg text-sm font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
                   active ? "" : "hover:opacity-85"
                 }`}
@@ -143,7 +197,7 @@ export function App() {
                 <Icon className="w-4 h-4" />
                 <span>{item.label}</span>
                 {item.badge !== undefined && (
-                  <span className="ml-0.5 px-1.5 py-0.2 rounded-full text-xs bg-black/20">
+                  <span className="ml-0.5 px-1.5 py-0.5 rounded-full text-xs bg-black/20">
                     {item.badge}
                   </span>
                 )}
@@ -163,6 +217,33 @@ export function App() {
       </header>
 
       <main className="flex-1 w-full max-w-7xl mx-auto p-4 sm:p-6">
+        {loadError && snapshot && (
+          <div
+            role="alert"
+            className="card p-3 mb-4 border-red-500/50 bg-red-500/10 flex flex-wrap items-center justify-between gap-3 text-sm"
+          >
+            <div className="min-w-0">
+              <span className="font-semibold text-red-500">Refresh error:</span>{" "}
+              <span className="mono text-xs break-all">{loadError}</span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                className="btn-secondary px-2.5 py-1 min-h-8 text-xs"
+                onClick={() => refresh()}
+              >
+                Retry
+              </button>
+              <button
+                type="button"
+                className="btn-secondary px-2.5 py-1 min-h-8 text-xs"
+                onClick={() => setLoadError(null)}
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
         {loadError && !snapshot ? (
           <div className="card p-6 text-center space-y-3">
             <p className="text-red-500 font-semibold">Failed to load Control Plane state</p>
@@ -184,14 +265,19 @@ export function App() {
                 snapshot={snapshot}
                 onNotify={notify}
                 onRefresh={refresh}
-                onNavigate={setTab}
+                onNavigate={navigateTo}
               />
             )}
             {tab === "workspaces" && (
               <WorkspacesView snapshot={snapshot} onNotify={notify} onRefresh={refresh} />
             )}
             {tab === "policy" && (
-              <PolicyView snapshot={snapshot} onNotify={notify} onRefresh={refresh} />
+              <PolicyView
+                snapshot={snapshot}
+                onNotify={notify}
+                onRefresh={refresh}
+                onDirtyChange={setPolicyDirty}
+              />
             )}
             {tab === "audit" && <AuditView snapshot={snapshot} onNotify={notify} />}
             {tab === "setup" && (
@@ -200,6 +286,21 @@ export function App() {
           </>
         )}
       </main>
+
+      <ConfirmDialog
+        open={pendingTab !== null}
+        title="Discard Unsaved Policy Changes?"
+        description="You have unsaved changes in Policy & Rules. Leaving this tab will discard them."
+        confirmLabel="Discard & Switch"
+        onCancel={() => setPendingTab(null)}
+        onConfirm={() => {
+          if (pendingTab) {
+            setPolicyDirty(false);
+            setTab(pendingTab);
+          }
+          setPendingTab(null);
+        }}
+      />
 
       <div
         role="status"

@@ -10,6 +10,7 @@ from pathlib import Path
 import time
 from typing import Any
 
+from mcp_term.audit import log_audit
 from mcp_term.config import ConfigManager, get_data_dir
 from mcp_term.workspace import CrossWorkspaceError, WorkspaceManager, WorkspaceNotFoundError
 
@@ -178,6 +179,19 @@ class ControlSocketServer:
                 for item in await self.wm.list_workspaces(cfg)
                 if item["workspace_id"] == ws.workspace_id
             ]
+            eff_mode = items[0]["effective_mode"] if items else ws.effective_config(cfg).mode
+            log_audit(
+                command=f"<control:set_workspace_mode:{ws.workspace_id} mode={mode or 'auto'}>",
+                mode=eff_mode,
+                allowed=True,
+                session_id="",
+                workspace_id=ws.workspace_id,
+                output=f"effective_mode={eff_mode}",
+                exit_code=0,
+                cwd=ws.shell_manager.cwd,
+                user="control-plane",
+                tool="control_plane",
+            )
             return {"ok": True, "data": {"workspace": items[0] if items else None}}
 
         if action == "kill_session":
@@ -186,6 +200,8 @@ class ControlSocketServer:
             sig = str(req.get("signal") or "SIGKILL")
             try:
                 with self.wm.use_workspace_for_stdin(session_id, workspace_id) as ws:
+                    cfg, _ = self.cm.get_config()
+                    ws_mode = ws.effective_config(cfg).mode
                     result = await ws.shell_manager.kill_session(session_id, sig=sig)
             except (
                 WorkspaceNotFoundError,
@@ -196,21 +212,58 @@ class ControlSocketServer:
             ) as exc:
                 err_msg = exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)
                 return {"ok": False, "error": err_msg}
+            log_audit(
+                command=f"<control:kill_session:{session_id} signal={result.get('signal', sig)}>",
+                mode=ws_mode,
+                allowed=True,
+                session_id=session_id,
+                workspace_id=workspace_id,
+                output=f"killed={session_id} respawned={result.get('respawned_session_id')}",
+                exit_code=0,
+                cwd=str(result.get("cwd") or ""),
+                session_reset=bool(result.get("was_primary")),
+                user="control-plane",
+                tool="control_plane",
+            )
             return {"ok": True, "data": result}
 
         if action == "close_workspace":
             workspace_id = str(req.get("workspace_id") or "")
+            cfg, _ = self.cm.get_config()
+            ws_mode = self.wm.peek_workspace_mode(workspace_id, cfg) or cfg.mode
             closed = self.wm.close_workspace(workspace_id)
             if not closed:
                 return {
                     "ok": False,
                     "error": f"Unknown or already closed workspace '{workspace_id}'.",
                 }
+            log_audit(
+                command=f"<control:close_workspace:{workspace_id}>",
+                mode=ws_mode,
+                allowed=True,
+                session_id="",
+                workspace_id=workspace_id,
+                output="closed",
+                exit_code=0,
+                user="control-plane",
+                tool="control_plane",
+            )
             return {"ok": True, "data": {"workspace_id": workspace_id, "closed": True}}
 
         if action == "reset_all_workspaces":
-            count = len(self.wm.workspace_ids)
-            self.wm.close_all()
+            cfg, _ = self.cm.get_config()
+            count = self.wm.close_all_draining()
+            log_audit(
+                command="<control:reset_all_workspaces>",
+                mode=cfg.mode,
+                allowed=True,
+                session_id="",
+                workspace_id=None,
+                output=f"closed_count={count}",
+                exit_code=0,
+                user="control-plane",
+                tool="control_plane",
+            )
             return {"ok": True, "data": {"closed_count": count}}
 
         return {"ok": False, "error": f"Unknown control action '{action}'."}

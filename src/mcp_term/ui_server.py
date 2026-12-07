@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 from pathlib import Path
+import threading
 import time
 from typing import Any
 from urllib.parse import urlparse
@@ -22,12 +24,14 @@ from mcp_term.config import (
     get_config_path,
     load_config,
     match_mode_rule,
+    safe_resolve_path,
     save_config,
 )
 from mcp_term.control_ipc import send_control_request
 from mcp_term.lifecycle import (
     LOOPBACK_HOSTS,
     SHELL_ESCAPE_BINARIES,
+    PortInUseError,
     get_secrets_status,
     get_serve_log_path,
     get_serve_status,
@@ -210,16 +214,46 @@ async def _control_ipc_response(
     return JSONResponse(resp["data"])
 
 
-def create_ui_app(*, static_dir: Path | None = None) -> Starlette:
+def _error_response(message: str, status_code: int = 400) -> JSONResponse:
+    return JSONResponse({"error": message, "detail": message}, status_code=status_code)
+
+
+def create_ui_app(
+    *,
+    static_dir: Path | None = None,
+    bound_host: str | None = None,
+    bound_port: int | None = None,
+) -> Starlette:
     """Creates the Starlette Control Plane API and SPA static file server."""
     resolved_static = static_dir or UI_STATIC_DIR
     tunnel_cache: dict[str, Any] = {"ts": 0.0, "data": None}
     tunnel_lock = asyncio.Lock()
+    audit_cache_lock = threading.Lock()
     audit_cache: dict[str, Any] = {
         "key": None,
         "summary": summarize_audit_records([]),
         "recent": [],
     }
+
+    def _check_ui_port_collision(host: str, port: int) -> JSONResponse | None:
+        if bound_port is None or port != bound_port:
+            return None
+        ui_host = (bound_host or "127.0.0.1").lower()
+        req_host = host.lower()
+        same_iface = (
+            req_host == ui_host
+            or (
+                req_host in LOOPBACK_HOSTS
+                and (ui_host in LOOPBACK_HOSTS or ui_host in {"0.0.0.0", "::"})
+            )
+        )
+        if same_iface:
+            return _error_response(
+                f"Port {port} is already bound by the Control Plane UI ({ui_host}:{bound_port}). "
+                "Choose a different port for mcp-term serve (for example 8000).",
+                status_code=409,
+            )
+        return None
 
     async def _get_tunnel_cached(force: bool = False) -> dict[str, Any]:
         async with tunnel_lock:
@@ -239,12 +273,13 @@ def create_ui_app(*, static_dir: Path | None = None) -> Starlette:
         except OSError:
             cache_key = (str(audit_path), None, 0)
 
-        if audit_cache["key"] != cache_key:
-            all_records = read_audit_records(tail=None)
-            audit_cache["key"] = cache_key
-            audit_cache["summary"] = summarize_audit_records(all_records)
-            audit_cache["recent"] = list(reversed(all_records[-25:]))
-        return audit_cache["summary"], audit_cache["recent"]
+        with audit_cache_lock:
+            if audit_cache["key"] != cache_key:
+                all_records = read_audit_records(tail=None)
+                audit_cache["key"] = cache_key
+                audit_cache["summary"] = summarize_audit_records(all_records)
+                audit_cache["recent"] = list(reversed(all_records[-25:]))
+            return audit_cache["summary"], audit_cache["recent"]
 
     async def _get_serve_and_workspaces() -> tuple[dict[str, Any], bool, list[dict[str, Any]]]:
         serve_status = await get_serve_status()
@@ -258,17 +293,27 @@ def create_ui_app(*, static_dir: Path | None = None) -> Starlette:
                 pass
         return serve_status, False, []
 
-    async def _build_overview(*, force_tunnel: bool = False) -> dict[str, Any]:
+    def _read_local_overview_files() -> tuple[Config, dict[str, Any], dict[str, Any], list[dict[str, Any]], list[str]]:
         cfg = load_config()
-        (serve_status, ipc_connected, workspaces), tunnel_status = await asyncio.gather(
+        secrets = get_secrets_status()
+        summary, recent = _get_cached_audit_overview()
+        logs = read_serve_logs(tail=120)
+        return cfg, secrets, summary, recent, logs
+
+    async def _build_overview(*, force_tunnel: bool = False) -> dict[str, Any]:
+        (
+            (serve_status, ipc_connected, workspaces),
+            tunnel_status,
+            (cfg, secrets, summary, recent, logs),
+        ) = await asyncio.gather(
             _get_serve_and_workspaces(),
             _get_tunnel_cached(force=force_tunnel),
+            asyncio.to_thread(_read_local_overview_files),
         )
-        summary, recent = _get_cached_audit_overview()
         return {
             "serve": serve_status,
             "tunnel": tunnel_status,
-            "secrets": get_secrets_status(),
+            "secrets": secrets,
             "config": cfg.model_dump(),
             "config_path": str(get_config_path()),
             "config_warnings": _config_warnings(cfg),
@@ -277,7 +322,7 @@ def create_ui_app(*, static_dir: Path | None = None) -> Starlette:
             "workspaces": workspaces,
             "audit_summary": summary,
             "recent_audit": recent,
-            "serve_logs": read_serve_logs(tail=120),
+            "serve_logs": logs,
         }
 
     async def api_overview(request: Request) -> JSONResponse:
@@ -333,16 +378,30 @@ def create_ui_app(*, static_dir: Path | None = None) -> Starlette:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
         if raw_path == "/workspace" or raw_path.startswith("/workspace/"):
-            return JSONResponse(
-                {
-                    "path": raw_path,
-                    "effective_mode": "sandbox" if cfg.mode == "sandbox" else cfg.mode,
-                    "matched_rule_root": cfg.sandbox.workspace_dir if cfg.mode == "sandbox" else None,
-                    "source": "default_mode",
-                }
-            )
+            if cfg.mode == "sandbox":
+                return JSONResponse(
+                    {
+                        "path": raw_path,
+                        "effective_mode": "sandbox",
+                        "matched_rule_root": cfg.sandbox.workspace_dir,
+                        "source": "default_mode",
+                    }
+                )
 
-        matched = match_mode_rule(raw_path, cfg)
+        lex = safe_resolve_path(raw_path, follow_symlinks=False)
+        if lex is not None:
+            lex_match = match_mode_rule(lex, cfg, follow_symlinks=False)
+            if lex_match.mode == "sandbox":
+                return JSONResponse(
+                    {
+                        "path": raw_path,
+                        "effective_mode": lex_match.mode,
+                        "matched_rule_root": lex_match.matched_rule_root,
+                        "source": "mode_rule" if lex_match.matched_rule_root is not None else "default_mode",
+                    }
+                )
+
+        matched = match_mode_rule(raw_path, cfg, follow_symlinks=True)
         return JSONResponse(
             {
                 "path": raw_path,
@@ -384,11 +443,34 @@ def create_ui_app(*, static_dir: Path | None = None) -> Starlette:
     async def api_serve_start(request: Request) -> JSONResponse:
         try:
             body = await _read_json_body(request)
-            host = str(body.get("host") or "127.0.0.1")
+            host = str(body.get("host") or "127.0.0.1").strip() or "127.0.0.1"
             port = _parse_port(body.get("port"), 8000)
+        except ValueError as exc:
+            return _error_response(str(exc), status_code=400)
+
+        collision = _check_ui_port_collision(host, port)
+        if collision is not None:
+            return collision
+
+        try:
             status = await start_serve_detached(host=host, port=port)
-        except (ValueError, RuntimeError) as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
+        except ValueError as exc:
+            return _error_response(str(exc), status_code=400)
+        except PortInUseError as exc:
+            return _error_response(str(exc), status_code=409)
+        except RuntimeError as exc:
+            return _error_response(str(exc), status_code=400)
+        except OSError as exc:
+            return _error_response(
+                str(exc),
+                status_code=409 if exc.errno == errno.EADDRINUSE else 500,
+            )
+
+        if not status.get("running") or not status.get("control_socket_connected"):
+            return _error_response(
+                f"mcp-term serve failed to stay running on {host}:{port}.",
+                status_code=500,
+            )
         return JSONResponse({"serve": status})
 
     async def api_serve_stop(_request: Request) -> JSONResponse:
@@ -398,11 +480,37 @@ def create_ui_app(*, static_dir: Path | None = None) -> Starlette:
     async def api_serve_restart(request: Request) -> JSONResponse:
         try:
             body = await _read_json_body(request)
-            host = str(body.get("host") or "127.0.0.1")
-            port = _parse_port(body.get("port"), 8000)
+            raw_host = body.get("host")
+            host = str(raw_host).strip() if raw_host is not None and str(raw_host).strip() else None
+            raw_port = body.get("port")
+            port = _parse_port(raw_port) if raw_port not in (None, "") else None
+        except ValueError as exc:
+            return _error_response(str(exc), status_code=400)
+
+        if port is not None:
+            collision = _check_ui_port_collision(host or "127.0.0.1", port)
+            if collision is not None:
+                return collision
+
+        try:
             status = await restart_serve_detached(host=host, port=port)
-        except (ValueError, RuntimeError) as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
+        except ValueError as exc:
+            return _error_response(str(exc), status_code=400)
+        except PortInUseError as exc:
+            return _error_response(str(exc), status_code=409)
+        except RuntimeError as exc:
+            return _error_response(str(exc), status_code=400)
+        except OSError as exc:
+            return _error_response(
+                str(exc),
+                status_code=409 if exc.errno == errno.EADDRINUSE else 500,
+            )
+
+        if not status.get("running") or not status.get("control_socket_connected"):
+            return _error_response(
+                "mcp-term serve failed to stay running after restart.",
+                status_code=500,
+            )
         return JSONResponse({"serve": status})
 
     async def api_serve_logs(request: Request) -> JSONResponse:
@@ -410,10 +518,11 @@ def create_ui_app(*, static_dir: Path | None = None) -> Starlette:
             tail = max(1, min(2000, int(request.query_params.get("tail", "200"))))
         except ValueError:
             tail = 200
+        lines = await asyncio.to_thread(read_serve_logs, tail=tail)
         return JSONResponse(
             {
                 "log_path": str(get_serve_log_path()),
-                "lines": read_serve_logs(tail=tail),
+                "lines": lines,
             }
         )
 
@@ -425,20 +534,28 @@ def create_ui_app(*, static_dir: Path | None = None) -> Starlette:
             body = await _read_json_body(request)
             port = _parse_port(body.get("port"), 8000)
             res = await asyncio.to_thread(tunnel_up, port)
-        except (ValueError, RuntimeError) as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
+        except (ValueError, RuntimeError, OSError) as exc:
+            return _error_response(str(exc), status_code=400)
         tunnel_cache["ts"] = time.monotonic()
         tunnel_cache["data"] = res["status"]
         return JSONResponse(res)
 
     async def api_tunnel_down(_request: Request) -> JSONResponse:
-        res = await asyncio.to_thread(tunnel_down)
+        try:
+            res = await asyncio.to_thread(tunnel_down)
+        except Exception as exc:
+            return _error_response(str(exc), status_code=500)
         tunnel_cache["ts"] = time.monotonic()
         tunnel_cache["data"] = res["status"]
+        if not res.get("stopped") and res.get("error"):
+            return _error_response(str(res["error"]), status_code=400)
         return JSONResponse(res)
 
     async def api_panic_kill(_request: Request) -> JSONResponse:
-        res = await asyncio.to_thread(panic_kill)
+        try:
+            res = await asyncio.to_thread(panic_kill)
+        except Exception as exc:
+            return _error_response(str(exc), status_code=500)
         tunnel_cache["ts"] = time.monotonic()
         tunnel_cache["data"] = res["tunnel"]
         return JSONResponse({**res, "serve": await get_serve_status()})
@@ -492,22 +609,27 @@ def create_ui_app(*, static_dir: Path | None = None) -> Starlette:
             tail = max(1, min(1000, int(qp.get("tail", "100"))))
         except ValueError:
             tail = 100
-        all_records = read_audit_records(tail=None)
-        filtered = _filter_audit_records(
-            all_records,
-            mode=qp.get("mode"),
-            allowed=qp.get("allowed"),
-            workspace_id=qp.get("workspace_id"),
-            session_id=qp.get("session_id"),
-            tool=qp.get("tool"),
-            query=qp.get("q"),
-        )
-        summary = summarize_audit_records(filtered)
-        recent = list(reversed(filtered[-tail:]))
+
+        def _query_audit() -> tuple[str, int, dict[str, Any], list[dict[str, Any]]]:
+            all_records = read_audit_records(tail=None)
+            filtered = _filter_audit_records(
+                all_records,
+                mode=qp.get("mode"),
+                allowed=qp.get("allowed"),
+                workspace_id=qp.get("workspace_id"),
+                session_id=qp.get("session_id"),
+                tool=qp.get("tool"),
+                query=qp.get("q"),
+            )
+            summary = summarize_audit_records(filtered)
+            recent = list(reversed(filtered[-tail:]))
+            return str(get_audit_path()), len(filtered), summary, recent
+
+        audit_path, total_matching, summary, recent = await asyncio.to_thread(_query_audit)
         return JSONResponse(
             {
-                "audit_path": str(get_audit_path()),
-                "total_matching": len(filtered),
+                "audit_path": audit_path,
+                "total_matching": total_matching,
                 "summary": summary,
                 "records": recent,
             }
@@ -530,6 +652,14 @@ def create_ui_app(*, static_dir: Path | None = None) -> Starlette:
                 sig_obj = {
                     **snapshot,
                     "serve": {**snapshot["serve"], "uptime_seconds": None},
+                    "workspaces": [
+                        {
+                            **ws,
+                            "idle_seconds": None,
+                            "ttl_remaining_seconds": None,
+                        }
+                        for ws in snapshot.get("workspaces", [])
+                    ],
                 }
                 sig = json.dumps(sig_obj, ensure_ascii=False, sort_keys=True)
                 if sig != last_sig:
@@ -551,6 +681,8 @@ def create_ui_app(*, static_dir: Path | None = None) -> Starlette:
 
     async def spa_serve(request: Request) -> Response:
         rel_path = request.path_params.get("full_path", "").lstrip("/")
+        if rel_path == "api" or rel_path.startswith("api/"):
+            return _error_response(f"Not found: /{rel_path}", status_code=404)
         if rel_path:
             try:
                 base = resolved_static.resolve()
@@ -618,27 +750,38 @@ def run_ui_server(
             f"Refusing non-loopback host '{host}'. Control Plane UI must bind to loopback only."
         )
 
-    import threading
     import uvicorn
     import webbrowser
 
     url = format_http_url(host, port)
-    app = create_ui_app()
-
-    if open_browser:
-        def _open() -> None:
-            time.sleep(0.5)
-            try:
-                webbrowser.open(url)
-            except Exception:
-                pass
-
-        threading.Thread(target=_open, daemon=True).start()
-
-    uvicorn.run(
+    app = create_ui_app(bound_host=host, bound_port=port)
+    uv_cfg = uvicorn.Config(
         app,
         host=host,
         port=port,
         log_level="warning",
         access_log=False,
     )
+    server = uvicorn.Server(uv_cfg)
+    stop_watcher = threading.Event()
+
+    if open_browser:
+        def _open_when_ready() -> None:
+            deadline = time.monotonic() + 10.0
+            while not stop_watcher.is_set() and time.monotonic() < deadline:
+                if server.started:
+                    try:
+                        webbrowser.open(url)
+                    except Exception:
+                        pass
+                    return
+                if server.should_exit:
+                    return
+                stop_watcher.wait(0.05)
+
+        threading.Thread(target=_open_when_ready, daemon=True).start()
+
+    try:
+        server.run()
+    finally:
+        stop_watcher.set()

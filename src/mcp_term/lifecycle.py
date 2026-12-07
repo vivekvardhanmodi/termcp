@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 from pathlib import Path
 import secrets as py_secrets
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 
@@ -51,6 +54,10 @@ SHELL_ESCAPE_BINARIES = frozenset(
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
+class PortInUseError(RuntimeError):
+    """Raised when the requested mcp-term serve host/port is already bound."""
+
+
 def get_serve_pid_path() -> Path:
     return get_data_dir() / "serve.pid"
 
@@ -80,6 +87,40 @@ def get_tailscale_funnel_status() -> dict[str, Any]:
     """Returns Tailscale Funnel availability, active state, and raw status text."""
     dns = get_tailscale_dns_name()
     try:
+        json_res = subprocess.run(
+            ["tailscale", "funnel", "status", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if json_res.returncode == 0 and json_res.stdout.strip():
+            try:
+                payload = json.loads(json_res.stdout)
+                if isinstance(payload, dict):
+                    allow_funnel = payload.get("AllowFunnel")
+                    active = isinstance(allow_funnel, dict) and any(
+                        bool(v) for v in allow_funnel.values()
+                    )
+                    text_res = subprocess.run(
+                        ["tailscale", "funnel", "status"],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                    )
+                    raw = (text_res.stdout + text_res.stderr).strip() or (
+                        "Funnel active" if active else "Funnel not active or no configuration"
+                    )
+                    return {
+                        "available": True,
+                        "active": active,
+                        "dns_name": dns,
+                        "raw": raw,
+                        "mcp_url": f"https://{dns}/mcp" if dns else None,
+                        "callback_url": f"https://{dns}/auth/callback" if dns else None,
+                    }
+            except json.JSONDecodeError:
+                pass
+
         res = subprocess.run(
             ["tailscale", "funnel", "status"],
             capture_output=True,
@@ -155,18 +196,31 @@ def tunnel_up(port: int = 8000) -> dict[str, Any]:
 
 
 def tunnel_down() -> dict[str, Any]:
-    """Disables Tailscale Funnel and Serve handlers on port 443."""
-    subprocess.run(
-        ["tailscale", "funnel", "--https=443", "off"],
-        capture_output=True,
-        timeout=10,
-    )
-    subprocess.run(
-        ["tailscale", "serve", "--https=443", "off"],
-        capture_output=True,
-        timeout=10,
-    )
-    return {"stopped": True, "status": get_tailscale_funnel_status()}
+    """Disables Tailscale Funnel and Serve handlers on port 443 safely even if tailscale is unavailable."""
+    errors: list[str] = []
+    for subcmd in ("funnel", "serve"):
+        try:
+            res = subprocess.run(
+                ["tailscale", subcmd, "--https=443", "off"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout or "").strip()
+                if detail and "not active" not in detail.lower() and "no serve config" not in detail.lower():
+                    errors.append(f"tailscale {subcmd} off: {detail}")
+        except FileNotFoundError:
+            errors.append("tailscale CLI not found in PATH")
+            break
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            errors.append(f"tailscale {subcmd} off failed: {exc}")
+
+    return {
+        "stopped": len(errors) == 0,
+        "error": "; ".join(errors) if errors else None,
+        "status": get_tailscale_funnel_status(),
+    }
 
 
 def _write_secrets_file(
@@ -270,6 +324,13 @@ def initialize_runtime() -> dict[str, Any]:
         storage_key=storage_key,
     )
 
+    oauth_ready = bool(
+        google_id
+        and google_secret
+        and allowed_email
+        and base_url
+        and "<machine>" not in base_url
+    )
     return {
         "config_path": str(config_path),
         "config_created": config_created,
@@ -277,7 +338,7 @@ def initialize_runtime() -> dict[str, Any]:
         "data_dir": str(data_dir),
         "workspace_dir": str(workspace_dir),
         "base_url": base_url,
-        "oauth_ready": bool(google_id and google_secret and allowed_email),
+        "oauth_ready": oauth_ready,
         "secrets": get_secrets_status(),
     }
 
@@ -309,7 +370,13 @@ def get_secrets_status() -> dict[str, Any]:
         "storage_encryption_key_set": bool(storage_key),
         "allowed_email": allowed_email,
         "base_url": base_url,
-        "oauth_configured": bool(google_id and allowed_email and base_url and "<machine>" not in base_url),
+        "oauth_configured": bool(
+            google_id
+            and google_secret
+            and allowed_email
+            and base_url
+            and "<machine>" not in base_url
+        ),
     }
 
 
@@ -365,8 +432,44 @@ def update_secrets(
     return get_secrets_status()
 
 
+def _is_pid_alive(pid: int) -> bool:
+    """Returns True if pid is alive in /proc and not a zombie ('Z') or dead ('X') process."""
+    try:
+        os.waitpid(pid, os.WNOHANG)
+    except (ChildProcessError, OSError):
+        pass
+    stat_path = Path(f"/proc/{pid}/stat")
+    try:
+        raw = stat_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    rparen = raw.rfind(")")
+    if rparen == -1:
+        return Path(f"/proc/{pid}").exists()
+    rest = raw[rparen + 1 :].lstrip()
+    if not rest:
+        return False
+    return rest[0] not in ("Z", "X")
+
+
+def _proc_data_dir(pid: int) -> Path | None:
+    """Reads MCP_TERM_DATA_DIR from /proc/<pid>/environ when accessible."""
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except (OSError, PermissionError):
+        return None
+    for entry in raw.split(b"\x00"):
+        if entry.startswith(b"MCP_TERM_DATA_DIR="):
+            val = entry.split(b"=", 1)[1].decode("utf-8", errors="ignore").strip()
+            if val:
+                return Path(val).expanduser().resolve()
+    return None
+
+
 def _is_serve_pid(pid: int) -> bool:
-    """Verifies via /proc/<pid>/cmdline that pid is actually an mcp-term serve process."""
+    """Verifies via /proc/<pid>/cmdline that pid is actually a live mcp-term serve process."""
+    if not _is_pid_alive(pid):
+        return False
     try:
         raw = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="ignore")
     except (OSError, PermissionError):
@@ -394,8 +497,10 @@ def find_serve_pids() -> list[int]:
         except Exception:
             pass
 
-    if os.environ.get("MCP_TERM_DATA_DIR"):
-        return sorted(pids)
+    env_data_dir = os.environ.get("MCP_TERM_DATA_DIR")
+    target_data_dir = (
+        Path(env_data_dir).expanduser().resolve() if env_data_dir else None
+    )
 
     proc_dir = Path("/proc")
     if proc_dir.exists():
@@ -405,8 +510,11 @@ def find_serve_pids() -> list[int]:
             pid = int(pid_entry.name)
             if pid == my_pid:
                 continue
-            if _is_serve_pid(pid):
-                pids.add(pid)
+            if not _is_serve_pid(pid):
+                continue
+            if target_data_dir is not None and _proc_data_dir(pid) != target_data_dir:
+                continue
+            pids.add(pid)
     return sorted(pids)
 
 
@@ -486,16 +594,68 @@ async def get_serve_status() -> dict[str, Any]:
     }
 
 
+def _ensure_port_available(host: str, port: int) -> None:
+    """Verifies (host, port) is not already bound before spawning mcp-term serve."""
+    if not (1 <= int(port) <= 65535):
+        raise ValueError(f"Port {port} out of range (1-65535).")
+    try:
+        infos = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+    except OSError as exc:
+        raise RuntimeError(f"Cannot resolve loopback host '{host}': {exc}") from exc
+
+    for family, socktype, proto, _canonname, sockaddr in infos:
+        with socket.socket(family, socktype, proto) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind(sockaddr)
+                return
+            except OSError as exc:
+                if exc.errno == errno.EADDRINUSE:
+                    raise PortInUseError(
+                        f"Port {port} on {host} is already in use ({exc})."
+                    ) from exc
+                raise RuntimeError(f"Cannot bind {host}:{port}: {exc}") from exc
+
+
+async def _is_tcp_accepting(host: str, port: int) -> bool:
+    """Returns True if (host, port) is actively accepting TCP connections."""
+    connect_host = "::1" if host == "::1" else ("127.0.0.1" if host == "localhost" else host)
+    try:
+        _reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(connect_host, port),
+            timeout=0.5,
+        )
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+        return True
+    except (OSError, asyncio.TimeoutError):
+        return False
+
+
 async def start_serve_detached(host: str = "127.0.0.1", port: int = 8000) -> dict[str, Any]:
     """Starts mcp-term serve as a detached background process with a 0600 log file."""
     if host not in LOOPBACK_HOSTS:
         raise ValueError(
             f"Refusing non-loopback host '{host}'. mcp-term serve must bind to loopback only."
         )
+    port = int(port)
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Port {port} out of range (1-65535).")
 
     current = await get_serve_status()
     if current["running"]:
-        return current
+        if current.get("host") != host or current.get("port") != port:
+            raise PortInUseError(
+                f"mcp-term serve is already running on {current.get('host')}:{current.get('port')} "
+                f"(PID {current.get('pid')}). Stop or restart it to switch to {host}:{port}."
+            )
+        if current.get("control_socket_connected"):
+            return current
+
+    _ensure_port_available(host, port)
 
     log_path = get_serve_log_path()
     log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -539,19 +699,38 @@ async def start_serve_detached(host: str = "127.0.0.1", port: int = 8000) -> dic
     finally:
         os.close(log_fd)
 
-    # Wait briefly for control socket or detect immediate crash
-    deadline = time.monotonic() + 5.0
+    startup_timeout = 8.0
+    deadline = time.monotonic() + startup_timeout
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             tail = read_serve_logs(tail=30)
             snippet = "\n".join(tail[-10:]) if tail else f"exit code {proc.returncode}"
             raise RuntimeError(f"mcp-term serve exited immediately:\n{snippet}")
         status = await get_serve_status()
-        if status["control_socket_connected"]:
+        if (
+            status["control_socket_connected"]
+            and proc.poll() is None
+            and await _is_tcp_accepting(host, port)
+        ):
+            # Reap child asynchronously once it exits so stopped children never linger as zombies.
+            threading.Thread(target=proc.wait, daemon=True).start()
             return status
         await asyncio.sleep(0.15)
 
-    return await get_serve_status()
+    try:
+        proc.terminate()
+        proc.wait(timeout=0.5)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
+    tail = read_serve_logs(tail=30)
+    snippet = "\n".join(tail[-10:]) if tail else "no log output"
+    raise RuntimeError(
+        f"mcp-term serve failed to become ready on {host}:{port} within {startup_timeout:.0f}s:\n{snippet}"
+    )
 
 
 def stop_serve_processes(*, timeout: float = 5.0) -> int:
@@ -569,16 +748,20 @@ def stop_serve_processes(*, timeout: float = 5.0) -> int:
 
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        alive = [p for p in pids if Path(f"/proc/{p}").exists()]
+        alive = [p for p in pids if _is_pid_alive(p)]
         if not alive:
             break
-        time.sleep(0.1)
+        time.sleep(0.05)
 
     for pid in pids:
-        if Path(f"/proc/{pid}").exists():
+        if _is_pid_alive(pid):
             try:
                 os.kill(pid, signal.SIGKILL)
             except OSError:
+                pass
+            try:
+                os.waitpid(pid, 0)
+            except (ChildProcessError, OSError):
                 pass
 
     get_serve_pid_path().unlink(missing_ok=True)
@@ -591,31 +774,79 @@ def stop_serve_processes(*, timeout: float = 5.0) -> int:
     return len(pids)
 
 
-async def restart_serve_detached(host: str = "127.0.0.1", port: int = 8000) -> dict[str, Any]:
+async def restart_serve_detached(
+    host: str | None = None, port: int | None = None
+) -> dict[str, Any]:
     """Stops any running serve process and starts a fresh detached instance."""
     current = await get_serve_status()
-    target_host = host or str(current.get("host") or "127.0.0.1")
-    target_port = int(port or current.get("port") or 8000)
+    target_host = (
+        host.strip()
+        if isinstance(host, str) and host.strip()
+        else str(current.get("host") or "127.0.0.1")
+    )
+    target_port = int(port if port is not None else (current.get("port") or 8000))
+    if target_host not in LOOPBACK_HOSTS:
+        raise ValueError(
+            f"Refusing non-loopback host '{target_host}'. mcp-term serve must bind to loopback only."
+        )
+    if not (1 <= target_port <= 65535):
+        raise ValueError(f"Port {target_port} out of range (1-65535).")
+
+    # Pre-check port availability BEFORE stopping the running server when switching endpoints.
+    if not (
+        current["running"]
+        and current.get("host") == target_host
+        and current.get("port") == target_port
+    ):
+        _ensure_port_available(target_host, target_port)
+
     await asyncio.to_thread(stop_serve_processes)
     return await start_serve_detached(host=target_host, port=target_port)
 
 
 def panic_kill() -> dict[str, Any]:
-    """Stops Tailscale Funnel and terminates any running mcp-term serve processes."""
-    tunnel_res = tunnel_down()
+    """Stops Tailscale Funnel (best-effort) and unconditionally terminates running mcp-term serve processes."""
+    tunnel_error: str | None = None
+    try:
+        tunnel_res = tunnel_down()
+        tunnel_error = tunnel_res.get("error")
+        tunnel_status = tunnel_res["status"]
+    except Exception as exc:
+        tunnel_error = str(exc)
+        tunnel_status = get_tailscale_funnel_status()
+
     killed = stop_serve_processes()
-    return {"killed_count": killed, "tunnel": tunnel_res["status"]}
+    return {
+        "killed_count": killed,
+        "tunnel": tunnel_status,
+        "tunnel_error": tunnel_error,
+    }
 
 
 def read_serve_logs(*, tail: int = 200) -> list[str]:
-    """Reads the last N lines from serve.log."""
+    """Reads the last N lines from serve.log via tail-seeking without loading large files."""
+    if tail <= 0:
+        return []
     log_path = get_serve_log_path()
     if not log_path.exists():
         return []
     try:
-        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        size = log_path.stat().st_size
+        if size == 0:
+            return []
+        max_scan = 4 * 1024 * 1024
+        chunk_size = min(size, 65536)
+        with log_path.open("rb") as f:
+            while True:
+                offset = max(0, size - chunk_size)
+                f.seek(offset)
+                raw = f.read(size - offset)
+                if offset == 0 or chunk_size >= max_scan or raw.count(b"\n") >= tail + 1:
+                    break
+                chunk_size = min(size, max_scan, chunk_size * 2)
+        lines = raw.decode("utf-8", errors="replace").splitlines()
+        if offset > 0 and len(lines) > tail:
+            lines = lines[1:]
+        return lines[-tail:]
     except OSError:
         return []
-    if tail <= 0:
-        return []
-    return lines[-tail:]

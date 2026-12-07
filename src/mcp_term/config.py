@@ -9,7 +9,7 @@ import tempfile
 import tomllib
 from typing import Literal, NamedTuple
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 import tomli_w
 
 DEFAULT_CONFIG_DIR = Path.home() / ".config" / "mcp-term"
@@ -91,14 +91,22 @@ class UnrestrictedConfig(BaseModel):
 
 
 class ShellConfig(BaseModel):
-    default_timeout_seconds: int = 30
-    max_timeout_seconds: int = 120
-    max_output_bytes: int = 32768
+    default_timeout_seconds: int = Field(default=30, ge=1, le=86400)
+    max_timeout_seconds: int = Field(default=120, ge=1, le=86400)
+    max_output_bytes: int = Field(default=32768, ge=256)
+
+    @model_validator(mode="after")
+    def _validate_timeouts(self) -> "ShellConfig":
+        if self.default_timeout_seconds > self.max_timeout_seconds:
+            raise ValueError(
+                "shell.default_timeout_seconds must be <= shell.max_timeout_seconds."
+            )
+        return self
 
 
 class WorkspaceConfig(BaseModel):
-    max_workspaces: int = 64
-    idle_ttl_seconds: float = 3600.0
+    max_workspaces: int = Field(default=64, ge=1)
+    idle_ttl_seconds: float = Field(default=3600.0, ge=0.0, allow_inf_nan=False)
 
 
 class Config(BaseModel):

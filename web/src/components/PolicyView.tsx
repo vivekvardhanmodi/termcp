@@ -6,7 +6,8 @@ import type { McpTermConfig, OverviewSnapshot, SecurityMode } from "../types";
 interface PolicyViewProps {
   snapshot: OverviewSnapshot;
   onNotify: (msg: string, isError?: boolean) => void;
-  onRefresh: () => Promise<void>;
+  onRefresh: () => Promise<boolean>;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 const MODE_DESCRIPTIONS: Record<SecurityMode, string> = {
@@ -23,12 +24,14 @@ function LimitNumberInput({
   value,
   min,
   step = 1,
+  integer = true,
   onCommit,
 }: {
   id: string;
   value: number;
   min: number;
   step?: number;
+  integer?: boolean;
   onCommit: (next: number) => void;
 }) {
   const [text, setText] = useState(String(value));
@@ -39,6 +42,13 @@ function LimitNumberInput({
       setText(String(value));
     }
   }, [value, focused]);
+
+  function parseValid(raw: string): number | null {
+    if (raw.trim() === "") return null;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < min) return null;
+    return integer ? Math.round(parsed) : parsed;
+  }
 
   return (
     <input
@@ -52,28 +62,43 @@ function LimitNumberInput({
       onChange={(e) => {
         const raw = e.target.value;
         setText(raw);
-        if (raw.trim() !== "") {
-          const parsed = Number(raw);
-          if (Number.isFinite(parsed) && parsed >= min) {
-            onCommit(parsed);
+        const valid = parseValid(raw);
+        if (valid !== null) {
+          onCommit(valid);
+        }
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          const valid = parseValid(text);
+          if (valid === null) {
+            e.preventDefault();
+            setText(String(value));
+          } else {
+            onCommit(valid);
+            setText(String(valid));
           }
         }
       }}
       onBlur={() => {
         setFocused(false);
-        const parsed = Number(text);
-        if (text.trim() === "" || !Number.isFinite(parsed) || parsed < min) {
+        const valid = parseValid(text);
+        if (valid === null) {
           setText(String(value));
         } else {
-          onCommit(parsed);
+          onCommit(valid);
+          setText(String(valid));
         }
       }}
     />
   );
 }
 
-
-export function PolicyView({ snapshot, onNotify, onRefresh }: PolicyViewProps) {
+export function PolicyView({
+  snapshot,
+  onNotify,
+  onRefresh,
+  onDirtyChange,
+}: PolicyViewProps) {
   const [draft, setDraft] = useState<McpTermConfig>(() => structuredClone(snapshot.config));
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -92,6 +117,14 @@ export function PolicyView({ snapshot, onNotify, onRefresh }: PolicyViewProps) {
   } | null>(null);
 
   useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
+
+  useEffect(() => {
+    return () => onDirtyChange?.(false);
+  }, [onDirtyChange]);
+
+  useEffect(() => {
     if (!dirty) {
       setDraft(structuredClone(snapshot.config));
     }
@@ -107,12 +140,35 @@ export function PolicyView({ snapshot, onNotify, onRefresh }: PolicyViewProps) {
 
   async function handleSave(e: FormEvent) {
     e.preventDefault();
+    if (!dirty) return;
+    const { shell, workspace } = draft;
+    if (shell.default_timeout_seconds < 1 || shell.max_timeout_seconds < 1) {
+      onNotify("Shell timeouts must be at least 1 second.", true);
+      return;
+    }
+    if (shell.default_timeout_seconds > shell.max_timeout_seconds) {
+      onNotify("Default Timeout cannot exceed Max Timeout.", true);
+      return;
+    }
+    if (shell.max_output_bytes < 256) {
+      onNotify("Max Output Bytes must be at least 256.", true);
+      return;
+    }
+    if (workspace.max_workspaces < 1 || workspace.idle_ttl_seconds < 0) {
+      onNotify("Workspace limits are out of range.", true);
+      return;
+    }
+
     setSaving(true);
     try {
       const res = await api.saveConfig(draft);
       setDraft(structuredClone(res.config));
       setDirty(false);
-      await onRefresh();
+      const refreshed = await onRefresh();
+      if (!refreshed) {
+        onNotify("Saved config.toml, but failed to refresh Control Plane state.", true);
+        return;
+      }
       onNotify("Saved config.toml (hot-reloaded on next tool call).");
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), true);
@@ -157,6 +213,32 @@ export function PolicyView({ snapshot, onNotify, onRefresh }: PolicyViewProps) {
     setNewRulePath("");
   }
 
+  function addAllowedRoot() {
+    const v = newRoot.trim();
+    if (!v) return;
+    updateDraft((c) => {
+      if (!c.allowlist.allowed_roots.includes(v)) {
+        c.allowlist.allowed_roots.push(v);
+      }
+      return c;
+    });
+    setNewRoot("");
+  }
+
+  function addAllowedEmail() {
+    const v = newEmail.trim().toLowerCase();
+    if (!v) return;
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) {
+      onNotify(`Invalid email address '${v}'.`, true);
+      return;
+    }
+    updateDraft((c) => {
+      if (!c.allowed_emails.includes(v)) c.allowed_emails.push(v);
+      return c;
+    });
+    setNewEmail("");
+  }
+
   async function runPathTest() {
     if (!testPath.trim()) return;
     try {
@@ -191,7 +273,7 @@ export function PolicyView({ snapshot, onNotify, onRefresh }: PolicyViewProps) {
           )}
           <button
             type="submit"
-            disabled={saving}
+            disabled={saving || !dirty}
             className="btn-primary text-sm inline-flex items-center gap-1.5"
           >
             <Save className="w-4 h-4" />
@@ -297,6 +379,12 @@ export function PolicyView({ snapshot, onNotify, onRefresh }: PolicyViewProps) {
             spellCheck={false}
             value={newRulePath}
             onChange={(e) => setNewRulePath(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                addModeRule();
+              }
+            }}
           />
           <select
             aria-label="New rule Security Mode"
@@ -333,6 +421,12 @@ export function PolicyView({ snapshot, onNotify, onRefresh }: PolicyViewProps) {
             spellCheck={false}
             value={testPath}
             onChange={(e) => setTestPath(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                runPathTest();
+              }
+            }}
           />
           <button
             type="button"
@@ -342,8 +436,13 @@ export function PolicyView({ snapshot, onNotify, onRefresh }: PolicyViewProps) {
             <SearchCheck className="w-3.5 h-3.5" />
             Check
           </button>
+          {dirty && (
+            <span className="text-xs text-amber-500">
+              (unsaved edits not included until saved)
+            </span>
+          )}
           {testResult && (
-            <span className="text-xs mono">
+            <span className="text-xs mono break-all">
               → <strong>{testResult.effective_mode}</strong> ({testResult.source}
               {testResult.matched_rule_root ? `: ${testResult.matched_rule_root}` : ""})
             </span>
@@ -433,12 +532,12 @@ export function PolicyView({ snapshot, onNotify, onRefresh }: PolicyViewProps) {
             Allowed Roots (empty = all host directories except protected config/data dirs)
           </span>
           {draft.allowlist.allowed_roots.map((root, idx) => (
-            <div key={`${root}-${idx}`} className="surface-sub px-3 py-1.5 flex items-center justify-between text-xs mono">
-              <span>{root}</span>
+            <div key={`${root}-${idx}`} className="surface-sub px-3 py-1.5 flex items-center justify-between gap-2 text-xs mono">
+              <span className="break-all min-w-0">{root}</span>
               <button
                 type="button"
                 aria-label={`Remove allowed root ${root}`}
-                className="text-red-500 cursor-pointer"
+                className="text-red-500 cursor-pointer shrink-0"
                 onClick={() =>
                   updateDraft((c) => {
                     c.allowlist.allowed_roots.splice(idx, 1);
@@ -464,21 +563,17 @@ export function PolicyView({ snapshot, onNotify, onRefresh }: PolicyViewProps) {
               spellCheck={false}
               value={newRoot}
               onChange={(e) => setNewRoot(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  addAllowedRoot();
+                }
+              }}
             />
             <button
               type="button"
               className="btn-secondary text-sm"
-              onClick={() => {
-                const v = newRoot.trim();
-                if (!v) return;
-                updateDraft((c) => {
-                  if (!c.allowlist.allowed_roots.includes(v)) {
-                    c.allowlist.allowed_roots.push(v);
-                  }
-                  return c;
-                });
-                setNewRoot("");
-              }}
+              onClick={addAllowedRoot}
             >
               Add Root
             </button>
@@ -636,7 +731,7 @@ export function PolicyView({ snapshot, onNotify, onRefresh }: PolicyViewProps) {
               </label>
               <LimitNumberInput
                 id="shell-max-bytes"
-                min={1024}
+                min={256}
                 value={draft.shell.max_output_bytes}
                 onCommit={(v) =>
                   updateDraft((c) => {
@@ -670,6 +765,7 @@ export function PolicyView({ snapshot, onNotify, onRefresh }: PolicyViewProps) {
                 id="ws-ttl"
                 min={0}
                 step={60}
+                integer={false}
                 value={draft.workspace.idle_ttl_seconds}
                 onCommit={(v) =>
                   updateDraft((c) => {
@@ -717,7 +813,8 @@ export function PolicyView({ snapshot, onNotify, onRefresh }: PolicyViewProps) {
           </label>
           <input
             id="add-allowed-email"
-            type="email"
+            type="text"
+            inputMode="email"
             placeholder="user@gmail.com"
             className="input-ctrl text-sm"
             autoCorrect="off"
@@ -725,19 +822,17 @@ export function PolicyView({ snapshot, onNotify, onRefresh }: PolicyViewProps) {
             spellCheck={false}
             value={newEmail}
             onChange={(e) => setNewEmail(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                addAllowedEmail();
+              }
+            }}
           />
           <button
             type="button"
             className="btn-secondary text-sm"
-            onClick={() => {
-              const v = newEmail.trim().toLowerCase();
-              if (!v) return;
-              updateDraft((c) => {
-                if (!c.allowed_emails.includes(v)) c.allowed_emails.push(v);
-                return c;
-              });
-              setNewEmail("");
-            }}
+            onClick={addAllowedEmail}
           >
             Add Email
           </button>

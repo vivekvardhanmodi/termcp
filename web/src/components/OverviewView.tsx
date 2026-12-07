@@ -17,7 +17,7 @@ import { ConfirmDialog } from "./ConfirmDialog";
 interface OverviewViewProps {
   snapshot: OverviewSnapshot;
   onNotify: (msg: string, isError?: boolean) => void;
-  onRefresh: (refreshTunnel?: boolean) => Promise<void>;
+  onRefresh: (refreshTunnel?: boolean) => Promise<boolean>;
   onNavigate: (tab: "overview" | "workspaces" | "policy" | "audit" | "setup") => void;
 }
 
@@ -34,6 +34,15 @@ export function OverviewView({
 
   const { serve, tunnel, secrets, config, workspaces, audit_summary } = snapshot;
   const serveHost = serve.host || "127.0.0.1";
+  const uiPort =
+    Number(window.location.port) || (window.location.protocol === "https:" ? 443 : 80);
+  const portCollidesWithUi = !serve.running && servePort.trim() === String(uiPort);
+
+  useEffect(() => {
+    if (serve.running) {
+      setPortEdited(false);
+    }
+  }, [serve.running]);
 
   useEffect(() => {
     if (!portEdited && serve.port) {
@@ -49,11 +58,24 @@ export function OverviewView({
     return n;
   }
 
-  async function runAction(label: string, fn: () => Promise<void>) {
+  function assertNoUiPortCollision(port: number) {
+    if (port === uiPort) {
+      throw new Error(
+        `Port ${port} is currently in use by the Control Plane UI. Choose a different port (e.g. 8000).`,
+      );
+    }
+  }
+
+  async function runAction(label: string, fn: () => Promise<string | void>) {
     setBusyAction(label);
     try {
-      await fn();
-      await onRefresh(true);
+      const msg = await fn();
+      const refreshed = await onRefresh(true);
+      if (!refreshed) {
+        onNotify("Action completed, but failed to refresh Control Plane state.", true);
+      } else if (msg) {
+        onNotify(msg);
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -90,12 +112,20 @@ export function OverviewView({
             disabled={busyAction !== null}
             onClick={() =>
               runAction("restart", async () => {
-                await api.restartServe(serveHost, parsedServePort());
-                onNotify("MCP Server restarted with updated secrets.");
+                const targetPort = serve.running ? serve.port : parsedServePort();
+                assertNoUiPortCollision(targetPort);
+                const res = await api.restartServe(serveHost, targetPort);
+                if (!res.serve.running) {
+                  throw new Error(
+                    `MCP Server failed to restart on ${serveHost}:${targetPort}. Check Server Log Tail.`,
+                  );
+                }
+                setPortEdited(false);
+                return "MCP Server restarted with updated secrets.";
               })
             }
           >
-            Restart Server Now
+            {busyAction === "restart" ? "Restarting..." : "Restart Server Now"}
           </button>
         </div>
       )}
@@ -148,70 +178,99 @@ export function OverviewView({
             </div>
           </dl>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <label htmlFor="overview-serve-port" className="sr-only">
-              Server Port
-            </label>
-            <input
-              id="overview-serve-port"
-              type="text"
-              inputMode="numeric"
-              className="input-ctrl w-24 mono text-sm"
-              value={servePort}
-              onChange={(e) => {
-                setPortEdited(true);
-                setServePort(e.target.value);
-              }}
-              disabled={serve.running}
-              title="Loopback port for mcp-term serve"
-            />
-            {!serve.running ? (
-              <button
-                type="button"
-                className="btn-primary inline-flex items-center gap-1.5 text-sm"
-                disabled={busyAction !== null}
-                onClick={() =>
-                  runAction("start", async () => {
-                    await api.startServe(serveHost, parsedServePort());
-                    setPortEdited(false);
-                    onNotify("MCP Server started.");
-                  })
-                }
-              >
-                <Play className="w-4 h-4" />
-                {busyAction === "start" ? "Starting..." : "Start Server"}
-              </button>
-            ) : (
-              <>
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <label htmlFor="overview-serve-port" className="sr-only">
+                Server Port
+              </label>
+              <input
+                id="overview-serve-port"
+                type="text"
+                inputMode="numeric"
+                className="input-ctrl w-24 mono text-sm"
+                value={servePort}
+                onChange={(e) => {
+                  setPortEdited(true);
+                  setServePort(e.target.value);
+                }}
+                disabled={serve.running || busyAction !== null}
+                title="Loopback port for mcp-term serve"
+              />
+              {!serve.running ? (
                 <button
                   type="button"
-                  className="btn-secondary inline-flex items-center gap-1.5 text-sm"
+                  className="btn-primary inline-flex items-center gap-1.5 text-sm"
                   disabled={busyAction !== null}
                   onClick={() =>
-                    runAction("restart", async () => {
-                      await api.restartServe(serveHost, parsedServePort());
-                      onNotify("MCP Server restarted.");
+                    runAction("start", async () => {
+                      const targetPort = parsedServePort();
+                      assertNoUiPortCollision(targetPort);
+                      const res = await api.startServe(serveHost, targetPort);
+                      if (!res.serve.running) {
+                        throw new Error(
+                          `MCP Server did not stay running on ${serveHost}:${targetPort}. Check Server Log Tail.`,
+                        );
+                      }
+                      setPortEdited(false);
+                      return res.serve.control_socket_connected
+                        ? "MCP Server started."
+                        : "MCP Server started (control socket still connecting).";
                     })
                   }
                 >
-                  <RefreshCw className="w-4 h-4" />
-                  Restart
+                  <Play className="w-4 h-4" />
+                  {busyAction === "start" ? "Starting..." : "Start Server"}
                 </button>
-                <button
-                  type="button"
-                  className="btn-secondary inline-flex items-center gap-1.5 text-sm"
-                  disabled={busyAction !== null}
-                  onClick={() =>
-                    runAction("stop", async () => {
-                      await api.stopServe();
-                      onNotify("MCP Server stopped.");
-                    })
-                  }
-                >
-                  <Power className="w-4 h-4" />
-                  Stop
-                </button>
-              </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="btn-secondary inline-flex items-center gap-1.5 text-sm"
+                    disabled={busyAction !== null}
+                    onClick={() =>
+                      runAction("restart", async () => {
+                        const targetPort = serve.port || parsedServePort();
+                        assertNoUiPortCollision(targetPort);
+                        const res = await api.restartServe(serveHost, targetPort);
+                        if (!res.serve.running) {
+                          throw new Error(
+                            `MCP Server failed to restart on ${serveHost}:${targetPort}. Check Server Log Tail.`,
+                          );
+                        }
+                        setPortEdited(false);
+                        return "MCP Server restarted.";
+                      })
+                    }
+                  >
+                    <RefreshCw className="w-4 h-4" />
+                    {busyAction === "restart" ? "Restarting..." : "Restart"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary inline-flex items-center gap-1.5 text-sm"
+                    disabled={busyAction !== null}
+                    onClick={() =>
+                      runAction("stop", async () => {
+                        const res = await api.stopServe();
+                        if (res.serve.running) {
+                          throw new Error("MCP Server is still running.");
+                        }
+                        return res.stopped > 0
+                          ? "MCP Server stopped."
+                          : "MCP Server is already stopped.";
+                      })
+                    }
+                  >
+                    <Power className="w-4 h-4" />
+                    {busyAction === "stop" ? "Stopping..." : "Stop"}
+                  </button>
+                </>
+              )}
+            </div>
+            {portCollidesWithUi && (
+              <p className="text-xs text-amber-500">
+                Port {uiPort} is in use by the Control Plane UI itself. Use another port (e.g. 8000).
+              </p>
             )}
           </div>
         </section>
@@ -273,8 +332,12 @@ export function OverviewView({
                 disabled={busyAction !== null || !tunnel.dns_name}
                 onClick={() =>
                   runAction("tunnel-up", async () => {
-                    await api.tunnelUp(parsedServePort());
-                    onNotify("Tailscale Funnel enabled.");
+                    const targetPort = serve.running ? serve.port : parsedServePort();
+                    const res = await api.tunnelUp(targetPort);
+                    if (!res.status.active) {
+                      throw new Error("Tailscale Funnel did not report active status.");
+                    }
+                    return "Tailscale Funnel enabled.";
                   })
                 }
               >
@@ -287,12 +350,15 @@ export function OverviewView({
                 disabled={busyAction !== null}
                 onClick={() =>
                   runAction("tunnel-down", async () => {
-                    await api.tunnelDown();
-                    onNotify("Tailscale Funnel disabled.");
+                    const res = await api.tunnelDown();
+                    if (res.status.active) {
+                      throw new Error("Tailscale Funnel is still active.");
+                    }
+                    return "Tailscale Funnel disabled.";
                   })
                 }
               >
-                Disable Funnel
+                {busyAction === "tunnel-down" ? "Disabling..." : "Disable Funnel"}
               </button>
             )}
             <button
@@ -357,7 +423,7 @@ export function OverviewView({
             type="button"
             disabled={busyAction !== null}
             onClick={() => setKillConfirmOpen(true)}
-            className="w-full py-2.5 px-4 rounded-lg font-semibold text-sm bg-red-600 hover:bg-red-700 text-white inline-flex items-center justify-center gap-2 cursor-pointer"
+            className="w-full py-2.5 px-4 rounded-lg font-semibold text-sm bg-red-600 hover:bg-red-700 text-white inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <OctagonAlert className="w-4 h-4" />
             Kill Server + Funnel
@@ -394,15 +460,20 @@ export function OverviewView({
         description="This immediately turns off Tailscale Funnel and terminates all running mcp-term serve processes and active PTY sessions."
         confirmLabel="Kill Server + Funnel"
         busy={busyAction === "panic-kill"}
-        onCancel={() => setKillConfirmOpen(false)}
-        onConfirm={() => {
-          setKillConfirmOpen(false);
-          runAction("panic-kill", async () => {
+        onCancel={() => {
+          if (busyAction !== "panic-kill") setKillConfirmOpen(false);
+        }}
+        onConfirm={async () => {
+          await runAction("panic-kill", async () => {
             const res = await api.panicKill();
-            onNotify(
-              `Funnel disabled and ${res.killed_count} serve process(es) terminated.`,
-            );
+            if (res.serve.running || res.tunnel.active) {
+              throw new Error(
+                "Panic kill completed partially; check MCP Server and Tunnel status.",
+              );
+            }
+            return `Funnel disabled and ${res.killed_count} serve process(es) terminated.`;
           });
+          setKillConfirmOpen(false);
         }}
       />
     </div>

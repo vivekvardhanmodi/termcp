@@ -20,7 +20,11 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+    const errMsg =
+      (typeof data?.error === "string" && data.error) ||
+      (typeof data?.detail === "string" && data.detail) ||
+      `Request failed (${res.status})`;
+    throw new Error(errMsg);
   }
   return data as T;
 }

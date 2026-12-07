@@ -630,3 +630,395 @@ async def test_adversarial_ui_guards_secrets_roundtrip_and_sse(
             await asyncio.wait_for(serve_task, timeout=5.0)
 
 
+@pytest.mark.asyncio
+async def test_port_collision_false_readiness_and_fast_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import socket
+    import time
+
+    cfg_dir = tmp_path / "cfg"
+    data_dir = tmp_path / "data"
+    cfg_path = cfg_dir / "config.toml"
+    secrets_path = cfg_dir / "secrets.env"
+    audit_path = data_dir / "audit.jsonl"
+    sock_path = data_dir / "control.sock"
+
+    monkeypatch.setenv("MCP_TERM_CONFIG_PATH", str(cfg_path))
+    monkeypatch.setenv("MCP_TERM_SECRETS_PATH", str(secrets_path))
+    monkeypatch.setenv("MCP_TERM_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("MCP_TERM_AUDIT_PATH", str(audit_path))
+    monkeypatch.setenv("MCP_TERM_CONTROL_SOCKET", str(sock_path))
+    save_config(Config(mode="allowlist"), cfg_path)
+
+    # 1. UI-port collision returns HTTP 409 on both start and restart
+    ui_app = create_ui_app(bound_host="127.0.0.1", bound_port=8765)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=ui_app), base_url="http://127.0.0.1:8765"
+    ) as ui_client:
+        r_start = await ui_client.post(
+            "/api/serve/start", json={"host": "127.0.0.1", "port": 8765}
+        )
+        assert r_start.status_code == 409
+        assert "detail" in r_start.json() and "error" in r_start.json()
+
+        r_start_lh = await ui_client.post(
+            "/api/serve/start", json={"host": "localhost", "port": 8765}
+        )
+        assert r_start_lh.status_code == 409
+
+        r_restart = await ui_client.post(
+            "/api/serve/restart", json={"host": "127.0.0.1", "port": 8765}
+        )
+        assert r_restart.status_code == 409
+
+        # Unknown /api/* GET routes return 404 JSON instead of SPA index.html
+        not_found = await ui_client.get("/api/does-not-exist")
+        assert not_found.status_code == 404
+        assert "detail" in not_found.json()
+
+    # 2. External occupied port returns 409, and even without pre-check uvicorn bind failure raises
+    app = create_ui_app()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765"
+    ) as client:
+        blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        blocker.bind(("127.0.0.1", 0))
+        blocker.listen(1)
+        busy_port = blocker.getsockname()[1]
+        try:
+            res_busy = await client.post(
+                "/api/serve/start", json={"host": "127.0.0.1", "port": busy_port}
+            )
+            assert res_busy.status_code == 409
+            ov = await client.get("/api/overview")
+            assert ov.json()["serve"]["running"] is False
+            assert ov.json()["serve"]["control_socket_connected"] is False
+
+            # Bypass pre-check to verify server.py does not expose control.sock before HTTP bind
+            with monkeypatch.context() as mp:
+                mp.setattr("mcp_term.lifecycle._ensure_port_available", lambda h, p: None)
+                res_child_fail = await client.post(
+                    "/api/serve/start", json={"host": "127.0.0.1", "port": busy_port}
+                )
+            assert res_child_fail.status_code == 400
+            assert not sock_path.exists()
+            assert not (data_dir / "serve.pid").exists()
+        finally:
+            blocker.close()
+
+    # 3. Start -> start-different-port rejected -> restart-to-busy-port preserves running -> fast restart & stop
+    from mcp_term.lifecycle import find_serve_pids
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1, socket.socket(
+        socket.AF_INET, socket.SOCK_STREAM
+    ) as s2:
+        s1.bind(("127.0.0.1", 0))
+        s2.bind(("127.0.0.1", 0))
+        port_a = s1.getsockname()[1]
+        port_b = s2.getsockname()[1]
+
+    app2 = create_ui_app()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app2), base_url="http://127.0.0.1:8765"
+    ) as client:
+        try:
+            r1 = await client.post(
+                "/api/serve/start", json={"host": "127.0.0.1", "port": port_a}
+            )
+            assert r1.status_code == 200
+            pid_a = r1.json()["serve"]["pid"]
+            assert pid_a is not None
+
+            # Starting on a different port while running must fail with 409
+            r_diff = await client.post(
+                "/api/serve/start", json={"host": "127.0.0.1", "port": port_b}
+            )
+            assert r_diff.status_code == 409
+
+            # Restarting onto an occupied port must fail 409 WITHOUT killing port_a server
+            blocker2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            blocker2.bind(("127.0.0.1", port_b))
+            blocker2.listen(1)
+            try:
+                r_bad_restart = await client.post(
+                    "/api/serve/restart", json={"host": "127.0.0.1", "port": port_b}
+                )
+                assert r_bad_restart.status_code == 409
+                ov_still = await client.get("/api/overview")
+                assert ov_still.json()["serve"]["running"] is True
+                assert ov_still.json()["serve"]["pid"] == pid_a
+            finally:
+                blocker2.close()
+
+            # Removing serve.pid under MCP_TERM_DATA_DIR still finds the running serve PID via /proc
+            (data_dir / "serve.pid").unlink()
+            assert pid_a in find_serve_pids()
+
+            # Restart to free port_b must complete without the 5s SIGTERM hang
+            t0 = time.monotonic()
+            r2 = await client.post(
+                "/api/serve/restart", json={"host": "127.0.0.1", "port": port_b}
+            )
+            restart_elapsed = time.monotonic() - t0
+            assert r2.status_code == 200
+            assert r2.json()["serve"]["port"] == port_b
+            assert r2.json()["serve"]["pid"] != pid_a
+            assert restart_elapsed < 4.5
+
+            # Restart with omitted port inherits port_b
+            r3 = await client.post("/api/serve/restart", json={})
+            assert r3.status_code == 200
+            assert r3.json()["serve"]["port"] == port_b
+        finally:
+            await client.post("/api/serve/stop")
+
+
+@pytest.mark.asyncio
+async def test_panic_kill_without_tailscale_config_bounds_and_log_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import socket
+    from mcp_term.lifecycle import read_serve_logs
+
+    cfg_dir = tmp_path / "cfg"
+    data_dir = tmp_path / "data"
+    cfg_path = cfg_dir / "config.toml"
+    secrets_path = cfg_dir / "secrets.env"
+    audit_path = data_dir / "audit.jsonl"
+    sock_path = data_dir / "control.sock"
+
+    monkeypatch.setenv("MCP_TERM_CONFIG_PATH", str(cfg_path))
+    monkeypatch.setenv("MCP_TERM_SECRETS_PATH", str(secrets_path))
+    monkeypatch.setenv("MCP_TERM_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("MCP_TERM_AUDIT_PATH", str(audit_path))
+    monkeypatch.setenv("MCP_TERM_CONTROL_SOCKET", str(sock_path))
+    save_config(Config(mode="allowlist"), cfg_path)
+
+    # 1. Config bounds validation rejects invalid shell/workspace limits
+    app = create_ui_app()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765"
+    ) as client:
+        base_cfg = (await client.get("/api/config")).json()["config"]
+
+        bad_bytes = json.loads(json.dumps(base_cfg))
+        bad_bytes["shell"]["max_output_bytes"] = 64
+        assert (await client.put("/api/config", json={"config": bad_bytes})).status_code == 400
+
+        bad_timeout = json.loads(json.dumps(base_cfg))
+        bad_timeout["shell"]["default_timeout_seconds"] = 300
+        bad_timeout["shell"]["max_timeout_seconds"] = 60
+        assert (await client.put("/api/config", json={"config": bad_timeout})).status_code == 400
+
+        bad_ws = json.loads(json.dumps(base_cfg))
+        bad_ws["workspace"]["max_workspaces"] = 0
+        assert (await client.put("/api/config", json={"config": bad_ws})).status_code == 400
+
+        bad_ttl = json.loads(json.dumps(base_cfg))
+        bad_ttl["workspace"]["idle_ttl_seconds"] = -5
+        assert (await client.put("/api/config", json={"config": bad_ttl})).status_code == 400
+
+        # 2. read_serve_logs tail-seeking returns exact tail on >100 KiB log
+        log_path = data_dir / "serve.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_lines = [f"line-{i:04d} " + ("x" * 100) for i in range(1200)]
+        log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+        assert read_serve_logs(tail=5) == log_lines[-5:]
+
+        # 3. panic_kill still terminates serve when tailscale CLI is missing
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+
+        st = await client.post("/api/serve/start", json={"host": "127.0.0.1", "port": port})
+        assert st.status_code == 200
+
+        def _no_tailscale(*_args: Any, **_kwargs: Any) -> Any:
+            raise FileNotFoundError("tailscale")
+
+        monkeypatch.setattr("mcp_term.lifecycle.subprocess.run", _no_tailscale)
+        td = await client.post("/api/tunnel/down")
+        assert td.status_code == 400
+
+        pk = await client.post("/api/kill")
+        assert pk.status_code == 200
+        pk_json = pk.json()
+        assert pk_json["killed_count"] >= 1
+        assert pk_json["serve"]["running"] is False
+        assert pk_json["tunnel_error"]
+
+
+@pytest.mark.asyncio
+async def test_dynamic_allowed_emails_and_sandbox_rule_edge_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mcp_term.auth import AllowlistedGoogleTokenVerifier, parse_allowed_emails
+
+    cfg_dir = tmp_path / "cfg"
+    data_dir = tmp_path / "data"
+    cfg_path = cfg_dir / "config.toml"
+    audit_path = data_dir / "audit.jsonl"
+    monkeypatch.setenv("MCP_TERM_CONFIG_PATH", str(cfg_path))
+    monkeypatch.setenv("MCP_TERM_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("MCP_TERM_AUDIT_PATH", str(audit_path))
+
+    # 1. Dynamic allowed_emails hot-reload (including cache invalidation on removal)
+    save_config(Config(mode="allowlist", allowed_emails=[]), cfg_path)
+    cm = ConfigManager(cfg_path)
+
+    class _FakeResp:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self.status_code = 200
+            self._payload = payload
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    class _FakeClient:
+        is_closed = False
+
+        async def get(self, url: str, headers: dict[str, str] | None = None) -> _FakeResp:
+            if "tokeninfo" in url:
+                return _FakeResp(
+                    {
+                        "aud": "cid",
+                        "sub": "sub-2",
+                        "scope": "openid email",
+                        "expires_in": 3600,
+                        "email": "second@example.com",
+                        "email_verified": True,
+                    }
+                )
+            return _FakeResp({"email": "second@example.com", "verified_email": True})
+
+        async def aclose(self) -> None:
+            pass
+
+    verifier = AllowlistedGoogleTokenVerifier(
+        allowed_email="primary@example.com",
+        audience="cid",
+        http_client=_FakeClient(),  # type: ignore[arg-type]
+        allowed_emails_provider=lambda: (
+            frozenset({"primary@example.com"})
+            | parse_allowed_emails(cm.get_config()[0].allowed_emails)
+        ),
+    )
+
+    assert await verifier.verify_token("tok-second") is None
+    save_config(Config(mode="allowlist", allowed_emails=["second@example.com"]), cfg_path)
+    tok = await verifier.verify_token("tok-second")
+    assert tok is not None and tok.claims["email"] == "second@example.com"
+    # Removing from config.toml must reject even cached tokens
+    save_config(Config(mode="allowlist", allowed_emails=[]), cfg_path)
+    assert await verifier.verify_token("tok-second") is None
+
+    # 2. /api/config/resolve-path matches lexical sandbox check & override/rule deletion guards
+    pinned_sb = tmp_path / "pinned_sb"
+    unrest_dir = tmp_path / "unrest_dir"
+    global_sb = tmp_path / "global_sb"
+    host_dir = tmp_path / "host_dir"
+    pinned_sb.mkdir()
+    unrest_dir.mkdir()
+    global_sb.mkdir()
+    host_dir.mkdir()
+    (pinned_sb / "escape").symlink_to(unrest_dir)
+
+    cfg = Config(
+        mode="sandbox",
+        mode_rules=[
+            ModeRule(path=str(pinned_sb), mode="sandbox"),
+            ModeRule(path=str(unrest_dir), mode="unrestricted"),
+            ModeRule(path=str(host_dir), mode="allowlist"),
+        ],
+    )
+    cfg.sandbox.workspace_dir = str(global_sb)
+    save_config(cfg, cfg_path)
+
+    app = create_ui_app()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765"
+    ) as client:
+        res_sym = await client.post(
+            "/api/config/resolve-path", json={"path": str(pinned_sb / "escape" / "sub")}
+        )
+        assert res_sym.status_code == 200
+        assert res_sym.json()["effective_mode"] == "sandbox"
+
+    wm = WorkspaceManager(config_manager=cm)
+    mcp = create_mcp_server(config_manager=cm, workspace_manager=wm)
+    try:
+        ws_sb = _unwrap(await mcp.call_tool("create_workspace", {"path": str(pinned_sb)}))
+        ws_host = _unwrap(await mcp.call_tool("create_workspace", {"path": str(host_dir)}))
+
+        # Deleting the pinning sandbox ModeRule while global mode=sandbox must invalidate ws_sb
+        cfg_no_pin = Config(
+            mode="sandbox",
+            mode_rules=[ModeRule(path=str(host_dir), mode="sandbox")],
+        )
+        cfg_no_pin.sandbox.workspace_dir = str(global_sb)
+        save_config(cfg_no_pin, cfg_path)
+
+        sb_after_del = _unwrap(
+            await mcp.call_tool(
+                "exec_command",
+                {"command": "pwd", "workspace_id": ws_sb["workspace_id"]},
+            )
+        )
+        assert sb_after_del["allowed"] is False
+        assert "Sandbox Root configuration changed" in (sb_after_del["error"] or "")
+
+        # Host workspace now shadowed by a sandbox ModeRule must reject ModeOverride
+        with pytest.raises(ValueError, match="sandbox"):
+            wm.set_workspace_mode_override(ws_host["workspace_id"], "unrestricted")
+    finally:
+        wm.close_all()
+
+
+@pytest.mark.asyncio
+async def test_control_ipc_reset_all_drains_and_audits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mcp_term.audit import read_audit_records
+
+    cfg_path = tmp_path / "cfg" / "config.toml"
+    data_dir = tmp_path / "data"
+    audit_path = data_dir / "audit.jsonl"
+    sock_path = data_dir / "control.sock"
+    monkeypatch.setenv("MCP_TERM_CONFIG_PATH", str(cfg_path))
+    monkeypatch.setenv("MCP_TERM_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("MCP_TERM_AUDIT_PATH", str(audit_path))
+    monkeypatch.setenv("MCP_TERM_CONTROL_SOCKET", str(sock_path))
+
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    save_config(Config(mode="allowlist"), cfg_path)
+
+    cm = ConfigManager(cfg_path)
+    wm = WorkspaceManager(config_manager=cm)
+    ctl = ControlSocketServer(workspace_manager=wm, config_manager=cm, socket_path=sock_path)
+    await ctl.start()
+    try:
+        ws, _ = wm.create_workspace(str(work_dir))
+        spill_file = ws.spillover_dir / "out_keep.txt"
+        spill_file.write_text("keep", encoding="utf-8")
+
+        with wm.use_workspace(ws.workspace_id):
+            res = await send_control_request("reset_all_workspaces", socket_path=sock_path)
+            assert res["ok"] is True
+            assert res["data"]["closed_count"] == 1
+            assert spill_file.exists()
+
+        assert not spill_file.exists()
+        records = read_audit_records(tail=10, audit_file=audit_path)
+        assert any(
+            r.get("tool") == "control_plane"
+            and r.get("command") == "<control:reset_all_workspaces>"
+            for r in records
+        )
+    finally:
+        await ctl.stop()
+        wm.close_all()
+
+
+
+

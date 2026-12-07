@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import re
 import time
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from cryptography.fernet import Fernet
 from fastmcp.server.auth import AccessToken
@@ -144,6 +144,7 @@ class AllowlistedGoogleTokenVerifier(GoogleTokenVerifier):
         max_cache_size: int | None = 1000,
         http_client: httpx2.AsyncClient | None = None,
         audience: str | list[str] | None = None,
+        allowed_emails_provider: Callable[[], frozenset[str]] | None = None,
     ):
         self._owns_http_client = http_client is None
         client = (
@@ -159,12 +160,18 @@ class AllowlistedGoogleTokenVerifier(GoogleTokenVerifier):
             http_client=client,
             audience=audience,
         )
+        self._allowed_emails_provider = allowed_emails_provider
         self.allowed_emails = parse_allowed_emails(allowed_email)
         self.allowed_email = (
             allowed_email.strip().lower()
             if isinstance(allowed_email, str)
             else ",".join(sorted(self.allowed_emails))
         )
+
+    def _current_allowed_emails(self) -> frozenset[str]:
+        if self._allowed_emails_provider is not None:
+            return self._allowed_emails_provider()
+        return self.allowed_emails
 
     @property
     def http_client(self) -> httpx2.AsyncClient | None:
@@ -223,6 +230,18 @@ class AllowlistedGoogleTokenVerifier(GoogleTokenVerifier):
 
         is_cached, cached_result = self._cache.get(token)
         if is_cached:
+            if cached_result is not None:
+                cached_email = (cached_result.claims or {}).get("email")
+                allowed_set = self._current_allowed_emails()
+                if (
+                    not isinstance(cached_email, str)
+                    or cached_email.strip().lower() not in allowed_set
+                ):
+                    logger.warning(
+                        "Rejected cached token for email '%s' after allowlist update",
+                        cached_email,
+                    )
+                    return None
             return cached_result
 
         client = self._http_client
@@ -343,15 +362,16 @@ class AllowlistedGoogleTokenVerifier(GoogleTokenVerifier):
                 logger.warning("Rejected token with unverified email: %s", email)
                 return None
 
+            allowed_set = self._current_allowed_emails()
             if (
                 not email
                 or not isinstance(email, str)
-                or email.strip().lower() not in self.allowed_emails
+                or email.strip().lower() not in allowed_set
             ):
                 logger.warning(
                     "Rejected token with email '%s' (allowed: %s)",
                     email,
-                    sorted(self.allowed_emails),
+                    sorted(allowed_set),
                 )
                 return None
 
@@ -430,6 +450,7 @@ class AllowlistedGoogleProvider(OAuthProxy):
         cache_ttl_seconds: int | None = DEFAULT_CACHE_TTL_SECONDS,
         token_expiry_threshold_seconds: int = DEFAULT_TOKEN_EXPIRY_THRESHOLD_SECONDS,
         fastmcp_access_token_expiry_seconds: int | None = DEFAULT_FASTMCP_ACCESS_TOKEN_EXPIRY_SECONDS,
+        allowed_emails_provider: Callable[[], frozenset[str]] | None = None,
     ):
         redirect_uris = allowed_client_redirect_uris or DEFAULT_ALLOWED_REDIRECT_URIS
         logger.info("Allowed client redirect URIs registered: %s", redirect_uris)
@@ -452,6 +473,7 @@ class AllowlistedGoogleProvider(OAuthProxy):
             cache_ttl_seconds=cache_ttl_seconds,
             audience=client_id,
             http_client=self._http_client,
+            allowed_emails_provider=allowed_emails_provider,
         )
 
         client_storage = create_encrypted_client_storage(
