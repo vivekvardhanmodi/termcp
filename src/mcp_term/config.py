@@ -49,6 +49,7 @@ class AllowlistConfig(BaseModel):
             "tail",
             "grep",
             "rg",
+            "fd",
             "git",
             "cd",
         ]
@@ -75,6 +76,11 @@ class ShellConfig(BaseModel):
     max_output_bytes: int = 32768
 
 
+class WorkspaceConfig(BaseModel):
+    max_workspaces: int = 64
+    idle_ttl_seconds: float = 3600.0
+
+
 class Config(BaseModel):
     mode: Literal["allowlist", "sandbox", "unrestricted"] = "allowlist"
     allowed_emails: list[str] = Field(default_factory=list)
@@ -82,6 +88,7 @@ class Config(BaseModel):
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
     unrestricted: UnrestrictedConfig = Field(default_factory=UnrestrictedConfig)
     shell: ShellConfig = Field(default_factory=ShellConfig)
+    workspace: WorkspaceConfig = Field(default_factory=WorkspaceConfig)
 
 
 def load_config(path: Path | None = None) -> Config:

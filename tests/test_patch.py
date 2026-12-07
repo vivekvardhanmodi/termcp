@@ -4,7 +4,8 @@ from pathlib import Path
 import pytest
 
 from mcp_term.config import Config
-from mcp_term.patch import PatchError, apply_patch
+from mcp_term.fs import FsError
+from mcp_term.patch import PatchError, apply_patch, resolve_and_validate_path
 
 
 def test_add_update_move_delete_patch(tmp_path: Path):
@@ -177,3 +178,95 @@ def test_patch_security_and_symlink_guards(tmp_path: Path):
 *** End Patch"""
     with pytest.raises(PatchError, match="Blocked: modifying protected mcp-term path"):
         apply_patch(cfg_patch, cwd=str(tmp_path), config=cfg_m3)
+
+
+def test_patch_mismatch_diagnostics_closest_region(tmp_path: Path):
+    cfg = Config(mode="unrestricted")
+    target = tmp_path / "sample.py"
+    lines = [f"# header {i}" for i in range(1, 10)]
+    lines.extend(
+        [
+            "def compute_total(items):",
+            "    total = 0",
+            "    for item in items:",
+            "        total += item.actual_price",
+            "    return total",
+        ]
+    )
+    lines.extend([f"# footer {i}" for i in range(1, 6)])
+    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    # Line 13 has `actual_price`, patch expects `price` -> similarity >= 0.4
+    bad_patch = """*** Begin Patch
+*** Update File: sample.py
+@@
+ def compute_total(items):
+     total = 0
+     for item in items:
+-        total += item.price
++        total += item.price * 2
+     return total
+*** End Patch"""
+
+    with pytest.raises(PatchError) as exc_info:
+        apply_patch(bad_patch, cwd=str(tmp_path), config=cfg)
+
+    msg = str(exc_info.value)
+    assert isinstance(exc_info.value, FsError)
+    assert "Failed to match hunk #1 in 'sample.py'" in msg
+    assert "Closest match in 'sample.py' (lines 10-14" in msg
+    assert "13:         total += item.actual_price" in msg
+
+
+def test_patch_mismatch_diagnostics_snippet_capped_at_20_lines(tmp_path: Path):
+    cfg = Config(mode="unrestricted")
+    target = tmp_path / "long.txt"
+    file_lines = [f"line number {i:02d} content" for i in range(1, 31)]
+    target.write_text("\n".join(file_lines) + "\n", encoding="utf-8")
+
+    patch_ctx = "\n".join(
+        [f" line number {i:02d} content" for i in range(1, 25)]
+        + ["-line number 25 WRONG", "+line number 25 FIXED"]
+    )
+    bad_patch = f"""*** Begin Patch
+*** Update File: long.txt
+@@
+{patch_ctx}
+*** End Patch"""
+
+    with pytest.raises(PatchError) as exc_info:
+        apply_patch(bad_patch, cwd=str(tmp_path), config=cfg)
+
+    msg = str(exc_info.value)
+    assert "Closest match in 'long.txt' (lines 1-20" in msg
+    assert "20: line number 20 content" in msg
+    assert "21: line number 21 content" not in msg
+    assert "5 more lines in matched region" in msg
+
+
+def test_patch_mismatch_diagnostics_no_match_below_threshold(tmp_path: Path):
+    cfg = Config(mode="unrestricted")
+    target = tmp_path / "unrelated.txt"
+    target.write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+
+    bad_patch = """*** Begin Patch
+*** Update File: unrelated.txt
+@@
+-1234567890 completely_different_identifier_xyz
++replaced
+*** End Patch"""
+
+    with pytest.raises(PatchError) as exc_info:
+        apply_patch(bad_patch, cwd=str(tmp_path), config=cfg)
+
+    msg = str(exc_info.value)
+    assert "Failed to match hunk #1" in msg
+    assert "Closest match" not in msg
+
+
+def test_patch_resolve_wrapper_requires_apply_patch_in_allowlist(tmp_path: Path):
+    cfg = Config(mode="allowlist")
+    cfg.allowlist.commands = ["ls"]
+    cfg.allowlist.allowed_roots = [str(tmp_path)]
+    with pytest.raises(PatchError, match="Blocked: 'apply_patch' is not in allowlist.commands"):
+        resolve_and_validate_path("a.txt", cwd=str(tmp_path), config=cfg)

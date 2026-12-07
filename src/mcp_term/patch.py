@@ -3,25 +3,24 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import errno
-import os
+import difflib
 from pathlib import Path
-import secrets
-import stat
-import tempfile
 from typing import Any
 
-from mcp_term.config import (
-    Config,
-    DEFAULT_CONFIG_DIR,
-    DEFAULT_DATA_DIR,
-    get_config_path,
-    get_data_dir,
-    get_secrets_path,
+from mcp_term.config import Config
+from mcp_term.fs import (
+    FsError,
+    _atomic_write,
+    _open_sandbox_parent_fd,
+    _protected_dirs,
+    _sandbox_atomic_write,
+    _sandbox_read_file,
+    _sandbox_unlink,
+    resolve_and_validate_path as _fs_resolve_and_validate_path,
 )
 
 
-class PatchError(ValueError):
+class PatchError(FsError):
     """Raised when a patch cannot be parsed, validated, or applied cleanly."""
 
 
@@ -41,49 +40,6 @@ class PatchOp:
     hunks: list[Hunk] = field(default_factory=list)
 
 
-def _protected_dirs() -> list[Path]:
-    dirs = {
-        DEFAULT_CONFIG_DIR.resolve(),
-        DEFAULT_DATA_DIR.resolve(),
-        get_config_path().parent.resolve(),
-        get_secrets_path().parent.resolve(),
-        get_data_dir().resolve(),
-    }
-    return list(dirs)
-
-
-def _is_within(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
-        return True
-    except ValueError:
-        return False
-
-
-def _default_file_mode() -> int:
-    """Returns 0o666 masked by current process umask."""
-    umask = os.umask(0o022)
-    os.umask(umask)
-    return 0o666 & ~umask
-
-
-def _check_no_symlink_components(path: Path, stop_at: Path | None = None) -> None:
-    """Rejects symlink targets (and any symlink directory components below stop_at)."""
-    if path.is_symlink():
-        raise PatchError(
-            f"Blocked: modifying or deleting symlink '{path.name}' via apply_patch is forbidden."
-        )
-    if stop_at is not None:
-        stop_resolved = stop_at.resolve()
-        cur = path
-        while cur != stop_resolved and cur != cur.parent:
-            if cur.is_symlink():
-                raise PatchError(
-                    f"Blocked: symlink component '{cur.name}' inside sandbox path is forbidden."
-                )
-            cur = cur.parent
-
-
 def resolve_and_validate_path(
     raw_path: str,
     *,
@@ -91,216 +47,17 @@ def resolve_and_validate_path(
     config: Config,
 ) -> Path:
     """Resolves a patch target path and enforces mode/sandbox/protected-directory boundaries."""
-    cleaned = raw_path.strip()
-    if not cleaned:
-        raise PatchError("Patch contains an empty file path.")
-
-    if config.mode == "allowlist":
-        if "apply_patch" not in config.allowlist.commands:
-            raise PatchError(
-                "Blocked: 'apply_patch' is not in allowlist.commands (Mode 1). "
-                "Add it via 'mcp-term allow add apply_patch' or switch to sandbox/unrestricted mode."
-            )
-
-    if config.mode == "sandbox":
-        ws_root = Path(config.sandbox.workspace_dir).expanduser().resolve()
-        if cleaned == "/workspace":
-            raw_candidate = ws_root
-        elif cleaned.startswith("/workspace/"):
-            raw_candidate = ws_root / cleaned[len("/workspace/") :]
-        elif cleaned.startswith("/"):
-            raise PatchError(
-                f"Blocked: path '{cleaned}' is outside sandbox workspace '/workspace'."
-            )
-        else:
-            if cwd == "/workspace":
-                base = ws_root
-            elif cwd.startswith("/workspace/"):
-                base = ws_root / cwd[len("/workspace/") :]
-            else:
-                base = ws_root
-            raw_candidate = base / cleaned
-
-        # Normalize lexical '..' first without following symlinks, then verify symlinks & containment
-        lexical = Path(os.path.normpath(str(raw_candidate)))
-        if not _is_within(lexical, ws_root):
-            raise PatchError(
-                f"Blocked: path '{cleaned}' escapes sandbox workspace '{ws_root}'."
-            )
-        _check_no_symlink_components(lexical, stop_at=ws_root)
-        candidate = lexical.resolve()
-        if not _is_within(candidate, ws_root):
-            raise PatchError(
-                f"Blocked: path '{cleaned}' escapes sandbox workspace '{ws_root}'."
-            )
-    else:
-        p = Path(cleaned).expanduser()
-        if not p.is_absolute():
-            p = Path(cwd).expanduser() / p
-        lexical = Path(os.path.normpath(str(p)))
-        if lexical.is_symlink():
-            raise PatchError(
-                f"Blocked: modifying or deleting symlink '{cleaned}' via apply_patch is forbidden."
-            )
-        candidate = lexical.resolve()
-
-    # Protect mcp-term config/secrets/oauth/audit directories in ALL modes
-    for protected in _protected_dirs():
-        if _is_within(candidate, protected):
-            raise PatchError(
-                f"Blocked: modifying protected mcp-term path '{cleaned}' is forbidden."
-            )
-
-    # Enforce allowed_roots in Mode 1 when configured
-    if config.mode == "allowlist" and config.allowlist.allowed_roots:
-        roots = [Path(r).expanduser().resolve() for r in config.allowlist.allowed_roots]
-        if not any(_is_within(candidate, r) for r in roots):
-            raise PatchError(
-                f"Blocked: path '{cleaned}' is outside configured allowed_roots."
-            )
-
-    return candidate
-
-
-def _open_sandbox_parent_fd(
-    ws_root: Path, rel_path: Path, *, create_dirs: bool
-) -> tuple[int, str]:
-    """Walks rel_path from ws_root using O_NOFOLLOW | O_DIRECTORY to prevent TOCTOU symlink swaps."""
-    parts = rel_path.parts
-    if not parts or any(p in ("", ".", "..") for p in parts):
-        raise PatchError(f"Blocked: invalid sandbox path '{rel_path}'.")
-
-    cur_fd = os.open(ws_root, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        for dir_part in parts[:-1]:
-            try:
-                next_fd = os.open(
-                    dir_part,
-                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                    dir_fd=cur_fd,
-                )
-            except FileNotFoundError:
-                if not create_dirs:
-                    raise
-                try:
-                    os.mkdir(dir_part, 0o755, dir_fd=cur_fd)
-                    next_fd = os.open(
-                        dir_part,
-                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                        dir_fd=cur_fd,
-                    )
-                except OSError as exc:
-                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                        raise PatchError(
-                            f"Blocked: symlink or non-directory component '{dir_part}' in sandbox path."
-                        ) from exc
-                    raise PatchError(
-                        f"Failed to create sandbox directory '{dir_part}': {exc}"
-                    ) from exc
-            except OSError as exc:
-                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                    raise PatchError(
-                        f"Blocked: symlink or non-directory component '{dir_part}' in sandbox path."
-                    ) from exc
-                raise
-            os.close(cur_fd)
-            cur_fd = next_fd
-        return cur_fd, parts[-1]
-    except Exception:
-        os.close(cur_fd)
-        raise
-
-
-def _sandbox_read_file(ws_root: Path, target: Path) -> tuple[str, int | None]:
-    rel = target.relative_to(ws_root)
-    parent_fd, leaf = _open_sandbox_parent_fd(ws_root, rel, create_dirs=False)
-    try:
-        try:
-            fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                raise PatchError(
-                    f"Blocked: symlink target '{rel}' cannot be opened in sandbox."
-                ) from exc
-            raise
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise PatchError(f"Target '{rel}' is not a regular file.")
-            chunks: list[bytes] = []
-            while True:
-                chunk = os.read(fd, 65536)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-            return b"".join(chunks).decode("utf-8", errors="replace"), st.st_mode & 0o777
-        finally:
-            os.close(fd)
-    finally:
-        os.close(parent_fd)
-
-
-def _sandbox_atomic_write(
-    ws_root: Path, target: Path, content: str, mode: int | None
-) -> None:
-    rel = target.relative_to(ws_root)
-    parent_fd, leaf = _open_sandbox_parent_fd(ws_root, rel, create_dirs=True)
-    tmp_name = f".mcp_patch_{secrets.token_hex(8)}"
-    file_mode = mode if mode is not None else _default_file_mode()
-    data = content.encode("utf-8")
-    created_tmp = False
-    try:
-        # Reject replacing an existing symlink
-        try:
-            st = os.lstat(leaf, dir_fd=parent_fd)
-            if stat.S_ISLNK(st.st_mode):
-                raise PatchError(f"Blocked: cannot overwrite symlink '{rel}'.")
-        except FileNotFoundError:
-            pass
-
-        fd = os.open(
-            tmp_name,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-            file_mode,
-            dir_fd=parent_fd,
+        return _fs_resolve_and_validate_path(
+            raw_path,
+            cwd=cwd,
+            config=config,
+            allow_symlinks=False,
+            required_allowlist_commands=("apply_patch",),
+            tool_label="apply_patch",
         )
-        created_tmp = True
-        try:
-            view = memoryview(data)
-            written = 0
-            while written < len(data):
-                written += os.write(fd, view[written:])
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        try:
-            os.chmod(tmp_name, file_mode, dir_fd=parent_fd)
-        except OSError:
-            pass
-        os.replace(tmp_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-        created_tmp = False
-    finally:
-        if created_tmp:
-            try:
-                os.unlink(tmp_name, dir_fd=parent_fd)
-            except OSError:
-                pass
-        os.close(parent_fd)
-
-
-def _sandbox_unlink(ws_root: Path, target: Path) -> None:
-    rel = target.relative_to(ws_root)
-    parent_fd, leaf = _open_sandbox_parent_fd(ws_root, rel, create_dirs=False)
-    try:
-        try:
-            st = os.lstat(leaf, dir_fd=parent_fd)
-            if stat.S_ISLNK(st.st_mode):
-                raise PatchError(f"Blocked: cannot delete symlink '{rel}'.")
-            os.unlink(leaf, dir_fd=parent_fd)
-        except FileNotFoundError:
-            pass
-    finally:
-        os.close(parent_fd)
+    except FsError as exc:
+        raise PatchError(str(exc)) from exc
 
 
 def parse_patch(patch_text: str) -> list[PatchOp]:
@@ -453,6 +210,78 @@ def _find_subsequence(
     return -1
 
 
+def _find_closest_mismatch_region(
+    lines: list[str],
+    old_chunk: list[str],
+    search_start: int = 0,
+    *,
+    min_similarity: float = 0.4,
+    max_snippet_lines: int = 20,
+) -> tuple[int, int, float, str] | None:
+    """Locates the closest region in `lines` to `old_chunk` using SequenceMatcher."""
+    if not lines or not old_chunk:
+        return None
+
+    old_text = "\n".join(old_chunk)
+    win_len = min(len(lines), len(old_chunk))
+    max_start = len(lines) - win_len
+
+    best_ratio = 0.0
+    best_start = 0
+
+    def _eval_window(idx: int) -> None:
+        nonlocal best_ratio, best_start
+        window_text = "\n".join(lines[idx : idx + win_len])
+        sm = difflib.SequenceMatcher(None, old_text, window_text, autojunk=False)
+        threshold = max(min_similarity, best_ratio)
+        if sm.real_quick_ratio() < threshold or sm.quick_ratio() < threshold:
+            return
+        ratio = sm.ratio()
+        if ratio > best_ratio or (
+            ratio == best_ratio
+            and ratio >= min_similarity
+            and abs(idx - search_start) < abs(best_start - search_start)
+        ):
+            best_ratio = ratio
+            best_start = idx
+
+    if max_start <= 5000:
+        for idx in range(0, max_start + 1):
+            _eval_window(idx)
+    else:
+        step = max(1, win_len // 4)
+        candidates: list[tuple[float, int]] = []
+        for idx in range(0, max_start + 1, step):
+            window_text = "\n".join(lines[idx : idx + win_len])
+            sm = difflib.SequenceMatcher(None, old_text, window_text, autojunk=False)
+            if sm.quick_ratio() >= min_similarity:
+                candidates.append((sm.ratio(), idx))
+        candidates.sort(reverse=True)
+        seen: set[int] = set()
+        for _, center in candidates[:5]:
+            lo = max(0, center - step)
+            hi = min(max_start, center + step)
+            for idx in range(lo, hi + 1):
+                if idx not in seen:
+                    seen.add(idx)
+                    _eval_window(idx)
+
+    if best_ratio < min_similarity:
+        return None
+
+    best_end = best_start + win_len
+    disp_start = best_start
+    disp_end = min(best_end, best_start + max_snippet_lines)
+    start_1 = disp_start + 1
+    end_1 = disp_end
+    snippet_lines = [f"  {ln}: {lines[ln - 1]}" for ln in range(start_1, end_1 + 1)]
+    if best_end > disp_end:
+        snippet_lines.append(
+            f"  ... ({best_end - disp_end} more lines in matched region)"
+        )
+    return start_1, end_1, best_ratio, "\n".join(snippet_lines)
+
+
 def _apply_hunks(original_text: str, hunks: list[Hunk], display_path: str) -> str:
     """Applies all hunks to original_text in memory, preserving CRLF and trailing blank lines."""
     newline = "\r\n" if "\r\n" in original_text else "\n"
@@ -483,6 +312,15 @@ def _apply_hunks(original_text: str, hunks: list[Hunk], display_path: str) -> st
             pos = _find_subsequence(lines, old_chunk, cursor, hunk.is_eof)
         if pos == -1:
             preview = "\n".join(old_chunk[:5])
+            closest = _find_closest_mismatch_region(lines, old_chunk, search_start)
+            if closest is not None:
+                start_1, end_1, ratio, snippet = closest
+                raise PatchError(
+                    f"Failed to match hunk #{hunk_idx} in '{display_path}'. "
+                    f"Expected context not found:\n{preview}\n"
+                    f"Closest match in '{display_path}' (lines {start_1}-{end_1}, similarity {ratio:.0%}):\n"
+                    f"{snippet}"
+                )
             raise PatchError(
                 f"Failed to match hunk #{hunk_idx} in '{display_path}'. "
                 f"Expected context not found:\n{preview}"
@@ -497,37 +335,6 @@ def _apply_hunks(original_text: str, hunks: list[Hunk], display_path: str) -> st
     if had_trailing_newline or not original_text:
         result += newline
     return result
-
-
-def _atomic_write(target: Path, content: str, mode: int | None = None) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    file_mode = mode if mode is not None else _default_file_mode()
-    tmp_name: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            newline="",
-            dir=target.parent,
-            delete=False,
-            prefix=".mcp_patch_",
-        ) as tmp:
-            tmp_name = tmp.name
-            tmp.write(content)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        try:
-            os.chmod(tmp_name, file_mode)
-        except OSError:
-            pass
-        os.replace(tmp_name, target)
-        tmp_name = None
-    finally:
-        if tmp_name is not None:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
 
 
 def apply_patch(
@@ -565,6 +372,8 @@ def apply_patch(
                 return True, content, mode
             except FileNotFoundError:
                 return False, None, None
+            except FsError as exc:
+                raise PatchError(str(exc)) from exc
         if not path.exists():
             return False, None, None
         if path.is_symlink():
@@ -632,22 +441,27 @@ def apply_patch(
                 summary["updated"].append(op.path)
 
     # Phase 2: Commit final virtual state atomically
-    for path, (content, file_mode) in virtual_files.items():
-        if content is not None:
-            if is_sandbox:
-                assert ws_root is not None
-                _sandbox_atomic_write(ws_root, path, content, file_mode)
-            else:
-                _atomic_write(path, content, mode=file_mode)
+    try:
+        for path, (content, file_mode) in virtual_files.items():
+            if content is not None:
+                if is_sandbox:
+                    assert ws_root is not None
+                    _sandbox_atomic_write(ws_root, path, content, file_mode)
+                else:
+                    _atomic_write(path, content, mode=file_mode)
 
-    for path, (content, _) in virtual_files.items():
-        if content is None:
-            if is_sandbox:
-                assert ws_root is not None
-                _sandbox_unlink(ws_root, path)
-            else:
-                if path.exists() and not path.is_symlink():
-                    path.unlink()
+        for path, (content, _) in virtual_files.items():
+            if content is None:
+                if is_sandbox:
+                    assert ws_root is not None
+                    _sandbox_unlink(ws_root, path)
+                else:
+                    if path.exists() and not path.is_symlink():
+                        path.unlink()
+    except FsError as exc:
+        if isinstance(exc, PatchError):
+            raise
+        raise PatchError(str(exc)) from exc
 
     return {
         "applied": True,
