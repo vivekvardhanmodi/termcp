@@ -5,11 +5,15 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
-import re
 import stat
 from typing import Any
+
+import yaml
+
+logger = logging.getLogger("mcp_term.context")
 
 RULE_FILENAMES = ("AGENTS.md", "CLAUDE.md", "GEMINI.md")
 MAX_RULE_FILE_BYTES = 64 * 1024  # 64 KB cap per rule file
@@ -54,75 +58,49 @@ class SkillEntry:
         }
 
 
-def _parse_inline_scalar(raw_val: str) -> str:
-    val = raw_val.strip()
-    if not val:
-        return ""
-    if val[0] in ('"', "'"):
-        end = val.find(val[0], 1)
-        if end != -1:
-            return val[1:end]
-    return re.sub(r"\s+#.*$", "", val).strip()
-
-
-def parse_skill_frontmatter(text: str, fallback_name: str) -> SkillMetadata:
+def parse_skill_frontmatter(
+    text: str, fallback_name: str, *, source: Path | str | None = None
+) -> SkillMetadata:
     """Parses YAML frontmatter (name, description, disable-model-invocation) from SKILL.md."""
+    fallback = SkillMetadata(name=fallback_name, description="")
+    loc = f" ({source})" if source is not None else ""
     lines = text.splitlines()
     if not lines or lines[0].rstrip() != "---":
-        return SkillMetadata(name=fallback_name, description="")
-
-    end_idx = None
-    for i in range(1, len(lines)):
-        # Require column-0 delimiter so indented '---' inside block scalars don't terminate frontmatter
-        if lines[i].rstrip() == "---" and not lines[i].startswith((" ", "\t")):
-            end_idx = i
-            break
-    if end_idx is None:
-        return SkillMetadata(name=fallback_name, description="")
-
-    fm_lines = lines[1:end_idx]
-    name = fallback_name
-    description = ""
-    disable_model_invocation = False
-
-    i = 0
-    while i < len(fm_lines):
-        line = fm_lines[i]
-        m = re.match(
-            r"^(name|description|disable-model-invocation|disable_model_invocation)\s*:\s*(.*)$",
-            line,
-        )
-        if m:
-            key, val = m.group(1), m.group(2).strip()
-            if re.match(r"^[|>][+-]?(?:\s+#.*)?$", val):
-                block_lines: list[str] = []
-                i += 1
-                while i < len(fm_lines) and (
-                    fm_lines[i].startswith(" ")
-                    or fm_lines[i].startswith("\t")
-                    or fm_lines[i].strip() == ""
-                ):
-                    block_lines.append(fm_lines[i].strip())
-                    i += 1
-                parsed_val = " ".join(b for b in block_lines if b).strip()
-            else:
-                parsed_val = _parse_inline_scalar(val)
-                i += 1
-
-            if key == "name" and parsed_val:
-                name = parsed_val
-            elif key == "description":
-                description = parsed_val
-            elif key in ("disable-model-invocation", "disable_model_invocation"):
-                disable_model_invocation = parsed_val.strip().lower() in ("true", "yes")
-            continue
-        i += 1
-
-    return SkillMetadata(
-        name=name.strip() or fallback_name,
-        description=description.strip(),
-        disable_model_invocation=disable_model_invocation,
+        return fallback
+    end = next(
+        (
+            i
+            for i in range(1, len(lines))
+            # Require column-0 delimiter so indented '---' inside block scalars don't terminate frontmatter
+            if lines[i].rstrip() == "---" and not lines[i].startswith((" ", "\t"))
+        ),
+        None,
     )
+    if end is None:
+        logger.warning("Unterminated YAML frontmatter for skill '%s'%s; using defaults.", fallback_name, loc)
+        return fallback
+    try:
+        data = yaml.safe_load("\n".join(lines[1:end]))
+    except (yaml.YAMLError, RecursionError) as exc:
+        logger.warning("Failed to parse YAML frontmatter for skill '%s'%s: %s", fallback_name, loc, exc)
+        return fallback
+    if not isinstance(data, dict):
+        if data is not None:
+            logger.warning("Invalid YAML frontmatter for skill '%s'%s: expected mapping, got %s.", fallback_name, loc, type(data).__name__)
+        return fallback
+
+    def _scalar(key: str) -> str:
+        val = data.get(key)
+        if val is None or (isinstance(val, (str, int, float)) and not isinstance(val, bool)):
+            return "" if val is None else str(val).strip()
+        logger.warning("Ignoring non-scalar '%s' (%s) in skill '%s'%s.", key, type(val).__name__, fallback_name, loc)
+        return ""
+
+    raw_flag = data.get("disable-model-invocation", data.get("disable_model_invocation"))
+    if raw_flag is not None and not isinstance(raw_flag, (bool, str)):
+        logger.warning("Ignoring non-boolean 'disable-model-invocation' (%s) in skill '%s'%s.", type(raw_flag).__name__, fallback_name, loc)
+    disabled = raw_flag if isinstance(raw_flag, bool) else isinstance(raw_flag, str) and raw_flag.strip().lower() in ("true", "yes")
+    return SkillMetadata(name=_scalar("name") or fallback_name, description=_scalar("description"), disable_model_invocation=disabled)
 
 
 def find_git_root(directory: Path, boundary: Path | None = None) -> Path | None:
@@ -285,7 +263,9 @@ def _scan_skill_dir(
         if raw is None:
             continue
         meta = parse_skill_frontmatter(
-            raw.decode("utf-8", errors="replace"), fallback_name=child.name
+            raw.decode("utf-8", errors="replace"),
+            fallback_name=child.name,
+            source=resolved_skill,
         )
         entries.append(
             SkillEntry(

@@ -1,5 +1,6 @@
 """Unit tests for delta-only project rules, skill catalog, symlink containment, and load_skill deduplication."""
 
+import logging
 from pathlib import Path
 
 from mcp_term.context import (
@@ -24,7 +25,21 @@ Hello world
     meta = parse_skill_frontmatter(text, fallback_name="dir-name")
     assert meta == SkillMetadata(
         name="my-skill",
+        description="Line one\n---\nLine two",
+        disable_model_invocation=False,
+    )
+
+    folded = "---\nname: folded\ndescription: >\n  Line one\n  ---\n  Line two\n---\n"
+    assert parse_skill_frontmatter(folded, fallback_name="dir-name") == SkillMetadata(
+        name="folded",
         description="Line one --- Line two",
+        disable_model_invocation=False,
+    )
+
+    escaped = '---\nname: quoted\ndescription: "Escaped \\"quotes\\" work"\n---\n'
+    assert parse_skill_frontmatter(escaped, fallback_name="dir-name") == SkillMetadata(
+        name="quoted",
+        description='Escaped "quotes" work',
         disable_model_invocation=False,
     )
 
@@ -39,6 +54,71 @@ Hello world
         fm = f"---\nname: s\ndescription: d\n{raw_flag}\n---\nbody\n"
         parsed = parse_skill_frontmatter(fm, fallback_name="fallback")
         assert parsed.disable_model_invocation is expected
+
+
+def test_parse_skill_frontmatter_errors_log_and_fallback_safely(tmp_path: Path, caplog):
+    with caplog.at_level(logging.WARNING, logger="mcp_term.context"):
+        # Invalid YAML syntax
+        bad = "---\nname: broken\ndescription: [unclosed\n---\nbody\n"
+        assert parse_skill_frontmatter(bad, fallback_name="bad-skill", source="bad/SKILL.md") == SkillMetadata(
+            name="bad-skill", description=""
+        )
+        # Unterminated frontmatter
+        unterminated = "---\nname: oops\ndescription: missing end\n"
+        assert parse_skill_frontmatter(unterminated, fallback_name="unterm") == SkillMetadata(
+            name="unterm", description=""
+        )
+        # Non-mapping YAML document
+        non_map = "---\n- item1\n- item2\n---\n"
+        assert parse_skill_frontmatter(non_map, fallback_name="list-fm") == SkillMetadata(
+            name="list-fm", description=""
+        )
+        # Wrong field types
+        bad_types = "---\nname: [a, b]\ndescription: {nested: true}\ndisable-model-invocation: 42\n---\n"
+        assert parse_skill_frontmatter(bad_types, fallback_name="bad-types") == SkillMetadata(
+            name="bad-types", description=""
+        )
+
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("Failed to parse YAML frontmatter for skill 'bad-skill' (bad/SKILL.md)" in m for m in msgs)
+    assert any("Unterminated YAML frontmatter for skill 'unterm'" in m for m in msgs)
+    assert any("expected mapping, got list" in m for m in msgs)
+    assert any("Ignoring non-scalar 'name'" in m for m in msgs)
+    assert any("Ignoring non-scalar 'description'" in m for m in msgs)
+    assert any("Ignoring non-boolean 'disable-model-invocation'" in m for m in msgs)
+
+    # Empty frontmatter and plain markdown without frontmatter should not log warnings
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="mcp_term.context"):
+        assert parse_skill_frontmatter("---\n---\nbody\n", fallback_name="empty") == SkillMetadata(
+            name="empty", description=""
+        )
+        assert parse_skill_frontmatter("# Plain Markdown\n", fallback_name="plain") == SkillMetadata(
+            name="plain", description=""
+        )
+    assert caplog.records == []
+
+    # Broken SKILL.md on disk does not crash skill catalog scan or load_skill
+    global_agents = tmp_path / "global_agents"
+    broken_skill = global_agents / "skills" / "broken-yaml"
+    broken_skill.mkdir(parents=True)
+    (broken_skill / "SKILL.md").write_text(
+        "---\nname: broken\ndescription: Use when: unquoted colon breaks YAML\n---\nFallback body.\n",
+        encoding="utf-8",
+    )
+    ch = ContextHarness(
+        global_agents_dir=global_agents,
+        extra_global_rule_files=[],
+        extra_global_skill_dirs=[],
+        gemini_dir=None,
+    )
+    with caplog.at_level(logging.WARNING, logger="mcp_term.context"):
+        delta = ch.get_delta_context(cwd=str(tmp_path), mode="unrestricted")
+    assert delta["available_skills"] == [{"name": "broken-yaml", "description": ""}]
+    assert any("broken-yaml" in r.getMessage() for r in caplog.records)
+    loaded = ch.load_skill("broken-yaml", cwd=str(tmp_path), mode="unrestricted")
+    assert loaded["status"] == "loaded"
+    assert "Fallback body." in loaded["content"]
 
 
 def test_delta_rules_and_skills_emitted_once_then_on_change_and_clear(tmp_path: Path):
