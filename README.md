@@ -11,7 +11,7 @@ A secure, remote-accessible **Model Context Protocol (MCP)** server running on *
 - **Atomic File & Patch Tools (`apply_patch`, `read_file`, `write_file`):** Unified patch application, line-numbered file/spillover reading, and atomic writes respecting active security mode boundaries (including `O_NOFOLLOW` sandbox confinement).
 - **Delta Project Context & Lazy Skills (`load_skill`):** Automatically injects `project_rules` and `available_skills` on change, omitting unchanged payloads on reattach, with on-demand SHA-256 deduplicated skill loading.
 - **Three Runtime Security Modes (Hot-Switched without restart):**
-  - **Mode 1 (`allowlist`):** Strict CST/AST-validated command chaining (`|`, `&&`, `||`, `;`) via `tree-sitter-bash` (default allowlist includes `ls`, `pwd`, `cat`, `head`, `tail`, `grep`, `rg`, `fd`, `git`, `cd`). Disallows command substitutions, expansions, subshells, explicit paths, and file redirections.
+  - **Mode 1 (`allowlist`):** Strict CST/AST-validated command chaining (`|`, `&&`, `||`, `;`) via `tree-sitter-bash` (default allowlist includes `ls`, `pwd`, `cat`, `head`, `tail`, `grep`, `rg`, `git`, `cd`). Disallows command substitutions, expansions, subshells, explicit paths, and file redirections.
   - **Mode 2 (`sandbox`):** Full Bubblewrap (`bwrap`) container isolation with optional outbound network access (`--share-net`), isolated `/workspace`, disposable `/tmp`, and host directories (`$HOME`, `~/.ssh`, `~/.config/mcp-term`) unmounted.
   - **Mode 3 (`unrestricted`):** Direct host execution with configurable `block_sudo` protection.
 - **Strict Single-User Authentication (OAuth 2.1 + Google OIDC):**

@@ -136,3 +136,15 @@ class TestPolicyBlockedCommands:
         allowed, err = validate_mode1_command("cd ../..", base_config, cwd=str(root_dir))
         assert allowed is False
         assert "escapes allowed roots" in err.lower()
+
+    def test_default_config_blocks_fd_exec_bypass(self):
+        default_cfg = Config()
+        assert default_cfg.mode == "allowlist"
+        assert "fd" not in default_cfg.allowlist.commands
+        for cmd in [
+            "fd . -x sh -c 'id'",
+            "fd . -X rm -rf /tmp/nonexistent",
+        ]:
+            allowed, err = validate_mode1_command(cmd, default_cfg)
+            assert allowed is False, f"Expected '{cmd}' to be blocked under default Config()"
+            assert err is not None and "not in the allowlist" in err.lower()

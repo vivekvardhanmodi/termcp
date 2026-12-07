@@ -200,7 +200,8 @@ def summarize_audit_records(records: list[dict[str, Any]]) -> dict[str, Any]:
             session_reset_count += 1
 
         output_str = str(r.get("output") or "")
-        if r.get("truncated") or r.get("spillover_id") or "[... truncated" in output_str:
+        has_spillover = bool(r.get("spillover_id")) and tool_name != "read_file"
+        if r.get("truncated") or has_spillover or "[... truncated" in output_str:
             truncation_count += 1
         if r.get("running"):
             yield_count += 1

@@ -314,11 +314,17 @@ def test_cleanup_orphaned_spillover_dirs(tmp_path: Path, monkeypatch):
     (spill_root / "ws_deadbeef").mkdir(parents=True)
     (spill_root / "ws_deadbeef" / "out_1.txt").write_text("orphan", encoding="utf-8")
     (spill_root / "keep_other").mkdir(parents=True)
+    outside_dir = tmp_path / "outside_target"
+    outside_dir.mkdir(parents=True)
+    (outside_dir / "keep.txt").write_text("safe", encoding="utf-8")
+    (spill_root / "ws_symlink").symlink_to(outside_dir, target_is_directory=True)
 
     removed = cleanup_orphaned_spillover_dirs()
     assert removed == 1
     assert not (spill_root / "ws_deadbeef").exists()
     assert (spill_root / "keep_other").is_dir()
+    assert (spill_root / "ws_symlink").is_symlink()
+    assert (outside_dir / "keep.txt").read_text(encoding="utf-8") == "safe"
 
 
 def test_audit_extended_fields_and_summary_cli(tmp_path: Path, monkeypatch):
@@ -436,3 +442,47 @@ def test_audit_extended_fields_and_summary_cli(tmp_path: Path, monkeypatch):
     res_empty = runner.invoke(app, ["audit", "--summary"])
     assert res_empty.exit_code == 0, res_empty.output
     assert "No matching records" in res_empty.output
+
+
+def test_audit_summary_does_not_double_count_spillover_reads():
+    records = [
+        {
+            "tool": "exec_command",
+            "command": "cat big.log",
+            "allowed": True,
+            "truncated": True,
+            "spillover_id": "out_1234abcd",
+            "output": "[... truncated ...]",
+            "duration_ms": 12.0,
+        },
+        {
+            "tool": "read_file",
+            "command": "<read_file:out_1234abcd>",
+            "allowed": True,
+            "truncated": False,
+            "spillover_id": "out_1234abcd",
+            "output": "lines=1-20/200",
+            "duration_ms": 3.0,
+        },
+        {
+            "command": "<read_file:out_1234abcd>",
+            "allowed": True,
+            "truncated": False,
+            "spillover_id": "out_1234abcd",
+            "output": "lines=1-10/200",
+            "duration_ms": 2.0,
+        },
+        {
+            "tool": "read_file",
+            "command": "<read_file:out_1234abcd>",
+            "allowed": True,
+            "truncated": True,
+            "spillover_id": "out_1234abcd",
+            "output": "lines=21-50/200",
+            "duration_ms": 4.0,
+        },
+    ]
+    summary = summarize_audit_records(records)
+    # 1 from exec_command + 1 from the read_file call that was itself truncated;
+    # the non-truncated spillover read (truncated=False) must NOT increment truncations.
+    assert summary["truncations"] == 2

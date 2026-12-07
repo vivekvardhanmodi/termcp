@@ -487,6 +487,8 @@ async def test_concurrent_kill_session_while_exec_reading_no_fd_race(shell_manag
     exec_res = await read_task
     assert exec_res.running is False
     assert exec_res.session_reset is True
+    assert exec_res.session_id == new_prim_id
+    assert exec_res.exit_code is not None
 
     # New primary PTY must work cleanly without cross-talk
     r_after = await shell_manager.exec_command("echo CLEAN_AFTER_KILL")
@@ -513,6 +515,154 @@ def test_output_accumulator_sets_spillover_truncated_flag(tmp_path):
     assert res.spillover_truncated is True
     assert res.spillover_id is not None
     assert (spill_dir / f"{res.spillover_id}.txt").stat().st_size == 512
+
+
+@pytest.mark.asyncio
+async def test_kill_secondary_session_does_not_mark_session_reset(shell_manager: StatefulShellManager):
+    """Killing a secondary session during exec_command or write_stdin must not report session_reset=True."""
+    prim = await shell_manager.exec_command("sleep 20", yield_time_ms=150)
+    assert prim.running is True
+    prim_id = prim.session_id
+
+    orig_wait = shell_manager._write_and_read_until_done
+
+    # 1. Kill secondary deterministically while exec_command is awaiting _write_and_read_until_done
+    sec_entered = asyncio.Event()
+
+    async def _hook_sec_exec(session, *args, **kwargs):
+        if session.session_id != prim_id:
+            sec_entered.set()
+        return await orig_wait(session, *args, **kwargs)
+
+    shell_manager._write_and_read_until_done = _hook_sec_exec  # type: ignore[method-assign]
+    sec_task = asyncio.create_task(
+        shell_manager.exec_command(
+            "python3 -c 'import time\nfor i in range(50):\n print(f\"SEC_{i}\", flush=True)\n time.sleep(0.03)'",
+            yield_time_ms=5000,
+        )
+    )
+    await asyncio.wait_for(sec_entered.wait(), timeout=5.0)
+    sec_ids = [sid for sid in shell_manager.sessions if sid != prim_id]
+    assert len(sec_ids) == 1
+    sec_id = sec_ids[0]
+
+    kill_sec = await shell_manager.kill_session(sec_id, sig="SIGKILL")
+    assert kill_sec["was_primary"] is False
+    sec_res = await sec_task
+    assert sec_res.running is False
+    assert sec_res.session_reset is False
+    assert sec_res.session_id == sec_id
+    assert shell_manager.primary_session is not None
+    assert shell_manager.primary_session.session_id == prim_id
+
+    # 2. Kill another secondary deterministically while write_stdin is actively polling
+    shell_manager._write_and_read_until_done = orig_wait  # type: ignore[method-assign]
+    sec2 = await shell_manager.exec_command("sleep 20", yield_time_ms=150)
+    assert sec2.running is True
+    sec2_id = sec2.session_id
+    assert sec2_id != prim_id
+
+    poll_entered = asyncio.Event()
+
+    async def _hook_sec2_poll(session, *args, **kwargs):
+        if session.session_id == sec2_id:
+            poll_entered.set()
+        return await orig_wait(session, *args, **kwargs)
+
+    shell_manager._write_and_read_until_done = _hook_sec2_poll  # type: ignore[method-assign]
+    poll_task = asyncio.create_task(
+        shell_manager.write_stdin(sec2_id, chars="", yield_time_ms=5000)
+    )
+    await asyncio.wait_for(poll_entered.wait(), timeout=5.0)
+    await shell_manager.kill_session(sec2_id, sig="SIGKILL")
+    poll_res = await poll_task
+    assert poll_res.running is False
+    assert poll_res.session_reset is False
+    assert poll_res.session_id == sec2_id
+    assert shell_manager.primary_session.session_id == prim_id
+
+    shell_manager._write_and_read_until_done = orig_wait  # type: ignore[method-assign]
+    await shell_manager.kill_session(prim_id, sig="SIGKILL")
+
+
+@pytest.mark.asyncio
+async def test_write_stdin_ctrl_c_race_with_kill_session(shell_manager: StatefulShellManager):
+    """If kill_session kills primary during Ctrl+C recovery probe, write_stdin returns session_reset=True."""
+    prim = await shell_manager.exec_command("sleep 20", yield_time_ms=150)
+    assert prim.running is True
+    prim_id = prim.session_id
+
+    orig_probe = shell_manager._probe_shell_alive
+    probe_entered = asyncio.Event()
+    probe_release = asyncio.Event()
+
+    async def _hooked_probe(session, *args, **kwargs):
+        probe_entered.set()
+        await probe_release.wait()
+        return await orig_probe(session, *args, **kwargs)
+
+    shell_manager._probe_shell_alive = _hooked_probe  # type: ignore[method-assign]
+    ctrl_c_task = asyncio.create_task(
+        shell_manager.write_stdin(prim_id, chars="\x03", yield_time_ms=100)
+    )
+    await asyncio.wait_for(probe_entered.wait(), timeout=5.0)
+    kill_res = await shell_manager.kill_session(prim_id, sig="SIGKILL")
+    assert kill_res["was_primary"] is True
+    new_prim_id = kill_res["respawned_session_id"]
+    probe_release.set()
+
+    ws_res = await ctrl_c_task
+    assert ws_res.running is False
+    assert ws_res.session_reset is True
+    assert ws_res.session_id == new_prim_id
+
+
+@pytest.mark.asyncio
+async def test_exec_command_raises_when_closed_concurrently(shell_manager: StatefulShellManager):
+    """If close() terminates an active session while exec_command is reading, exec_command raises RuntimeError."""
+    orig_wait = shell_manager._write_and_read_until_done
+    wait_entered = asyncio.Event()
+
+    async def _hook_wait(session, *args, **kwargs):
+        wait_entered.set()
+        return await orig_wait(session, *args, **kwargs)
+
+    shell_manager._write_and_read_until_done = _hook_wait  # type: ignore[method-assign]
+    exec_task = asyncio.create_task(
+        shell_manager.exec_command("sleep 20", yield_time_ms=5000)
+    )
+    await asyncio.wait_for(wait_entered.wait(), timeout=5.0)
+    shell_manager.close()
+
+    with pytest.raises(RuntimeError, match="closed"):
+        await exec_task
+
+
+@pytest.mark.asyncio
+async def test_kill_session_respects_close_during_respawn(shell_manager: StatefulShellManager):
+    """kill_session must abort and clean up if shell_manager.close() runs while respawning primary."""
+    prim = await shell_manager.exec_command("sleep 20", yield_time_ms=150)
+    assert prim.running is True
+    prim_id = prim.session_id
+
+    orig_create = shell_manager._create_pty_session
+    created_sessions = []
+
+    def _create_then_close(config, *, is_primary: bool, start_cwd: str | None = None):
+        sess = orig_create(config, is_primary=is_primary, start_cwd=start_cwd)
+        created_sessions.append(sess)
+        # Simulate WorkspaceManager.close_all() calling close() on the event loop right as executor finishes
+        shell_manager._closed = True
+        return sess
+
+    shell_manager._create_pty_session = _create_then_close  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="closed"):
+        await shell_manager.kill_session(prim_id, sig="SIGKILL")
+
+    assert shell_manager.primary_session is None
+    assert len(created_sessions) == 1
+    assert created_sessions[0].closed is True
+    assert created_sessions[0].session_id not in shell_manager.sessions
 
 
 
