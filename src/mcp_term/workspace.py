@@ -849,14 +849,12 @@ class WorkspaceManager:
 def cleanup_orphaned_spillover_dirs(data_dir: Path | None = None) -> int:
     """Removes orphaned ws_* spillover directories left behind by prior server crashes."""
     spillover_root = (data_dir or get_data_dir()) / "spillover"
-    if not spillover_root.is_dir():
+    if spillover_root.is_symlink() or not spillover_root.is_dir():
         return 0
     removed = 0
     for entry in list(spillover_root.iterdir()):
-        if entry.is_dir() and entry.name.startswith("ws_"):
-            try:
-                shutil.rmtree(entry, ignore_errors=True)
+        if not entry.is_symlink() and entry.is_dir() and entry.name.startswith("ws_"):
+            shutil.rmtree(entry, ignore_errors=True)
+            if not entry.exists():
                 removed += 1
-            except OSError:
-                pass
     return removed

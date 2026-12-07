@@ -1869,7 +1869,7 @@ async def test_kill_session_spillover_pty_false_raw_pty_and_skipped_items_e2e(
         assert "read_image" not in tool_map
         assert "search_code" not in tool_map
         assert "find_files" not in tool_map
-        assert "fd" in Config().allowlist.commands
+        assert "fd" not in Config().allowlist.commands
         cw_props = set(tool_map["create_workspace"].parameters.get("properties", {}).keys())
         assert not (cw_props & {"preload_skills", "skill_catalog", "skills_mode", "preload"})
 

@@ -958,14 +958,18 @@ class StatefulShellManager:
         self.spawned_state = session.spawned_state
         return session
 
-    async def _respawn_primary(self, config: Config) -> PtySession:
-        """Terminates all active sessions on the event loop before spawning a fresh primary PTY."""
+    async def _spawn_new_primary(
+        self, config: Config, *, start_cwd: str | None = None
+    ) -> PtySession:
+        """Spawns and commits a new primary PTY in executor, aborting if closed."""
         if self._closed:
             raise RuntimeError("Workspace shell has been closed.")
         loop = asyncio.get_running_loop()
-        self._terminate_all_sessions()
         session = await loop.run_in_executor(
-            None, lambda: self._create_pty_session(config, is_primary=True)
+            None,
+            lambda: self._create_pty_session(
+                config, is_primary=True, start_cwd=start_cwd
+            ),
         )
         if self._closed:
             session.terminate()
@@ -976,6 +980,13 @@ class StatefulShellManager:
         self.session_id = session.session_id
         self.spawned_state = session.spawned_state
         return session
+
+    async def _respawn_primary(self, config: Config) -> PtySession:
+        """Terminates all active sessions on the event loop before spawning a fresh primary PTY."""
+        if self._closed:
+            raise RuntimeError("Workspace shell has been closed.")
+        self._terminate_all_sessions()
+        return await self._spawn_new_primary(config)
 
     def _prune_finished_secondary_sessions(self) -> None:
         for sid, sess in list(self.sessions.items()):
@@ -1317,20 +1328,13 @@ class StatefulShellManager:
 
             await loop.run_in_executor(None, _kill_proc_only)
             session.close_fd_now()
+            if self._closed:
+                raise RuntimeError("Workspace shell has been closed.")
 
             respawned_session_id: str | None = None
             if was_primary:
                 config = self._get_effective_config()
-                new_primary = await loop.run_in_executor(
-                    None,
-                    lambda: self._create_pty_session(
-                        config, is_primary=True, start_cwd=self.cwd
-                    ),
-                )
-                self.primary_session = new_primary
-                self.session_id = new_primary.session_id
-                self.cwd = new_primary.cwd
-                self.spawned_state = new_primary.spawned_state
+                new_primary = await self._spawn_new_primary(config, start_cwd=self.cwd)
                 respawned_session_id = new_primary.session_id
 
             return {
@@ -1340,6 +1344,36 @@ class StatefulShellManager:
                 "respawned_session_id": respawned_session_id,
                 "cwd": self.cwd,
             }
+
+    def _killed_session_result(
+        self,
+        session: PtySession,
+        processed: _ProcessedOutput,
+        *,
+        session_reset: bool = False,
+    ) -> ExecutionResult:
+        """Builds an ExecutionResult when an active session was closed via kill_session.
+
+        Must be called with self.lock held so self._closed, self.session_id, self.cwd,
+        and session.proc reaping are serialized with kill_session and close().
+        """
+        if self._closed:
+            raise RuntimeError("Workspace shell has been closed.")
+        return ExecutionResult(
+            exit_code=session.proc.poll(),
+            cwd=self.cwd if session.is_primary else session.cwd,
+            output=processed.output,
+            timed_out=False,
+            session_reset=True if session.is_primary else session_reset,
+            session_id=self.session_id if session.is_primary else session.session_id,
+            running=False,
+            total_bytes=processed.total_bytes,
+            shown_bytes=processed.shown_bytes,
+            total_lines=processed.total_lines,
+            truncated=processed.truncated,
+            spillover_id=processed.spillover_id,
+            spillover_truncated=processed.spillover_truncated,
+        )
 
     async def _exec_subprocess(
         self,
@@ -1687,21 +1721,10 @@ class StatefulShellManager:
 
             # Handle session killed surgically via kill_session while running
             if session.closed:
-                return ExecutionResult(
-                    exit_code=session.proc.poll(),
-                    cwd=session.cwd,
-                    output=processed.output,
-                    timed_out=False,
-                    session_reset=True if self.primary_session is not session else session_reset,
-                    session_id=session.session_id,
-                    running=False,
-                    total_bytes=processed.total_bytes,
-                    shown_bytes=processed.shown_bytes,
-                    total_lines=processed.total_lines,
-                    truncated=processed.truncated,
-                    spillover_id=processed.spillover_id,
-                    spillover_truncated=processed.spillover_truncated,
-                )
+                async with self.lock:
+                    return self._killed_session_result(
+                        session, processed, session_reset=session_reset
+                    )
 
             # Handle dead PTY (e.g. `exit 1` or `set -e` killed bash)
             if session.proc.poll() is not None:
@@ -1889,21 +1912,8 @@ class StatefulShellManager:
                 )
 
             if session.closed:
-                return ExecutionResult(
-                    exit_code=session.proc.poll(),
-                    cwd=session.cwd,
-                    output=processed.output,
-                    timed_out=False,
-                    session_reset=True if self.primary_session is not session else False,
-                    session_id=session.session_id,
-                    running=False,
-                    total_bytes=processed.total_bytes,
-                    shown_bytes=processed.shown_bytes,
-                    total_lines=processed.total_lines,
-                    truncated=processed.truncated,
-                    spillover_id=processed.spillover_id,
-                    spillover_truncated=processed.spillover_truncated,
-                )
+                async with self.lock:
+                    return self._killed_session_result(session, processed)
 
             # Critical Mode 1 guard: if Ctrl+C (\x03) aborted the sentinel list and returned bash
             # to an idle prompt, detect it immediately and mark running=False (or respawn if wedged)
@@ -1916,6 +1926,8 @@ class StatefulShellManager:
                     session.pending_token = None
                     session.pending_pattern = None
                     session.carry_buf.clear()
+                    if session.closed:
+                        return self._killed_session_result(session, processed)
                     if recovered:
                         if self.primary_session is not session:
                             session.terminate()

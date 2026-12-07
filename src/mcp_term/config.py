@@ -70,7 +70,6 @@ class AllowlistConfig(BaseModel):
             "tail",
             "grep",
             "rg",
-            "fd",
             "git",
             "cd",
         ]
