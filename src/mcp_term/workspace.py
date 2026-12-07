@@ -8,8 +8,9 @@ import logging
 import os
 from pathlib import Path
 import secrets
+import shutil
 import time
-from typing import Callable, Iterator
+from typing import Any, Callable, Iterator
 
 from mcp_term.config import (
     Config,
@@ -26,7 +27,7 @@ from mcp_term.shell import StatefulShellManager
 logger = logging.getLogger("mcp_term.workspace")
 
 DEFAULT_IDLE_TTL_SECONDS: float = 3600.0  # 60 minutes
-MAX_WORKSPACES: int = 16
+MAX_WORKSPACES: int = 64
 
 
 class WorkspaceError(Exception):
@@ -43,6 +44,10 @@ class CrossWorkspaceError(WorkspaceError):
 
 class WorkspaceCapacityError(WorkspaceError):
     """Raised when all workspace slots are busy in-flight and none can be evicted."""
+
+
+class WorkspaceKeyConflictError(WorkspaceError):
+    """Raised when create_workspace attempts to reuse a key already bound to a different path."""
 
 
 def _is_within(path: Path, root: Path) -> bool:
@@ -274,7 +279,21 @@ class Workspace:
     shell_manager: StatefulShellManager
     context_harness: ContextHarness
     last_used: float
+    key: str | None = None
+    spillover_dir: Path | None = None
     in_flight: int = 0
+    closing: bool = False
+
+    def ensure_spillover_dir(self) -> Path:
+        """Creates and returns this workspace's private spillover directory (0700)."""
+        if self.spillover_dir is None:
+            self.spillover_dir = get_data_dir() / "spillover" / self.workspace_id
+        self.spillover_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(self.spillover_dir, 0o700)
+        except OSError:
+            pass
+        return self.spillover_dir
 
     def has_running_sessions(self) -> bool:
         return self.shell_manager.has_running_sessions()
@@ -286,13 +305,20 @@ class Workspace:
             logger.exception(
                 "Error closing shell_manager for workspace %s", self.workspace_id
             )
+        if self.spillover_dir is not None:
+            try:
+                shutil.rmtree(self.spillover_dir, ignore_errors=True)
+            except Exception:
+                logger.exception(
+                    "Error cleaning spillover_dir for workspace %s", self.workspace_id
+                )
 
 
 class WorkspaceManager:
     """Manages isolated (StatefulShellManager, ContextHarness) pairs keyed by workspace_id.
 
     Supports:
-    - Explicit workspace creation via create_workspace(initial_cwd) (no default workspace).
+    - Explicit workspace creation and optional key/path re-attachment via create_workspace().
     - Fail-safe rejection of missing, unknown, expired, or empty workspace_id values.
     - Cross-workspace PTY write blocking for write_stdin.
     - In-flight call protection against premature TTL reaping or cap eviction.
@@ -304,16 +330,42 @@ class WorkspaceManager:
         config_manager: ConfigManager,
         *,
         default_context_harness: ContextHarness | None = None,
-        idle_ttl_seconds: float = DEFAULT_IDLE_TTL_SECONDS,
-        max_workspaces: int = MAX_WORKSPACES,
+        idle_ttl_seconds: float | None = None,
+        max_workspaces: int | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._config_manager = config_manager
         self._context_template = default_context_harness
-        self.idle_ttl_seconds = idle_ttl_seconds
-        self.max_workspaces = max(1, max_workspaces)
+        self._idle_ttl_override: float | None = (
+            float(idle_ttl_seconds) if idle_ttl_seconds is not None else None
+        )
+        self._max_workspaces_override: int | None = (
+            max(1, int(max_workspaces)) if max_workspaces is not None else None
+        )
         self._clock = clock
         self._workspaces: dict[str, Workspace] = {}
+
+    @property
+    def idle_ttl_seconds(self) -> float:
+        if self._idle_ttl_override is not None:
+            return self._idle_ttl_override
+        cfg, _ = self._config_manager.get_config()
+        return max(0.0, float(cfg.workspace.idle_ttl_seconds))
+
+    @idle_ttl_seconds.setter
+    def idle_ttl_seconds(self, value: float) -> None:
+        self._idle_ttl_override = float(value)
+
+    @property
+    def max_workspaces(self) -> int:
+        if self._max_workspaces_override is not None:
+            return self._max_workspaces_override
+        cfg, _ = self._config_manager.get_config()
+        return max(1, int(cfg.workspace.max_workspaces))
+
+    @max_workspaces.setter
+    def max_workspaces(self, value: int) -> None:
+        self._max_workspaces_override = max(1, int(value))
 
     def _generate_id(self) -> str:
         while True:
@@ -335,12 +387,13 @@ class WorkspaceManager:
     def reap_expired(self) -> list[str]:
         """Evicts and closes idle workspaces that have exceeded idle_ttl_seconds."""
         now = self._clock()
+        ttl = self.idle_ttl_seconds
         expired_ids = [
             wid
             for wid, ws in self._workspaces.items()
             if ws.in_flight == 0
             and not ws.has_running_sessions()
-            and (now - ws.last_used) > self.idle_ttl_seconds
+            and (now - ws.last_used) > ttl
         ]
         for wid in expired_ids:
             logger.info("Reaping expired workspace %s", wid)
@@ -348,46 +401,127 @@ class WorkspaceManager:
         return expired_ids
 
     def _evict_if_full(self) -> None:
-        if len(self._workspaces) < self.max_workspaces:
+        cap = self.max_workspaces
+        if len(self._workspaces) < cap:
             return
         self.reap_expired()
-        while len(self._workspaces) >= self.max_workspaces:
+        while len(self._workspaces) >= cap:
             non_inflight = [
                 ws for ws in self._workspaces.values() if ws.in_flight == 0
             ]
             if not non_inflight:
                 raise WorkspaceCapacityError(
-                    f"Maximum workspaces ({self.max_workspaces}) reached and all are currently busy."
+                    f"Maximum workspaces ({cap}) reached and all are currently busy."
                 )
             idle_candidates = [
                 ws for ws in non_inflight if not ws.has_running_sessions()
             ]
             pool = idle_candidates or non_inflight
-            victim = min(pool, key=lambda ws: ws.last_used)
+            victim = min(pool, key=lambda ws: (not ws.closing, ws.last_used))
             logger.info(
                 "Evicting oldest workspace %s (cap=%d)",
                 victim.workspace_id,
-                self.max_workspaces,
+                cap,
             )
             self._remove_workspace(victim.workspace_id)
 
-    def create_workspace(self, initial_cwd: str) -> Workspace:
-        """Creates and registers a new isolated workspace anchored at initial_cwd."""
+    def _find_reattach_candidate(
+        self,
+        initial_cwd: str,
+        cleaned_key: str | None,
+        reuse_existing: bool,
+    ) -> Workspace | None:
+        if cleaned_key is not None:
+            for ws in self._workspaces.values():
+                if not ws.closing and ws.key == cleaned_key:
+                    if ws.root_path != initial_cwd:
+                        raise WorkspaceKeyConflictError(
+                            f"Workspace key '{cleaned_key}' is already bound to '{ws.root_path}' "
+                            f"and cannot be reused for '{initial_cwd}'."
+                        )
+                    return ws
+
+        if not reuse_existing:
+            return None
+
+        if cleaned_key is not None:
+            candidates = [
+                ws
+                for ws in self._workspaces.values()
+                if not ws.closing and ws.root_path == initial_cwd and ws.key is None
+            ]
+            if not candidates:
+                return None
+            chosen = max(candidates, key=lambda ws: ws.last_used)
+            chosen.key = cleaned_key
+            return chosen
+
+        candidates = [
+            ws
+            for ws in self._workspaces.values()
+            if not ws.closing and ws.root_path == initial_cwd
+        ]
+        if not candidates:
+            return None
+        return max(candidates, key=lambda ws: (ws.key is None, ws.last_used))
+
+    def create_workspace(
+        self,
+        initial_cwd: str,
+        key: str | None = None,
+        reuse_existing: bool = False,
+    ) -> tuple[Workspace, bool]:
+        """Creates or re-attaches an isolated workspace anchored at initial_cwd.
+
+        Returns (workspace, reattached) where reattached is True when an existing
+        active workspace matched by `key` or `reuse_existing=True` (same root_path).
+        """
         self.reap_expired()
+        cleaned_key = key.strip() if isinstance(key, str) and key.strip() else None
+
+        existing = self._find_reattach_candidate(
+            initial_cwd=initial_cwd,
+            cleaned_key=cleaned_key,
+            reuse_existing=reuse_existing,
+        )
+        if existing is not None:
+            existing.last_used = self._clock()
+            return existing, True
+
         self._evict_if_full()
         ws_id = self._generate_id()
+        spillover_dir = get_data_dir() / "spillover" / ws_id
+
         ws = Workspace(
             workspace_id=ws_id,
             root_path=initial_cwd,
             shell_manager=StatefulShellManager(
                 config_manager=self._config_manager,
                 initial_cwd=initial_cwd,
+                spillover_dir=spillover_dir,
             ),
             context_harness=self._clone_context_harness(),
             last_used=self._clock(),
+            key=cleaned_key,
+            spillover_dir=spillover_dir,
         )
+        ws.ensure_spillover_dir()
         self._workspaces[ws_id] = ws
-        return ws
+        return ws, False
+
+    def close_workspace(self, workspace_id: str) -> bool:
+        """Closes and removes an active workspace (draining if in-flight). Returns True if active."""
+        cleaned_id = workspace_id.strip() if isinstance(workspace_id, str) else ""
+        if not cleaned_id:
+            return False
+        ws = self._workspaces.get(cleaned_id)
+        if ws is None or ws.closing:
+            return False
+        ws.closing = True
+        ws.key = None
+        if ws.in_flight == 0:
+            self._remove_workspace(cleaned_id)
+        return True
 
     def _get_explicit_workspace(self, workspace_id: str) -> Workspace:
         cleaned_id = workspace_id.strip() if isinstance(workspace_id, str) else ""
@@ -396,7 +530,7 @@ class WorkspaceManager:
                 "Invalid empty workspace_id. Call create_workspace(path=...) first to create a workspace."
             )
         ws = self._workspaces.get(cleaned_id)
-        if ws is None:
+        if ws is None or ws.closing:
             raise WorkspaceNotFoundError(
                 f"Unknown or expired workspace_id '{cleaned_id}'. "
                 "Call create_workspace(path=...) to create a new workspace."
@@ -406,7 +540,7 @@ class WorkspaceManager:
     def find_workspace_by_pty_session(self, session_id: str) -> Workspace | None:
         """Finds the active workspace that currently owns a PTY session_id."""
         for ws in self._workspaces.values():
-            if ws.shell_manager.has_session(session_id):
+            if not ws.closing and ws.shell_manager.has_session(session_id):
                 return ws
         return None
 
@@ -430,15 +564,22 @@ class WorkspaceManager:
         return ws
 
     @contextmanager
-    def use_workspace(self, workspace_id: str) -> Iterator[Workspace]:
-        """Resolves workspace_id and guards it as in-flight for the duration of a tool call."""
-        ws = self.resolve(workspace_id)
+    def _guard_in_flight(self, ws: Workspace) -> Iterator[Workspace]:
         ws.in_flight += 1
         try:
             yield ws
         finally:
             ws.in_flight = max(0, ws.in_flight - 1)
             ws.last_used = self._clock()
+            if ws.closing and ws.in_flight == 0:
+                self._remove_workspace(ws.workspace_id)
+
+    @contextmanager
+    def use_workspace(self, workspace_id: str) -> Iterator[Workspace]:
+        """Resolves workspace_id and guards it as in-flight for the duration of a tool call."""
+        ws = self.resolve(workspace_id)
+        with self._guard_in_flight(ws):
+            yield ws
 
     @contextmanager
     def use_workspace_for_stdin(
@@ -446,18 +587,30 @@ class WorkspaceManager:
     ) -> Iterator[Workspace]:
         """Resolves workspace_id for write_stdin and guards it as in-flight for the duration."""
         ws = self.resolve_for_stdin(session_id, workspace_id)
-        ws.in_flight += 1
-        try:
+        with self._guard_in_flight(ws):
             yield ws
-        finally:
-            ws.in_flight = max(0, ws.in_flight - 1)
-            ws.last_used = self._clock()
 
     @property
     def workspace_ids(self) -> list[str]:
-        return list(self._workspaces.keys())
+        return [wid for wid, ws in self._workspaces.items() if not ws.closing]
 
     def close_all(self) -> None:
         """Closes all managed workspaces."""
         for wid in list(self._workspaces.keys()):
             self._remove_workspace(wid)
+
+
+def cleanup_orphaned_spillover_dirs(data_dir: Path | None = None) -> int:
+    """Removes orphaned ws_* spillover directories left behind by prior server crashes."""
+    spillover_root = (data_dir or get_data_dir()) / "spillover"
+    if not spillover_root.is_dir():
+        return 0
+    removed = 0
+    for entry in list(spillover_root.iterdir()):
+        if entry.is_dir() and entry.name.startswith("ws_"):
+            try:
+                shutil.rmtree(entry, ignore_errors=True)
+                removed += 1
+            except OSError:
+                pass
+    return removed

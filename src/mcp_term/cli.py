@@ -18,7 +18,7 @@ from rich.table import Table
 from rich.text import Text
 import typer
 
-from mcp_term.audit import get_audit_path, read_audit_records
+from mcp_term.audit import get_audit_path, read_audit_records, summarize_audit_records
 from mcp_term.config import (
     DEFAULT_CONFIG_DIR,
     DEFAULT_DATA_DIR,
@@ -345,17 +345,78 @@ def status() -> None:
         console.print("[dim]No audit records found.[/dim]")
 
 
+def _render_audit_summary(records: list[dict[str, Any]]) -> None:
+    """Renders aggregated telemetry metrics and per-tool counts from audit records."""
+    stats = summarize_audit_records(records)
+    p50 = f"{stats['p50_duration_ms']} ms" if stats["p50_duration_ms"] is not None else "-"
+    p95 = f"{stats['p95_duration_ms']} ms" if stats["p95_duration_ms"] is not None else "-"
+
+    summary_table = Table(title="mcp-term Audit Telemetry Summary")
+    summary_table.add_column("Metric", style="cyan")
+    summary_table.add_column("Value", style="green")
+
+    summary_table.add_row("Total Records", str(stats["total_records"]))
+    summary_table.add_row("Allowed", str(stats["allowed"]))
+    summary_table.add_row("Blocked", str(stats["blocked"]))
+    summary_table.add_row("Errors", str(stats["errors"]))
+    summary_table.add_row("Non-zero Exits", str(stats["nonzero_exits"]))
+    summary_table.add_row("Timeouts", str(stats["timed_out"]))
+    summary_table.add_row("Drops / Resets", str(stats["drops_resets"]))
+    summary_table.add_row("Truncations", str(stats["truncations"]))
+    summary_table.add_row("Yields (Running)", str(stats["yields"]))
+    summary_table.add_row("Duration p50", p50)
+    summary_table.add_row("Duration p95", p95)
+    console.print(summary_table)
+
+    tool_counts: dict[str, int] = stats["tool_counts"]
+    if tool_counts:
+        tool_table = Table(title="Tool / Call Counts")
+        tool_table.add_column("Tool", style="magenta")
+        tool_table.add_column("Count", style="yellow")
+        for tool_name, count in tool_counts.items():
+            tool_table.add_row(tool_name, str(count))
+        console.print(tool_table)
+
+    command_counts: dict[str, int] = stats["command_counts"]
+    if command_counts:
+        cmd_table = Table(title="Top Commands (Top 10)")
+        cmd_table.add_column("Command", style="white")
+        cmd_table.add_column("Count", style="yellow")
+        for cmd, count in list(command_counts.items())[:10]:
+            cmd_table.add_row(cmd[:60], str(count))
+        console.print(cmd_table)
+
+
 @app.command()
 def audit(
-    tail: int = typer.Option(20, help="Number of recent records to display"),
+    tail: int | None = typer.Option(
+        None,
+        help="Number of recent records to display (defaults to 20, or all records when --summary is set)",
+    ),
     show_output: bool = typer.Option(False, "--output", "-o", help="Show full stdout/stderr output for each command"),
     session: str | None = typer.Option(None, "--session", "-s", help="Filter by specific session ID"),
+    summary: bool = typer.Option(False, "--summary", help="Aggregate tool/command counts, errors, resets, truncations, yields, and p50/p95 durations"),
 ) -> None:
-    """Pretty-prints recent JSONL audit records with session separation and execution metrics."""
-    records = read_audit_records(tail=tail * 2 if session else tail)
+    """Pretty-prints recent JSONL audit records or aggregated execution telemetry."""
+    if summary:
+        records = read_audit_records(tail=None if (session or tail is None) else tail)
+        if session:
+            records = [r for r in records if str(r.get("session_id", "")).startswith(session)]
+            if tail is not None:
+                records = records[-tail:] if tail > 0 else []
+        if not records:
+            console.print(f"[dim]No matching records found in {get_audit_path()}[/dim]")
+            return
+        _render_audit_summary(records)
+        return
+
+    effective_tail = 20 if tail is None else tail
     if session:
-        records = [r for r in records if r.get("session_id", "").startswith(session)]
-        records = records[-tail:]
+        records = read_audit_records(tail=None)
+        records = [r for r in records if str(r.get("session_id", "")).startswith(session)]
+        records = records[-effective_tail:] if effective_tail > 0 else []
+    else:
+        records = read_audit_records(tail=effective_tail)
 
     if not records:
         console.print(f"[dim]No matching records found in {get_audit_path()}[/dim]")
@@ -377,6 +438,12 @@ def audit(
         note = r.get("error") or ""
         if r.get("timed_out"):
             note += " (timed out)"
+        if r.get("session_reset"):
+            note += " (reset)"
+        if r.get("truncated"):
+            note += " (truncated)"
+        if r.get("running"):
+            note += " (yielded)"
         dur = f"{r.get('duration_ms')}ms" if r.get("duration_ms") is not None else "-"
         table.add_row(
             r.get("timestamp", "")[:19],
@@ -387,7 +454,7 @@ def audit(
             str(r.get("exit_code", "-")),
             dur,
             str(r.get("cwd", "")),
-            note[:30],
+            note.strip()[:30],
         )
     console.print(table)
 
