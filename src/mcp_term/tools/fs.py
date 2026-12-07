@@ -120,7 +120,9 @@ def register_fs_tools(mcp: FastMCP, ctx: ToolContext) -> None:
         name="read_image",
         description=(
             "Reads a raster image file (PNG, JPEG, GIF, or WebP) and returns it as MCP ImageContent. "
-            "Respects sandbox, allowlist, and protected dirs."
+            "Respects sandbox, allowlist, and protected dirs. "
+            "If you are Gemini, Google strips out ImageContent from MCP tool responses — "
+            "set ephemeral_url=True and curl the returned one-time URL in your VM to view the image."
         ),
         annotations={
             "title": "Read Image",
@@ -143,6 +145,17 @@ def register_fs_tools(mcp: FastMCP, ctx: ToolContext) -> None:
                 description="File path (absolute or relative to workspace cwd).",
             ),
         ],
+        ephemeral_url: Annotated[
+            bool,
+            Field(
+                default=False,
+                description=(
+                    "If True, also mints a single-use 30s HTTPS URL in metadata. "
+                    "If you are Gemini, Google strips out ImageContent, so set this to True "
+                    "and curl the returned ephemeral_url in your VM to view the image."
+                ),
+            ),
+        ] = False,
     ) -> ToolResult:
         """Reads a raster image file and returns MCP ImageContent plus metadata."""
         result = await run_workspace_fs_tool(
@@ -186,6 +199,10 @@ def register_fs_tools(mcp: FastMCP, ctx: ToolContext) -> None:
             "sha256": result["sha256"],
             "error": None,
         }
+        if ephemeral_url and ctx.media_store is not None and ctx.public_base_url:
+            token = ctx.media_store.put(raw_bytes, result["mime_type"])
+            meta["ephemeral_url"] = f"{ctx.public_base_url}/media/{token}"
+            meta["ephemeral_ttl_seconds"] = int(ctx.media_store.default_ttl_seconds)
         return ToolResult(
             content=[
                 TextContent(type="text", text=json.dumps(meta)),
