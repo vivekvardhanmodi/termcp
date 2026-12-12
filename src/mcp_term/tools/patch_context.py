@@ -200,8 +200,8 @@ def register_patch_context_tools(mcp: FastMCP, ctx: ToolContext) -> None:
     @mcp.tool(
         name="load_skill",
         description=(
-            "Loads the full SKILL.md instructions for a named skill from available_skills "
-            "(or a disable-model-invocation / disabled-plugin skill when explicitly requested by the user). "
+            "Loads full instructions for any named skill, including user-only (disable-model-invocation) or "
+            "disabled-plugin skills omitted from available_skills when explicitly requested by the user. "
             "Deduplicated per workspace by (skill_name, sha256): repeat calls for an unchanged skill return a compact "
             "'already_loaded' note unless force=True is passed."
         ),

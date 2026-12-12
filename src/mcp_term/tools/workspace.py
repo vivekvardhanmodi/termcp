@@ -24,7 +24,8 @@ def register_workspace_tools(mcp: FastMCP, ctx: ToolContext) -> None:
         name="create_workspace",
         description=(
             "Creates or re-attaches an isolated workspace (ws_<8hex>) anchored at an existing directory path and returns "
-            "workspace_id, cwd, reattached, git_branch, project_rules, and available_skills. "
+            "workspace_id, cwd, reattached, git_branch, project_rules, and available_skills (model-invocable skills only; "
+            "if the user explicitly names a skill not listed, call load_skill(name, workspace_id=...) directly). "
             "Must be called before using workspace-scoped tools."
         ),
         annotations={

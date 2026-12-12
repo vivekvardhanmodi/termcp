@@ -308,6 +308,13 @@ def _sha256_str(data: str) -> str:
     return hashlib.sha256(data.encode("utf-8")).hexdigest()
 
 
+HIDDEN_SKILLS_NOTE = (
+    "User-only (disable-model-invocation) and disabled-plugin skills are omitted from "
+    "available_skills; if the user explicitly names a skill not listed here, call "
+    "load_skill(name, workspace_id=...) directly."
+)
+
+
 @dataclass
 class ContextHarness:
     """Tracks per-session delta-only project rules, skill catalog, and loaded skill deduplication."""
@@ -329,6 +336,7 @@ class ContextHarness:
     _last_skills_hash: str | None = field(default=None, init=False)
     _had_rules: bool = field(default=False, init=False)
     _had_skills: bool = field(default=False, init=False)
+    _last_has_hidden_skills: bool = field(default=False, init=False)
     _loaded_skills: dict[str, str] = field(default_factory=dict, init=False)
     _catalog_by_name: dict[str, SkillEntry] = field(default_factory=dict, init=False)
 
@@ -347,6 +355,7 @@ class ContextHarness:
         self._last_skills_hash = None
         self._had_rules = False
         self._had_skills = False
+        self._last_has_hidden_skills = False
         self._loaded_skills.clear()
 
     def _resolve_host_cwd(
@@ -575,7 +584,9 @@ class ContextHarness:
 
         skills_hash, catalog = self.collect_skills(cwd, mode, sandbox_workspace_dir)
         self._catalog_by_name = catalog
-        if skills_hash != self._last_skills_hash:
+        has_hidden_skills = any(not e.model_invocable for e in catalog.values())
+        skills_changed = skills_hash != self._last_skills_hash
+        if skills_changed:
             self._last_skills_hash = skills_hash
             skill_list = [
                 catalog[k].to_catalog_dict()
@@ -585,6 +596,10 @@ class ContextHarness:
             if skill_list or self._had_skills:
                 delta["available_skills"] = skill_list
             self._had_skills = bool(skill_list)
+
+        if has_hidden_skills and (skills_changed or not self._last_has_hidden_skills):
+            delta["skills_note"] = HIDDEN_SKILLS_NOTE
+        self._last_has_hidden_skills = has_hidden_skills
 
         return delta
 

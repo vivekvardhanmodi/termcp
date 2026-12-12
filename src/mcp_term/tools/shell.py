@@ -31,7 +31,8 @@ def register_shell_tools(mcp: FastMCP, ctx: ToolContext) -> None:
             "If the command is still running after yield_time_ms, returns running=true, partial output, and session_id (sess_...) "
             "without killing it—call write_stdin(session_id, workspace_id=...) to poll or interact. "
             "When project_rules or available_skills are returned in the response, follow project_rules strictly before "
-            "modifying files and use load_skill(name, workspace_id=...) when a task matches a skill."
+            "modifying files and use load_skill(name, workspace_id=...) when a task matches a skill or when the user "
+            "explicitly names any skill (even if omitted from available_skills)."
         ),
         annotations={
             "title": "Execute Terminal Command",

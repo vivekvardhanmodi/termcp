@@ -1428,6 +1428,21 @@ async def test_gemini_rules_plugins_and_disable_model_invocation_e2e(test_enviro
 
         assert [r["content"] for r in ws["project_rules"]] == ["Gemini global rule"]
         assert [s["name"] for s in ws["available_skills"]] == ["plugin-active"]
+        assert "skills_note" in ws
+        assert "load_skill" in ws["skills_note"]
+
+        # Verify SERVER_INSTRUCTIONS fits under client truncation ceiling and tool summaries stay intact
+        from mcp_term.server import SERVER_INSTRUCTIONS
+
+        assert len(SERVER_INSTRUCTIONS) < 1500
+        assert "disable-model-invocation" in SERVER_INSTRUCTIONS
+        tools = await mcp.list_tools()
+        by_name = {t.name: t for t in tools}
+        load_first_sentence = (by_name["load_skill"].description or "").split(".")[0]
+        assert "disable-model-invocation" in load_first_sentence
+        assert "available_skills" in load_first_sentence
+        assert "load_skill" in (by_name["create_workspace"].description or "")
+        assert "omitted from available_skills" in (by_name["exec_command"].description or "")
 
         manual_res = _unwrap(
             await mcp.call_tool(

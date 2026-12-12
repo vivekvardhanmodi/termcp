@@ -341,6 +341,8 @@ def test_disable_model_invocation_hidden_from_catalog_and_hash_but_loadable(tmp_
     assert d1["available_skills"] == [
         {"name": "visible-skill", "description": "Shown in catalog"}
     ]
+    assert "skills_note" in d1
+    assert "load_skill" in d1["skills_note"]
 
     hidden_file.write_text(
         '---\nname: manual-only\ndescription: "Hidden v2" # inline comment\ndisable-model-invocation: "yes" # manual only\n---\nManual v2.\n',
@@ -348,6 +350,7 @@ def test_disable_model_invocation_hidden_from_catalog_and_hash_but_loadable(tmp_
     )
     d2 = ch.get_delta_context(cwd=str(tmp_path), mode="unrestricted")
     assert "available_skills" not in d2
+    assert "skills_note" not in d2
 
     # Transitioning last visible skill to hidden clears available_skills to []
     (visible / "SKILL.md").write_text(
@@ -356,6 +359,7 @@ def test_disable_model_invocation_hidden_from_catalog_and_hash_but_loadable(tmp_
     )
     d_clear = ch.get_delta_context(cwd=str(tmp_path), mode="unrestricted")
     assert d_clear["available_skills"] == []
+    assert "skills_note" in d_clear
 
     missing = ch.load_skill("does-not-exist", cwd=str(tmp_path), mode="unrestricted")
     assert missing["status"] == "not_found"
