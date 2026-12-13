@@ -414,7 +414,7 @@ export function OverviewView({
                 className="surface-sub p-2.5 text-left hover:opacity-90 cursor-pointer"
               >
                 <div style={{ color: "var(--muted)" }}>Blocked</div>
-                <div className="text-base font-bold mt-0.5 text-red-500">
+                <div className="text-base font-bold mt-0.5 tabular-nums text-danger">
                   {audit_summary.blocked}
                 </div>
               </button>
@@ -629,7 +629,7 @@ export function OverviewView({
                       <td
                         data-label="Blocked"
                         className={`mono text-xs tabular-nums whitespace-nowrap ${
-                          row.blocked_commands > 0 ? "text-red-500 font-semibold" : ""
+                          row.blocked_commands > 0 ? "text-danger font-semibold" : ""
                         }`}
                         style={row.blocked_commands === 0 ? { color: "var(--muted)" } : undefined}
                       >

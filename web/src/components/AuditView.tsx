@@ -141,7 +141,7 @@ export function AuditView({ snapshot, onNotify }: AuditViewProps) {
           <div className="text-xs" style={{ color: "var(--muted)" }}>
             Allowed
           </div>
-          <div className="text-xl font-bold mt-0.5 text-emerald-500">
+          <div className="text-xl font-bold mt-0.5 tabular-nums text-success">
             {summary.allowed}
           </div>
         </div>
@@ -149,7 +149,7 @@ export function AuditView({ snapshot, onNotify }: AuditViewProps) {
           <div className="text-xs" style={{ color: "var(--muted)" }}>
             Blocked
           </div>
-          <div className="text-xl font-bold mt-0.5 text-red-500">
+          <div className="text-xl font-bold mt-0.5 tabular-nums text-danger">
             {summary.blocked}
           </div>
         </div>
@@ -157,7 +157,7 @@ export function AuditView({ snapshot, onNotify }: AuditViewProps) {
           <div className="text-xs" style={{ color: "var(--muted)" }}>
             Errors / Non-0
           </div>
-          <div className="text-xl font-bold mt-0.5 text-amber-500">
+          <div className="text-xl font-bold mt-0.5 tabular-nums text-warning">
             {summary.errors} / {summary.nonzero_exits}
           </div>
         </div>
@@ -438,22 +438,22 @@ export function AuditView({ snapshot, onNotify }: AuditViewProps) {
                         className="text-xs whitespace-nowrap"
                       >
                         {rec.allowed ? (
-                          <span className="text-emerald-500 font-semibold">
+                          <span className="text-success font-semibold">
                             OK
                             {rec.exit_code !== null
                               ? ` (${rec.exit_code})`
                               : ""}
                           </span>
                         ) : (
-                          <span className="text-red-500 font-semibold">
+                          <span className="text-danger font-semibold">
                             BLOCKED
                           </span>
                         )}
                         {rec.timed_out && (
-                          <span className="text-amber-500"> · timeout</span>
+                          <span className="text-warning"> · timeout</span>
                         )}
                         {rec.running && (
-                          <span className="text-sky-500"> · yielded</span>
+                          <span className="text-info"> · yielded</span>
                         )}
                       </td>
                       <td
@@ -487,7 +487,7 @@ export function AuditView({ snapshot, onNotify }: AuditViewProps) {
                               )}
                             </div>
                             {rec.error && (
-                              <div className="p-2 rounded bg-red-500/10 border border-red-500/30 text-red-500 mono">
+                              <div className="p-2 rounded border bg-danger-surface text-danger mono">
                                 Error: {rec.error}
                               </div>
                             )}

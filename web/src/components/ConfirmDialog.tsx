@@ -50,9 +50,9 @@ export function ConfirmDialog({
       }}
     >
       <div className="p-5 space-y-4">
-        <h2 id={titleId} className="text-lg font-semibold">
+        <h1 id={titleId} className="text-base font-semibold tracking-tight">
           {title}
-        </h2>
+        </h1>
         <p className="text-sm" style={{ color: "var(--muted)" }}>
           {description}
         </p>
@@ -70,11 +70,7 @@ export function ConfirmDialog({
             type="button"
             disabled={busy}
             onClick={onConfirm}
-            className={`px-4 py-2 rounded-lg font-semibold text-sm cursor-pointer disabled:opacity-50 ${
-              danger
-                ? "bg-red-600 hover:bg-red-700 text-white"
-                : "btn-primary"
-            }`}
+            className={danger ? "btn-danger" : "btn-primary"}
           >
             {busy ? "Working..." : confirmLabel}
           </button>

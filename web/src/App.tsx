@@ -225,7 +225,7 @@ export function App() {
             className="card p-3 mb-4 border-red-500/50 bg-red-500/10 flex flex-wrap items-center justify-between gap-3 text-sm"
           >
             <div className="min-w-0">
-              <span className="font-semibold text-red-500">Refresh error:</span>{" "}
+              <span className="font-semibold text-danger">Refresh error:</span>{" "}
               <span className="mono text-xs break-all">{loadError}</span>
             </div>
             <div className="flex items-center gap-2 shrink-0">
@@ -248,7 +248,7 @@ export function App() {
         )}
         {loadError && !snapshot ? (
           <div className="card p-6 text-center space-y-3">
-            <p className="text-red-500 font-semibold">Failed to load Control Plane state</p>
+            <p className="text-danger font-semibold">Failed to load Control Plane state</p>
             <p className="text-sm mono" style={{ color: "var(--muted)" }}>
               {loadError}
             </p>

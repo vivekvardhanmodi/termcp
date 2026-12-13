@@ -158,14 +158,14 @@ export function WorkspacesView({
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="mono font-bold text-base">{ws.workspace_id}</span>
                     <span
-                      className={`text-xs px-2 py-0.5 rounded-full border font-semibold ${
+                      className={`text-xs px-2 py-0.5 rounded-md border font-semibold ${
                         MODE_BADGE[ws.effective_mode] ?? ""
                       }`}
                     >
                       {ws.effective_mode}
                     </span>
                     {ws.mode_override && (
-                      <span className="text-xs px-2 py-0.5 rounded-full border border-amber-500/40 bg-amber-500/10 text-amber-500">
+                      <span className="text-xs px-2 py-0.5 rounded-md border border-amber-500/40 bg-amber-500/10 text-warning">
                         Override (rule: {ws.config_mode})
                       </span>
                     )}
@@ -192,7 +192,7 @@ export function WorkspacesView({
                     </span>{" "}
                     total ({cmds1h} in 1h, {cmds1m}/min)
                     {blockedCmds > 0 && (
-                      <span className="text-red-500 font-semibold">
+                      <span className="text-danger font-semibold">
                         {" "}
                         · {blockedCmds} blocked
                       </span>
@@ -239,7 +239,7 @@ export function WorkspacesView({
 
                   <button
                     type="button"
-                    className="btn-secondary text-xs inline-flex items-center gap-1.5 text-red-500"
+                    className="btn-secondary text-xs inline-flex items-center gap-1.5 text-danger"
                     disabled={busyId !== null}
                     onClick={() =>
                       runOp(`close:${ws.workspace_id}`, async () => {
@@ -290,7 +290,10 @@ export function WorkspacesView({
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="mono font-semibold">{sess.session_id}</span>
                             {sess.is_primary && (
-                              <span className="px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-500">
+                              <span
+                                className="px-1.5 py-0.5 rounded text-info font-medium"
+                                style={{ backgroundColor: "color-mix(in oklab, var(--info) 14%, transparent)" }}
+                              >
                                 primary
                               </span>
                             )}

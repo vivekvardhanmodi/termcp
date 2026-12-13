@@ -349,7 +349,7 @@ export function PolicyView({
                   <button
                     type="button"
                     aria-label={`Remove rule ${rule.path}`}
-                    className="btn-secondary px-2 py-1 min-h-8 text-red-500"
+                    className="btn-secondary px-2 py-1 min-h-8 text-danger"
                     onClick={() =>
                       updateDraft((c) => {
                         c.mode_rules.splice(idx, 1);
@@ -475,9 +475,9 @@ export function PolicyView({
               return (
                 <span
                   key={cmd}
-                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs mono border ${
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs mono border ${
                     risky
-                      ? "border-amber-500/50 bg-amber-500/10 text-amber-500"
+                      ? "border-amber-500/50 bg-amber-500/10 text-warning"
                       : "surface-sub"
                   }`}
                 >
@@ -485,7 +485,7 @@ export function PolicyView({
                   <button
                     type="button"
                     aria-label={`Remove command ${cmd}`}
-                    className="hover:text-red-500 cursor-pointer"
+                    className="hover:text-[var(--danger)] cursor-pointer"
                     onClick={() =>
                       updateDraft((c) => {
                         c.allowlist.commands = c.allowlist.commands.filter((x) => x !== cmd);
@@ -537,7 +537,7 @@ export function PolicyView({
               <button
                 type="button"
                 aria-label={`Remove allowed root ${root}`}
-                className="text-red-500 cursor-pointer shrink-0"
+                className="text-danger cursor-pointer shrink-0"
                 onClick={() =>
                   updateDraft((c) => {
                     c.allowlist.allowed_roots.splice(idx, 1);
@@ -789,12 +789,12 @@ export function PolicyView({
         </div>
         <div className="flex flex-wrap gap-1.5">
           {draft.allowed_emails.map((email) => (
-            <span key={email} className="surface-sub px-2.5 py-1 rounded-full text-xs mono inline-flex items-center gap-1.5">
+            <span key={email} className="surface-sub px-2 py-0.5 rounded-md text-xs mono inline-flex items-center gap-1.5">
               {email}
               <button
                 type="button"
                 aria-label={`Remove email ${email}`}
-                className="hover:text-red-500 cursor-pointer"
+                className="hover:text-[var(--danger)] cursor-pointer"
                 onClick={() =>
                   updateDraft((c) => {
                     c.allowed_emails = c.allowed_emails.filter((x) => x !== email);
