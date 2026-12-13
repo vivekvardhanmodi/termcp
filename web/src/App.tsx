@@ -29,6 +29,10 @@ export function App() {
   const [toastPaused, setToastPaused] = useState(false);
   const [policyDirty, setPolicyDirty] = useState(false);
   const [pendingTab, setPendingTab] = useState<TabId | null>(null);
+  const [auditFilterPreset, setAuditFilterPreset] = useState<{
+    allowed: "all" | "true" | "false";
+    seq: number;
+  } | null>(null);
   const [theme, setTheme] = useState<ThemePref>(() => {
     const saved = localStorage.getItem("mcp_term_theme");
     return saved === "light" || saved === "dark" ? saved : "system";
@@ -125,7 +129,14 @@ export function App() {
   }, [refresh]);
 
   const navigateTo = useCallback(
-    (nextTab: TabId) => {
+    (nextTab: TabId, options?: { auditAllowed?: "all" | "true" | "false" }) => {
+      if (nextTab === "audit" && options?.auditAllowed !== undefined) {
+        const nextAllowed = options.auditAllowed;
+        setAuditFilterPreset((prev) => ({
+          allowed: nextAllowed,
+          seq: (prev?.seq ?? 0) + 1,
+        }));
+      }
       if (nextTab === tab) return;
       if (tab === "policy" && policyDirty) {
         setPendingTab(nextTab);
@@ -319,7 +330,13 @@ export function App() {
                 onDirtyChange={setPolicyDirty}
               />
             )}
-            {tab === "audit" && <AuditView snapshot={snapshot} onNotify={notify} />}
+            {tab === "audit" && (
+              <AuditView
+                snapshot={snapshot}
+                onNotify={notify}
+                filterPreset={auditFilterPreset}
+              />
+            )}
             {tab === "setup" && (
               <SetupView snapshot={snapshot} onNotify={notify} onRefresh={refresh} />
             )}

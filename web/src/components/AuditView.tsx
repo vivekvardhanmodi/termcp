@@ -22,12 +22,15 @@ import {
 interface AuditViewProps {
   snapshot: OverviewSnapshot;
   onNotify: (msg: string, isError?: boolean) => void;
+  filterPreset?: { allowed: "all" | "true" | "false"; seq: number } | null;
 }
 
-export function AuditView({ snapshot, onNotify }: AuditViewProps) {
+export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) {
   const captionId = useId();
   const [modeFilter, setModeFilter] = useState("all");
-  const [allowedFilter, setAllowedFilter] = useState("all");
+  const [allowedFilter, setAllowedFilter] = useState<string>(
+    () => filterPreset?.allowed ?? "all",
+  );
   const [toolFilter, setToolFilter] = useState("all");
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
@@ -72,6 +75,12 @@ export function AuditView({ snapshot, onNotify }: AuditViewProps) {
 
   const requestSeqRef = useRef(0);
   const abortControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    if (filterPreset) {
+      setAllowedFilter(filterPreset.allowed);
+    }
+  }, [filterPreset]);
 
   useEffect(() => {
     const id = window.setTimeout(() => setDebouncedQuery(query.trim()), 250);

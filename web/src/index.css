@@ -253,6 +253,12 @@ dialog::backdrop {
   background-color: var(--surface);
 }
 
+.table-wrapper.table-flush {
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0 0 0.75rem 0.75rem;
+}
+
 .audit-table {
   width: 100%;
   border-collapse: separate;

@@ -1,14 +1,13 @@
 import { useEffect, useId, useMemo, useState } from "react";
 import {
-  Activity,
+  ChevronDown,
+  ChevronRight,
   Copy,
-  Globe,
   OctagonAlert,
   Play,
   Power,
   RefreshCw,
   ShieldAlert,
-  Terminal,
 } from "lucide-react";
 import { api } from "../api";
 import type { OverviewSnapshot } from "../types";
@@ -20,7 +19,10 @@ interface OverviewViewProps {
   telemetry: CommandTelemetry | null;
   onNotify: (msg: string, isError?: boolean) => void;
   onRefresh: (refreshTunnel?: boolean) => Promise<boolean>;
-  onNavigate: (tab: "overview" | "workspaces" | "policy" | "audit" | "setup") => void;
+  onNavigate: (
+    tab: "overview" | "workspaces" | "policy" | "audit" | "setup",
+    options?: { auditAllowed?: "all" | "true" | "false" },
+  ) => void;
 }
 
 export function OverviewView({
@@ -36,8 +38,11 @@ export function OverviewView({
   const [killConfirmOpen, setKillConfirmOpen] = useState(false);
   const [servePort, setServePort] = useState(String(snapshot.serve.port || 8000));
   const [portEdited, setPortEdited] = useState(false);
+  const [logsToggle, setLogsToggle] = useState<boolean | null>(null);
 
   const { serve, tunnel, secrets, config, workspaces, audit_summary } = snapshot;
+  const anyActiveForKill = serve.running || tunnel.active;
+  const logsOpen = logsToggle ?? (serve.running && snapshot.serve_logs.length > 0);
 
   const mergedWorkspaces = useMemo(
     () => mergeWorkspaceCommandRows(workspaces, telemetry?.workspace_command_stats ?? []),
@@ -104,12 +109,28 @@ export function OverviewView({
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-baseline justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Overview</h1>
           <p className="text-xs sm:text-sm" style={{ color: "var(--muted)" }}>
             Server lifecycle, Tailscale Funnel connectivity, and command throughput.
           </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={!anyActiveForKill || busyAction !== null}
+            onClick={() => setKillConfirmOpen(true)}
+            title={
+              anyActiveForKill
+                ? "Disable Tailscale Funnel and terminate all mcp-term serve processes"
+                : "MCP Server and Tailscale Funnel are already stopped"
+            }
+            className={anyActiveForKill ? "btn-danger text-xs min-h-8 px-3 py-1" : "btn-secondary text-xs min-h-8 px-3 py-1"}
+          >
+            <OctagonAlert className="w-3.5 h-3.5" aria-hidden="true" />
+            Kill Server + Funnel
+          </button>
         </div>
       </div>
 
@@ -154,99 +175,111 @@ export function OverviewView({
       {/* Top Lifecycle Cards */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         {/* MCP Server Card */}
-        <section className="card p-5 space-y-4">
-          <div className="flex items-start justify-between gap-2">
+        <section className="card p-5 space-y-4 flex flex-col justify-between">
+          <div className="space-y-4">
             <div>
               <p className="text-xs uppercase tracking-wider font-semibold" style={{ color: "var(--muted)" }}>
                 MCP Server
               </p>
               <div className="flex items-center gap-2 mt-1">
                 <span
+                  aria-hidden="true"
                   className={`inline-block w-2.5 h-2.5 rounded-full ${
-                    serve.running ? "bg-emerald-500" : "bg-slate-400"
+                    serve.running ? "bg-emerald-500" : "bg-zinc-500"
                   }`}
                 />
-                <h2 className="text-lg font-bold">
+                <h2 className="text-base font-semibold tracking-tight">
                   {serve.running ? "Running" : "Stopped"}
                 </h2>
               </div>
             </div>
-            <Terminal className="w-5 h-5" style={{ color: "var(--muted)" }} />
-          </div>
 
-          <dl className="grid grid-cols-2 gap-2 text-xs">
-            <div className="surface-sub p-2.5">
-              <dt style={{ color: "var(--muted)" }}>Endpoint</dt>
-              <dd className="mono font-semibold mt-0.5">
-                {serve.host}:{serve.port}
-              </dd>
-            </div>
-            <div className="surface-sub p-2.5">
-              <dt style={{ color: "var(--muted)" }}>PID / Auth</dt>
-              <dd className="mono font-semibold mt-0.5">
-                {serve.pid ?? "—"} / {serve.auth_enabled ? "OAuth" : serve.running ? "Loopback" : "—"}
-              </dd>
-            </div>
-            <div className="surface-sub p-2.5">
-              <dt style={{ color: "var(--muted)" }}>Default Mode</dt>
-              <dd className="mono font-semibold mt-0.5">{config.mode}</dd>
-            </div>
-            <div className="surface-sub p-2.5">
-              <dt style={{ color: "var(--muted)" }}>Control Socket</dt>
-              <dd className="font-semibold mt-0.5">
-                {serve.control_socket_connected ? "Connected" : "Offline"}
-              </dd>
-            </div>
-          </dl>
+            <dl
+              className="divide-y border-y text-xs"
+              style={{ borderColor: "var(--border)" }}
+            >
+              <div className="py-2 flex items-center justify-between gap-3">
+                <dt style={{ color: "var(--muted)" }}>Endpoint</dt>
+                <dd className="mono font-medium tabular-nums">
+                  {serve.host}:{serve.port}
+                </dd>
+              </div>
+              <div className="py-2 flex items-center justify-between gap-3">
+                <dt style={{ color: "var(--muted)" }}>PID / Auth</dt>
+                <dd className="mono font-medium tabular-nums">
+                  {serve.pid ?? "—"} /{" "}
+                  {serve.auth_enabled ? "OAuth" : serve.running ? "Loopback" : "—"}
+                </dd>
+              </div>
+              <div className="py-2 flex items-center justify-between gap-3">
+                <dt style={{ color: "var(--muted)" }}>Default Mode</dt>
+                <dd className="mono font-medium">{config.mode}</dd>
+              </div>
+              <div className="py-2 flex items-center justify-between gap-3">
+                <dt style={{ color: "var(--muted)" }}>Control Socket</dt>
+                <dd className="font-medium">
+                  {serve.control_socket_connected ? "Connected" : "Offline"}
+                </dd>
+              </div>
+            </dl>
+          </div>
 
           <div className="space-y-1.5">
             <div className="flex flex-wrap items-center gap-2">
-              <label htmlFor="overview-serve-port" className="sr-only">
-                Server Port
-              </label>
-              <input
-                id="overview-serve-port"
-                type="text"
-                inputMode="numeric"
-                className="input-ctrl w-24 mono text-sm"
-                value={servePort}
-                onChange={(e) => {
-                  setPortEdited(true);
-                  setServePort(e.target.value);
-                }}
-                disabled={serve.running || busyAction !== null}
-                title="Loopback port for mcp-term serve"
-              />
               {!serve.running ? (
-                <button
-                  type="button"
-                  className="btn-primary inline-flex items-center gap-1.5 text-sm"
-                  disabled={busyAction !== null}
-                  onClick={() =>
-                    runAction("start", async () => {
-                      const targetPort = parsedServePort();
-                      assertNoUiPortCollision(targetPort);
-                      const res = await api.startServe(serveHost, targetPort);
-                      if (!res.serve.running) {
-                        throw new Error(
-                          `MCP Server did not stay running on ${serveHost}:${targetPort}. Check Server Log Tail.`,
-                        );
-                      }
-                      setPortEdited(false);
-                      return res.serve.control_socket_connected
-                        ? "MCP Server started."
-                        : "MCP Server started (control socket still connecting).";
-                    })
-                  }
-                >
-                  <Play className="w-4 h-4" />
-                  {busyAction === "start" ? "Starting..." : "Start Server"}
-                </button>
+                <>
+                  <div className="flex items-center gap-1.5">
+                    <label
+                      htmlFor="overview-serve-port"
+                      className="text-xs font-medium shrink-0"
+                      style={{ color: "var(--muted)" }}
+                    >
+                      Port
+                    </label>
+                    <input
+                      id="overview-serve-port"
+                      type="text"
+                      inputMode="numeric"
+                      className="input-ctrl w-20 mono text-sm tabular-nums"
+                      value={servePort}
+                      onChange={(e) => {
+                        setPortEdited(true);
+                        setServePort(e.target.value);
+                      }}
+                      disabled={busyAction !== null}
+                      title="Loopback port for mcp-term serve"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-primary text-sm"
+                    disabled={busyAction !== null}
+                    onClick={() =>
+                      runAction("start", async () => {
+                        const targetPort = parsedServePort();
+                        assertNoUiPortCollision(targetPort);
+                        const res = await api.startServe(serveHost, targetPort);
+                        if (!res.serve.running) {
+                          throw new Error(
+                            `MCP Server did not stay running on ${serveHost}:${targetPort}. Check Server Log Tail.`,
+                          );
+                        }
+                        setPortEdited(false);
+                        return res.serve.control_socket_connected
+                          ? "MCP Server started."
+                          : "MCP Server started (control socket still connecting).";
+                      })
+                    }
+                  >
+                    <Play className="w-4 h-4" aria-hidden="true" />
+                    {busyAction === "start" ? "Starting..." : "Start Server"}
+                  </button>
+                </>
               ) : (
                 <>
                   <button
                     type="button"
-                    className="btn-secondary inline-flex items-center gap-1.5 text-sm"
+                    className="btn-secondary text-sm"
                     disabled={busyAction !== null}
                     onClick={() =>
                       runAction("restart", async () => {
@@ -263,12 +296,12 @@ export function OverviewView({
                       })
                     }
                   >
-                    <RefreshCw className="w-4 h-4" />
+                    <RefreshCw className="w-4 h-4" aria-hidden="true" />
                     {busyAction === "restart" ? "Restarting..." : "Restart"}
                   </button>
                   <button
                     type="button"
-                    className="btn-secondary inline-flex items-center gap-1.5 text-sm"
+                    className="btn-secondary text-sm"
                     disabled={busyAction !== null}
                     onClick={() =>
                       runAction("stop", async () => {
@@ -282,14 +315,14 @@ export function OverviewView({
                       })
                     }
                   >
-                    <Power className="w-4 h-4" />
+                    <Power className="w-4 h-4" aria-hidden="true" />
                     {busyAction === "stop" ? "Stopping..." : "Stop"}
                   </button>
                 </>
               )}
             </div>
             {portCollidesWithUi && (
-              <p className="text-xs text-amber-500">
+              <p className="text-xs text-warning">
                 Port {uiPort} is in use by the Control Plane UI itself. Use another port (e.g. 8000).
               </p>
             )}
@@ -297,52 +330,77 @@ export function OverviewView({
         </section>
 
         {/* Tunnel Card */}
-        <section className="card p-5 space-y-4">
-          <div className="flex items-start justify-between gap-2">
+        <section className="card p-5 space-y-4 flex flex-col justify-between">
+          <div className="space-y-4">
             <div>
               <p className="text-xs uppercase tracking-wider font-semibold" style={{ color: "var(--muted)" }}>
                 Tailscale Tunnel
               </p>
               <div className="flex items-center gap-2 mt-1">
                 <span
+                  aria-hidden="true"
                   className={`inline-block w-2.5 h-2.5 rounded-full ${
                     tunnel.active ? "bg-emerald-500" : "bg-amber-500"
                   }`}
                 />
-                <h2 className="text-lg font-bold">
+                <h2 className="text-base font-semibold tracking-tight">
                   {tunnel.active ? "Funnel Active" : tunnel.available ? "Inactive" : "Unavailable"}
                 </h2>
               </div>
             </div>
-            <Globe className="w-5 h-5" style={{ color: "var(--muted)" }} />
-          </div>
 
-          <div className="space-y-2 text-xs">
-            <div className="surface-sub p-2.5">
-              <div style={{ color: "var(--muted)" }}>Tailscale DNS</div>
-              <div className="mono font-semibold truncate mt-0.5">
-                {tunnel.dns_name ?? "Not connected"}
+            <dl
+              className="divide-y border-y text-xs"
+              style={{ borderColor: "var(--border)" }}
+            >
+              <div className="py-2 flex items-center justify-between gap-3">
+                <dt className="shrink-0" style={{ color: "var(--muted)" }}>
+                  Tailscale DNS
+                </dt>
+                <dd className="mono font-medium truncate text-right">
+                  {tunnel.dns_name ?? "Not connected"}
+                </dd>
               </div>
-            </div>
-            {tunnel.mcp_url && (
-              <div className="surface-sub p-2.5 flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div style={{ color: "var(--muted)" }}>Gemini MCP URL</div>
-                  <div className="mono truncate">{tunnel.mcp_url}</div>
+              {tunnel.mcp_url && (
+                <div className="py-2 flex items-center justify-between gap-2">
+                  <dt className="shrink-0" style={{ color: "var(--muted)" }}>
+                    Gemini MCP URL
+                  </dt>
+                  <dd className="min-w-0 flex items-center gap-1.5">
+                    <span className="mono font-medium truncate">{tunnel.mcp_url}</span>
+                    <button
+                      type="button"
+                      className="btn-secondary px-2 py-1 min-h-7 h-7 text-xs shrink-0"
+                      aria-label="Copy Gemini MCP URL"
+                      onClick={() => copyText("MCP URL", tunnel.mcp_url!)}
+                    >
+                      <Copy className="w-3 h-3" aria-hidden="true" />
+                    </button>
+                  </dd>
                 </div>
-                <button
-                  type="button"
-                  className="btn-secondary px-2 py-1 min-h-8 text-xs shrink-0"
-                  aria-label="Copy Gemini MCP URL"
-                  onClick={() => copyText("MCP URL", tunnel.mcp_url!)}
+              )}
+            </dl>
+
+            {tunnel.raw && (
+              <details className="text-xs">
+                <summary
+                  className="cursor-pointer select-none inline-flex items-center gap-1"
+                  style={{ color: "var(--muted)" }}
                 >
-                  <Copy className="w-3.5 h-3.5" />
-                </button>
-              </div>
+                  <span>Details</span>
+                </summary>
+                <pre
+                  className="mt-1.5 p-2 rounded border text-[11px] mono whitespace-pre-wrap break-all"
+                  style={{
+                    backgroundColor: "var(--bg)",
+                    borderColor: "var(--border)",
+                    color: "var(--muted)",
+                  }}
+                >
+                  {tunnel.raw}
+                </pre>
+              </details>
             )}
-            <p className="text-xs truncate" style={{ color: "var(--muted)" }} title={tunnel.raw}>
-              {tunnel.raw}
-            </p>
           </div>
 
           <div className="flex flex-wrap gap-2">
@@ -393,62 +451,75 @@ export function OverviewView({
           </div>
         </section>
 
-        {/* Runtime Summary & Panic Card */}
+        {/* Runtime Summary Card */}
         <section className="card p-5 space-y-4 flex flex-col justify-between">
-          <div className="space-y-3">
-            <div className="flex items-start justify-between gap-2">
-              <div>
-                <p className="text-xs uppercase tracking-wider font-semibold" style={{ color: "var(--muted)" }}>
-                  Runtime & Safety
-                </p>
-                <h2 className="text-lg font-bold mt-1">
-                  {workspaces.length} Active Task Workspace{workspaces.length === 1 ? "" : "s"}
-                </h2>
+          <div className="space-y-4">
+            <div>
+              <p className="text-xs uppercase tracking-wider font-semibold" style={{ color: "var(--muted)" }}>
+                Runtime &amp; Safety
+              </p>
+              <h2 className="text-base font-semibold tracking-tight mt-1 tabular-nums">
+                {workspaces.length} Active Task Workspace{workspaces.length === 1 ? "" : "s"}
+              </h2>
+            </div>
+
+            <dl
+              className="divide-y border-y text-xs"
+              style={{ borderColor: "var(--border)" }}
+            >
+              <div className="py-2 flex items-center justify-between gap-3">
+                <dt style={{ color: "var(--muted)" }}>Audit Calls</dt>
+                <dd>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate("audit", { auditAllowed: "all" })}
+                    className="font-semibold tabular-nums hover:underline cursor-pointer"
+                  >
+                    {audit_summary.total_records} →
+                  </button>
+                </dd>
               </div>
-              <Activity className="w-5 h-5" style={{ color: "var(--muted)" }} />
-            </div>
+              <div className="py-2 flex items-center justify-between gap-3">
+                <dt style={{ color: "var(--muted)" }}>Blocked Calls</dt>
+                <dd>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate("audit", { auditAllowed: "false" })}
+                    className={`font-semibold tabular-nums hover:underline cursor-pointer ${
+                      audit_summary.blocked > 0 ? "text-danger" : ""
+                    }`}
+                  >
+                    {audit_summary.blocked} →
+                  </button>
+                </dd>
+              </div>
+              <div className="py-2 flex items-center justify-between gap-3">
+                <dt style={{ color: "var(--muted)" }}>OAuth Status</dt>
+                <dd className={secrets.oauth_configured ? "text-success font-medium" : "text-warning font-medium"}>
+                  {secrets.oauth_configured ? "Configured" : "Incomplete"}
+                </dd>
+              </div>
+            </dl>
+          </div>
 
-            <div className="grid grid-cols-2 gap-2 text-xs">
-              <button
-                type="button"
-                onClick={() => onNavigate("audit")}
-                className="surface-sub p-2.5 text-left hover:opacity-90 cursor-pointer"
-              >
-                <div style={{ color: "var(--muted)" }}>Audit Calls</div>
-                <div className="text-base font-bold mt-0.5">{audit_summary.total_records}</div>
-              </button>
-              <button
-                type="button"
-                onClick={() => onNavigate("audit")}
-                className="surface-sub p-2.5 text-left hover:opacity-90 cursor-pointer"
-              >
-                <div style={{ color: "var(--muted)" }}>Blocked</div>
-                <div className="text-base font-bold mt-0.5 tabular-nums text-danger">
-                  {audit_summary.blocked}
-                </div>
-              </button>
-            </div>
-
+          <div className="space-y-2">
             {!secrets.oauth_configured && (
               <button
                 type="button"
                 onClick={() => onNavigate("setup")}
                 className="w-full text-left text-xs p-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 cursor-pointer"
               >
-                OAuth setup incomplete — click to configure Google Client ID & allowed email.
+                OAuth setup incomplete — click to configure Google Client ID &amp; allowed email.
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => onNavigate("workspaces")}
+              className="btn-secondary w-full text-xs min-h-8"
+            >
+              Manage Workspaces
+            </button>
           </div>
-
-          <button
-            type="button"
-            disabled={busyAction !== null}
-            onClick={() => setKillConfirmOpen(true)}
-            className="w-full py-2.5 px-4 rounded-lg font-semibold text-sm bg-red-600 hover:bg-red-700 text-white inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            <OctagonAlert className="w-4 h-4" />
-            Kill Server + Funnel
-          </button>
         </section>
       </div>
 
@@ -456,7 +527,7 @@ export function OverviewView({
       <section className="card p-5 space-y-4" aria-labelledby={cmdHeadingId}>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 id={cmdHeadingId} className="text-base font-semibold">
+            <h2 id={cmdHeadingId} className="text-base font-semibold tracking-tight">
               Command Activity
             </h2>
             <p className="text-xs" style={{ color: "var(--muted)" }}>
@@ -468,19 +539,22 @@ export function OverviewView({
           </div>
           <button
             type="button"
-            onClick={() => onNavigate("audit")}
+            onClick={() => onNavigate("audit", { auditAllowed: "all" })}
             className="btn-secondary text-xs px-3 py-1.5 min-h-8"
           >
             View Audit Log
           </button>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-          <div className="surface-sub p-3.5">
+        <div
+          className="border rounded-lg grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-[var(--border)]"
+          style={{ borderColor: "var(--border)" }}
+        >
+          <div className="p-3.5">
             <div className="text-xs" style={{ color: "var(--muted)" }}>
               Commands (Past 1h)
             </div>
-            <div className="text-2xl font-bold mt-0.5 tabular-nums">
+            <div className="text-xl font-semibold mt-0.5 tabular-nums">
               {telemetry?.commands_last_hour ?? 0}
             </div>
             <div className="text-xs mt-1 tabular-nums" style={{ color: "var(--muted)" }}>
@@ -488,37 +562,23 @@ export function OverviewView({
             </div>
           </div>
 
-          <div className="surface-sub p-3.5">
+          <div className="p-3.5">
             <div className="text-xs" style={{ color: "var(--muted)" }}>
-              Commands / min (1m)
+              Throughput (1h avg)
             </div>
-            <div className="text-2xl font-bold mt-0.5 tabular-nums">
-              {telemetry?.commands_last_minute ?? 0}
-              <span className="text-xs font-normal ml-1" style={{ color: "var(--muted)" }}>
-                /min
-              </span>
-            </div>
-            <div className="text-xs mt-1 tabular-nums" style={{ color: "var(--muted)" }}>
-              5m avg: {(telemetry?.commands_per_minute_5m ?? 0).toFixed(1)}/min
-            </div>
-          </div>
-
-          <div className="surface-sub p-3.5">
-            <div className="text-xs" style={{ color: "var(--muted)" }}>
-              Commands / min (1h avg)
-            </div>
-            <div className="text-2xl font-bold mt-0.5 tabular-nums">
+            <div className="text-xl font-semibold mt-0.5 tabular-nums">
               {(telemetry?.commands_per_minute_1h ?? 0).toFixed(2)}
               <span className="text-xs font-normal ml-1" style={{ color: "var(--muted)" }}>
                 /min
               </span>
             </div>
-            <div className="text-xs mt-1" style={{ color: "var(--muted)" }}>
-              Past 60 min average
+            <div className="text-xs mt-1 tabular-nums" style={{ color: "var(--muted)" }}>
+              1m: {telemetry?.commands_last_minute ?? 0}/min · 5m:{" "}
+              {(telemetry?.commands_per_minute_5m ?? 0).toFixed(1)}/min
             </div>
           </div>
 
-          <div className="surface-sub p-3.5 flex flex-col justify-between">
+          <div className="p-3.5 flex flex-col justify-between">
             <div className="flex items-center justify-between text-xs" style={{ color: "var(--muted)" }}>
               <span>60-Min Activity</span>
               <span className="tabular-nums">Peak: {peakBucket}/m</span>
@@ -558,15 +618,14 @@ export function OverviewView({
             Commands by Workspace ({mergedWorkspaces.length})
           </h3>
           {mergedWorkspaces.length === 0 ? (
-            <div className="surface-sub p-4 text-xs text-center" style={{ color: "var(--muted)" }}>
+            <p className="text-xs pt-1" style={{ color: "var(--muted)" }}>
               No workspace commands recorded yet.
-            </div>
+            </p>
           ) : (
             <div
-              tabIndex={0}
               role="region"
               aria-labelledby={wsTableCaptionId}
-              className="table-wrapper scroller"
+              className="table-wrapper table-flush scroller -mx-5 -mb-5"
               style={{ maxBlockSize: "min(360px, 50vh)" }}
             >
               <table className="audit-table">
@@ -585,17 +644,19 @@ export function OverviewView({
                   {mergedWorkspaces.map((row) => (
                     <tr key={row.workspace_id}>
                       <th scope="row" className="mono text-xs whitespace-nowrap font-semibold">
-                        <div className="flex flex-wrap items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span>{row.workspace_id}</span>
                           {row.is_active ? (
-                            <span className="px-1.5 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-500 border border-emerald-500/30">
+                            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-success">
+                              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" aria-hidden="true" />
                               Active
                             </span>
                           ) : (
                             <span
-                              className="px-1.5 py-0.5 rounded-full text-[11px] font-medium border"
-                              style={{ color: "var(--muted)", borderColor: "var(--border)" }}
+                              className="inline-flex items-center gap-1 text-[11px] font-normal"
+                              style={{ color: "var(--muted)" }}
                             >
+                              <span className="w-1.5 h-1.5 rounded-full bg-current opacity-50" aria-hidden="true" />
                               Closed
                             </span>
                           )}
@@ -653,27 +714,50 @@ export function OverviewView({
         </div>
       </section>
 
-      {/* Live Server Logs */}
+      {/* Live Server Logs (collapsed by default when stopped or empty) */}
       <section className="card p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="text-base font-semibold">MCP Server Log Tail</h2>
-            <p className="text-xs mono" style={{ color: "var(--muted)" }}>
-              {serve.log_path}
-            </p>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-baseline gap-2">
+              <h2 className="text-base font-semibold tracking-tight">MCP Server Log Tail</h2>
+              <span className="text-xs tabular-nums" style={{ color: "var(--muted)" }}>
+                {snapshot.serve_logs.length} lines · Auto-updating via SSE
+              </span>
+            </div>
+            {logsOpen && (
+              <p className="text-xs mono truncate" style={{ color: "var(--muted)" }}>
+                {serve.log_path}
+              </p>
+            )}
           </div>
-          <span className="text-xs" style={{ color: "var(--muted)" }}>
-            Auto-updating via SSE ({snapshot.serve_logs.length} lines)
-          </span>
+          <button
+            type="button"
+            aria-expanded={logsOpen}
+            onClick={() => setLogsToggle(!logsOpen)}
+            className="btn-secondary min-h-8 h-8 px-2.5 py-1 text-xs"
+          >
+            {logsOpen ? (
+              <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+            ) : (
+              <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+            )}
+            {logsOpen ? "Hide Logs" : "Show Logs"}
+          </button>
         </div>
-        <pre
-          className="scroller surface-sub p-3 text-xs mono overflow-auto max-h-72 whitespace-pre-wrap break-words"
-          aria-live="off"
-        >
-          {snapshot.serve_logs.length > 0
-            ? snapshot.serve_logs.join("\n")
-            : "No server log output recorded yet."}
-        </pre>
+        {logsOpen && (
+          <pre
+            className="scroller p-3 rounded-lg border text-xs mono overflow-auto max-h-72 whitespace-pre-wrap break-words"
+            style={{
+              backgroundColor: "var(--bg)",
+              borderColor: "var(--border)",
+            }}
+            aria-live="off"
+          >
+            {snapshot.serve_logs.length > 0
+              ? snapshot.serve_logs.join("\n")
+              : "No server log output recorded yet."}
+          </pre>
+        )}
       </section>
 
       <ConfirmDialog
