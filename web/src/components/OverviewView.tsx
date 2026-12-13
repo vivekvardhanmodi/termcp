@@ -104,6 +104,15 @@ export function OverviewView({
 
   return (
     <div className="space-y-6">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight">Overview</h1>
+          <p className="text-xs sm:text-sm" style={{ color: "var(--muted)" }}>
+            Server lifecycle, Tailscale Funnel connectivity, and command throughput.
+          </p>
+        </div>
+      </div>
+
       {serve.restart_required_for_secrets && (
         <div
           role="alert"

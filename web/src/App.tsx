@@ -1,13 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  Activity,
-  FileSearch,
-  KeyRound,
+  AlertCircle,
+  CheckCircle2,
   Moon,
-  Shield,
   Sun,
   Terminal,
-  TerminalSquare,
+  X,
 } from "lucide-react";
 import { api } from "./api";
 import { AuditView } from "./components/AuditView";
@@ -28,6 +26,7 @@ export function App() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [sseConnected, setSseConnected] = useState(false);
   const [toast, setToast] = useState<{ msg: string; isError: boolean } | null>(null);
+  const [toastPaused, setToastPaused] = useState(false);
   const [policyDirty, setPolicyDirty] = useState(false);
   const [pendingTab, setPendingTab] = useState<TabId | null>(null);
   const [theme, setTheme] = useState<ThemePref>(() => {
@@ -62,13 +61,14 @@ export function App() {
 
   const notify = useCallback((msg: string, isError = false) => {
     setToast({ msg, isError });
+    setToastPaused(false);
   }, []);
 
   useEffect(() => {
-    if (!toast) return;
+    if (!toast || toastPaused) return;
     const id = window.setTimeout(() => setToast(null), 4500);
     return () => window.clearTimeout(id);
-  }, [toast]);
+  }, [toast, toastPaused]);
 
   const refresh = useCallback(async (refreshTunnel = false): Promise<boolean> => {
     const reqId = ++refreshReqIdRef.current;
@@ -136,17 +136,17 @@ export function App() {
     [tab, policyDirty],
   );
 
-  const navItems: { id: TabId; label: string; icon: typeof Terminal; badge?: number }[] = [
-    { id: "overview", label: "Overview", icon: Activity },
+  const navItems: { id: TabId; label: string; group: "ops" | "cfg"; badge?: number }[] = [
+    { id: "overview", label: "Overview", group: "ops" },
     {
       id: "workspaces",
       label: "Workspaces",
-      icon: TerminalSquare,
+      group: "ops",
       badge: snapshot?.workspaces.length || undefined,
     },
-    { id: "policy", label: "Policy & Rules", icon: Shield },
-    { id: "audit", label: "Audit", icon: FileSearch },
-    { id: "setup", label: "Setup & Secrets", icon: KeyRound },
+    { id: "audit", label: "Audit", group: "ops" },
+    { id: "policy", label: "Policy & Rules", group: "cfg" },
+    { id: "setup", label: "Setup & Secrets", group: "cfg" },
   ];
 
   function cycleTheme() {
@@ -155,18 +155,31 @@ export function App() {
 
   return (
     <div className="min-h-screen flex flex-col">
-      <header className="border-b px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3" style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}>
-        <div className="flex items-center gap-3">
-          <div className="w-8 h-8 rounded-lg flex items-center justify-center" style={{ backgroundColor: "var(--accent)", color: "var(--accent-text)" }}>
-            <Terminal className="w-4 h-4" />
+      <header
+        className="border-b px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-x-6 gap-y-2.5"
+        style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+      >
+        <div className="flex items-center gap-2.5">
+          <div
+            className="w-8 h-8 rounded-lg flex items-center justify-center border shrink-0"
+            style={{
+              backgroundColor: "var(--surface-2)",
+              borderColor: "var(--border)",
+              color: "var(--text)",
+            }}
+          >
+            <Terminal className="w-4 h-4" aria-hidden="true" />
           </div>
           <div>
-            <h1 className="text-base font-bold leading-tight">mcp-term Control Plane</h1>
+            <span className="text-sm font-semibold tracking-tight leading-tight block">
+              mcp-term Control Plane
+            </span>
             <p className="text-xs flex items-center gap-2" style={{ color: "var(--muted)" }}>
               <span>Loopback only</span>
-              <span>·</span>
+              <span aria-hidden="true">·</span>
               <span className="inline-flex items-center gap-1">
                 <span
+                  aria-hidden="true"
                   className={`w-2 h-2 rounded-full ${
                     sseConnected ? "bg-emerald-500" : "bg-amber-500"
                   }`}
@@ -177,45 +190,64 @@ export function App() {
           </div>
         </div>
 
-        <nav aria-label="Primary" className="flex flex-wrap items-center gap-1.5">
-          {navItems.map((item) => {
-            const Icon = item.icon;
+        <nav
+          aria-label="Primary"
+          className="order-3 sm:order-2 w-full sm:w-auto flex flex-wrap items-center gap-1"
+        >
+          {navItems.map((item, idx) => {
             const active = tab === item.id;
+            const prevGroup = idx > 0 ? navItems[idx - 1].group : item.group;
             return (
-              <button
-                key={item.id}
-                type="button"
-                aria-current={active ? "page" : undefined}
-                onClick={() => navigateTo(item.id)}
-                className={`px-3 py-1.5 rounded-lg text-sm font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
-                  active ? "" : "hover:opacity-85"
-                }`}
-                style={
-                  active
-                    ? { backgroundColor: "var(--accent)", color: "var(--accent-text)" }
-                    : { backgroundColor: "var(--surface-2)", color: "var(--text)" }
-                }
-              >
-                <Icon className="w-4 h-4" />
-                <span>{item.label}</span>
-                {item.badge !== undefined && (
-                  <span className="ml-0.5 px-1.5 py-0.5 rounded-full text-xs bg-black/20">
-                    {item.badge}
-                  </span>
+              <div key={item.id} className="inline-flex items-center">
+                {idx > 0 && item.group !== prevGroup && (
+                  <span
+                    aria-hidden="true"
+                    className="hidden sm:block w-px h-4 mx-1.5"
+                    style={{ backgroundColor: "var(--border)" }}
+                  />
                 )}
-              </button>
+                <button
+                  type="button"
+                  aria-current={active ? "page" : undefined}
+                  onClick={() => navigateTo(item.id)}
+                  className="nav-tab"
+                >
+                  <span>{item.label}</span>
+                  {item.badge !== undefined && (
+                    <span
+                      className="px-1.5 py-0.5 rounded text-[11px] leading-none font-medium tabular-nums"
+                      style={{
+                        backgroundColor: active
+                          ? "var(--nav-badge-active-bg)"
+                          : "var(--nav-badge-bg)",
+                        color: "var(--text)",
+                      }}
+                    >
+                      {item.badge}
+                    </span>
+                  )}
+                </button>
+              </div>
             );
           })}
+        </nav>
+
+        <div className="order-2 sm:order-3 sm:ml-auto flex items-center gap-2">
           <button
             type="button"
             onClick={cycleTheme}
-            className="btn-secondary px-2.5 py-1.5 min-h-9 text-xs inline-flex items-center gap-1"
+            className="btn-secondary h-8 min-h-8 px-2.5 py-0 text-xs"
             title={`Theme: ${theme}`}
+            aria-label={`Color theme: ${theme}. Click to cycle.`}
           >
-            {theme === "light" ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+            {theme === "light" ? (
+              <Sun className="w-3.5 h-3.5" aria-hidden="true" />
+            ) : (
+              <Moon className="w-3.5 h-3.5" aria-hidden="true" />
+            )}
             <span className="capitalize">{theme}</span>
           </button>
-        </nav>
+        </div>
       </header>
 
       <main className="flex-1 w-full max-w-7xl mx-auto p-4 sm:p-6">
@@ -300,6 +332,7 @@ export function App() {
         title="Discard Unsaved Policy Changes?"
         description="You have unsaved changes in Policy & Rules. Leaving this tab will discard them."
         confirmLabel="Discard & Switch"
+        danger={false}
         onCancel={() => setPendingTab(null)}
         onConfirm={() => {
           if (pendingTab) {
@@ -311,19 +344,40 @@ export function App() {
       />
 
       <div
-        role="status"
-        aria-live="polite"
-        className="fixed bottom-4 right-4 z-50 pointer-events-none"
+        role="region"
+        aria-label="Notifications"
+        className="fixed bottom-4 right-4 z-50 pointer-events-none max-w-sm w-[calc(100vw-2rem)] sm:w-auto"
       >
         {toast && (
           <div
-            className={`pointer-events-auto px-4 py-2.5 rounded-lg shadow-lg border text-sm font-medium ${
-              toast.isError
-                ? "bg-red-600 text-white border-red-700"
-                : "bg-slate-900 text-white border-slate-700"
-            }`}
+            role="status"
+            aria-live={toast.isError ? "assertive" : "polite"}
+            onMouseEnter={() => setToastPaused(true)}
+            onMouseLeave={() => setToastPaused(false)}
+            onFocusCapture={() => setToastPaused(true)}
+            onBlurCapture={() => setToastPaused(false)}
+            className="pointer-events-auto surface-elevated px-3.5 py-2.5 shadow-xl flex items-start gap-2.5 text-sm"
+            style={{
+              borderColor: toast.isError ? "var(--danger-border)" : "var(--border-strong)",
+            }}
           >
-            {toast.msg}
+            {toast.isError ? (
+              <AlertCircle className="w-4 h-4 text-danger shrink-0 mt-0.5" aria-hidden="true" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 text-success shrink-0 mt-0.5" aria-hidden="true" />
+            )}
+            <span className="min-w-0 flex-1 font-medium leading-snug" style={{ color: "var(--text)" }}>
+              {toast.msg}
+            </span>
+            <button
+              type="button"
+              onClick={() => setToast(null)}
+              aria-label="Dismiss notification"
+              className="shrink-0 p-0.5 rounded hover:bg-white/10 cursor-pointer"
+              style={{ color: "var(--muted)" }}
+            >
+              <X className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
           </div>
         )}
       </div>

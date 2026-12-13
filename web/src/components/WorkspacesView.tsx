@@ -88,7 +88,8 @@ export function WorkspacesView({
     return (
       <div className="card p-8 text-center space-y-2">
         <TerminalSquare className="w-8 h-8 mx-auto" style={{ color: "var(--muted)" }} />
-        <h2 className="text-lg font-semibold">MCP Server Control Socket Offline</h2>
+        <h1 className="text-xl font-semibold tracking-tight">Workspaces</h1>
+        <h2 className="text-base font-semibold">MCP Server Control Socket Offline</h2>
         <p className="text-sm max-w-md mx-auto" style={{ color: "var(--muted)" }}>
           Start <code>mcp-term serve</code> from the Overview tab to inspect live Task Workspaces,
           toggle per-workspace Mode Overrides, or kill running PTY Sessions.
@@ -101,10 +102,10 @@ export function WorkspacesView({
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-lg font-bold">
-            Active Task Workspaces ({snapshot.workspaces.length})
-          </h2>
-          <p className="text-xs" style={{ color: "var(--muted)" }}>
+          <h1 className="text-xl font-semibold tracking-tight tabular-nums">
+            Workspaces ({snapshot.workspaces.length})
+          </h1>
+          <p className="text-xs sm:text-sm" style={{ color: "var(--muted)" }}>
             Non-sandbox Task Workspaces can switch live between <code>allowlist</code> and{" "}
             <code>unrestricted</code>. Sandbox Task Workspaces must be closed and reopened to change isolation.
           </p>

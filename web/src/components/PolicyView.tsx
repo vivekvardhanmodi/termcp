@@ -253,7 +253,7 @@ export function PolicyView({
     <form onSubmit={handleSave} className="space-y-6" aria-label="Security Policy and Configuration">
       <div className="sticky top-0 z-10 py-2 flex flex-wrap items-center justify-between gap-3 backdrop-blur-sm" style={{ backgroundColor: "color-mix(in srgb, var(--bg) 88%, transparent)" }}>
         <div>
-          <h2 className="text-lg font-bold">Policy &amp; Configuration</h2>
+          <h1 className="text-xl font-semibold tracking-tight">Policy &amp; Configuration</h1>
           <p className="text-xs mono" style={{ color: "var(--muted)" }}>
             {snapshot.config_path}
           </p>

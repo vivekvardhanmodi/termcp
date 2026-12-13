@@ -150,11 +150,18 @@ export function SetupView({ snapshot, onNotify, onRefresh }: SetupViewProps) {
 
   return (
     <div className="space-y-6 max-w-4xl">
+      <div>
+        <h1 className="text-xl font-semibold tracking-tight">Setup &amp; Secrets</h1>
+        <p className="text-xs sm:text-sm" style={{ color: "var(--muted)" }}>
+          Initialize runtime directories, OAuth credentials, and cryptographic keys.
+        </p>
+      </div>
+
       {/* Checklist & URLs */}
       <section className="card p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-lg font-bold">Runtime Initialization &amp; Onboarding</h2>
+            <h2 className="text-base font-semibold tracking-tight">Runtime Initialization &amp; Onboarding</h2>
             <p className="text-xs mono" style={{ color: "var(--muted)" }}>
               {secrets.path}
             </p>

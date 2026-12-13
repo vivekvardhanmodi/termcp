@@ -126,6 +126,13 @@ export function AuditView({ snapshot, onNotify }: AuditViewProps) {
 
   return (
     <div className="space-y-5">
+      <div>
+        <h1 className="text-xl font-semibold tracking-tight">Audit Log</h1>
+        <p className="text-xs sm:text-sm" style={{ color: "var(--muted)" }}>
+          Inspect allowed, blocked, and timed-out MCP tool invocations.
+        </p>
+      </div>
+
       {/* Telemetry Cards */}
       <section
         className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3"
