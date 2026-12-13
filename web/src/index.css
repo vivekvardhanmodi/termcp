@@ -35,6 +35,10 @@
   --danger-border-dark: rgba(248, 113, 113, 0.35);
   --warning-light: #b45309;
   --warning-dark: #fbbf24;
+  --warning-surface-light: rgba(180, 83, 9, 0.08);
+  --warning-surface-dark: rgba(251, 191, 36, 0.12);
+  --warning-border-light: rgba(180, 83, 9, 0.3);
+  --warning-border-dark: rgba(251, 191, 36, 0.35);
   --success-light: #047857;
   --success-dark: #34d399;
   --info-light: #1d4ed8;
@@ -69,6 +73,8 @@
   --danger-surface: var(--danger-surface-light);
   --danger-border: var(--danger-border-light);
   --warning: var(--warning-light);
+  --warning-surface: var(--warning-surface-light);
+  --warning-border: var(--warning-border-light);
   --success: var(--success-light);
   --info: var(--info-light);
   --nav-indicator: var(--nav-indicator-light);
@@ -94,6 +100,8 @@
     --danger-surface: var(--danger-surface-dark);
     --danger-border: var(--danger-border-dark);
     --warning: var(--warning-dark);
+    --warning-surface: var(--warning-surface-dark);
+    --warning-border: var(--warning-border-dark);
     --success: var(--success-dark);
     --info: var(--info-dark);
     --nav-indicator: var(--nav-indicator-dark);
@@ -120,6 +128,8 @@
     --danger-surface: light-dark(var(--danger-surface-light), var(--danger-surface-dark));
     --danger-border: light-dark(var(--danger-border-light), var(--danger-border-dark));
     --warning: light-dark(var(--warning-light), var(--warning-dark));
+    --warning-surface: light-dark(var(--warning-surface-light), var(--warning-surface-dark));
+    --warning-border: light-dark(var(--warning-border-light), var(--warning-border-dark));
     --success: light-dark(var(--success-light), var(--success-dark));
     --info: light-dark(var(--info-light), var(--info-dark));
     --nav-indicator: light-dark(var(--nav-indicator-light), var(--nav-indicator-dark));
@@ -151,6 +161,8 @@
   --danger-surface: var(--danger-surface-light);
   --danger-border: var(--danger-border-light);
   --warning: var(--warning-light);
+  --warning-surface: var(--warning-surface-light);
+  --warning-border: var(--warning-border-light);
   --success: var(--success-light);
   --info: var(--info-light);
   --nav-indicator: var(--nav-indicator-light);
@@ -178,6 +190,8 @@
   --danger-surface: var(--danger-surface-dark);
   --danger-border: var(--danger-border-dark);
   --warning: var(--warning-dark);
+  --warning-surface: var(--warning-surface-dark);
+  --warning-border: var(--warning-border-dark);
   --success: var(--success-dark);
   --info: var(--info-dark);
   --nav-indicator: var(--nav-indicator-dark);
@@ -395,6 +409,7 @@ dialog::backdrop {
     line-height: 1.25rem;
     min-height: 36px;
     box-sizing: border-box;
+    scroll-margin-top: 6rem;
   }
 
   @media (pointer: coarse) {
@@ -479,6 +494,11 @@ dialog::backdrop {
   .bg-danger-surface {
     background-color: var(--danger-surface);
     border-color: var(--danger-border);
+  }
+
+  .bg-warning-surface {
+    background-color: var(--warning-surface);
+    border-color: var(--warning-border);
   }
 
   .badge-info,

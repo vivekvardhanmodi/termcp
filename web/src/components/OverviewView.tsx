@@ -137,10 +137,10 @@ export function OverviewView({
       {serve.restart_required_for_secrets && (
         <div
           role="alert"
-          className="card p-4 border-amber-500/60 bg-amber-500/10 flex flex-wrap items-center justify-between gap-3"
+          className="card p-4 bg-warning-surface flex flex-wrap items-center justify-between gap-3"
         >
           <div className="flex items-center gap-3">
-            <ShieldAlert className="w-5 h-5 text-amber-500 shrink-0" />
+            <ShieldAlert className="w-5 h-5 text-warning shrink-0" aria-hidden="true" />
             <div>
               <p className="font-semibold text-sm">Server restart required</p>
               <p className="text-xs" style={{ color: "var(--muted)" }}>
@@ -382,11 +382,15 @@ export function OverviewView({
             </dl>
 
             {tunnel.raw && (
-              <details className="text-xs">
+              <details className="text-xs group">
                 <summary
-                  className="cursor-pointer select-none inline-flex items-center gap-1"
+                  className="cursor-pointer select-none inline-flex items-center gap-1 list-none [&::-webkit-details-marker]:hidden"
                   style={{ color: "var(--muted)" }}
                 >
+                  <ChevronRight
+                    className="w-3.5 h-3.5 shrink-0 transition-transform group-open:rotate-90"
+                    aria-hidden="true"
+                  />
                   <span>Details</span>
                 </summary>
                 <pre
@@ -495,23 +499,24 @@ export function OverviewView({
               </div>
               <div className="py-2 flex items-center justify-between gap-3">
                 <dt style={{ color: "var(--muted)" }}>OAuth Status</dt>
-                <dd className={secrets.oauth_configured ? "text-success font-medium" : "text-warning font-medium"}>
-                  {secrets.oauth_configured ? "Configured" : "Incomplete"}
+                <dd>
+                  {secrets.oauth_configured ? (
+                    <span className="text-success font-medium">Configured</span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => onNavigate("setup")}
+                      className="text-warning font-medium hover:underline cursor-pointer"
+                    >
+                      Incomplete · Configure →
+                    </button>
+                  )}
                 </dd>
               </div>
             </dl>
           </div>
 
           <div className="space-y-2">
-            {!secrets.oauth_configured && (
-              <button
-                type="button"
-                onClick={() => onNavigate("setup")}
-                className="w-full text-left text-xs p-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 cursor-pointer"
-              >
-                OAuth setup incomplete — click to configure Google Client ID &amp; allowed email.
-              </button>
-            )}
             <button
               type="button"
               onClick={() => onNavigate("workspaces")}

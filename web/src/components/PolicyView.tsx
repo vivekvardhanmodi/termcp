@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useId, useState } from "react";
+import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 import { AlertTriangle, ChevronRight, Plus, Save, SearchCheck, Trash2, X } from "lucide-react";
 import { api } from "../api";
 import type { McpTermConfig, OverviewSnapshot, SecurityMode } from "../types";
@@ -114,6 +114,8 @@ export function PolicyView({
   onDirtyChange,
 }: PolicyViewProps) {
   const defaultModeHeadingId = useId();
+  const stickySentinelRef = useRef<HTMLDivElement | null>(null);
+  const [isSticky, setIsSticky] = useState(false);
   const [draft, setDraft] = useState<McpTermConfig>(() => structuredClone(snapshot.config));
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -152,6 +154,19 @@ export function PolicyView({
       setDraft(structuredClone(snapshot.config));
     }
   }, [snapshot.config, dirty]);
+
+  useEffect(() => {
+    const el = stickySentinelRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") return;
+    const io = new IntersectionObserver(
+      ([entry]) => {
+        setIsSticky(!entry.isIntersecting);
+      },
+      { threshold: 0 },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
 
   const escapeSet = new Set(snapshot.escape_binaries);
   const riskyAllowed = draft.allowlist.commands.filter((c) => escapeSet.has(c));
@@ -308,9 +323,15 @@ export function PolicyView({
 
   return (
     <form onSubmit={handleSave} className="space-y-5" aria-label="Security Policy and Configuration">
+      <div ref={stickySentinelRef} className="h-px -mb-5 pointer-events-none" aria-hidden="true" />
       <div
-        className="sticky top-0 z-10 py-3 border-b flex flex-wrap items-center justify-between gap-3"
-        style={{ backgroundColor: "var(--bg)", borderColor: "var(--border)" }}
+        className={`sticky top-0 z-10 py-3 flex flex-wrap items-center justify-between gap-3 transition-colors ${
+          isSticky ? "border-b shadow-sm" : ""
+        }`}
+        style={{
+          backgroundColor: "var(--bg)",
+          borderColor: isSticky ? "var(--border)" : "transparent",
+        }}
       >
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Policy &amp; Configuration</h1>
@@ -343,7 +364,7 @@ export function PolicyView({
       </div>
 
       {/* Default Security Mode */}
-      <section className="card p-5 space-y-3" aria-labelledby={defaultModeHeadingId}>
+      <section className="card p-5 space-y-3 scroll-mt-24" aria-labelledby={defaultModeHeadingId}>
         <h2 id={defaultModeHeadingId} className="text-base font-semibold tracking-tight">
           Default Security Mode
         </h2>
@@ -396,7 +417,7 @@ export function PolicyView({
       </section>
 
       {/* Per-Folder Mode Rules */}
-      <section className="card p-5 space-y-4">
+      <section className="card p-5 space-y-4 scroll-mt-24">
         <div>
           <h2 className="text-base font-semibold tracking-tight">Mode Rules</h2>
           <p className="text-xs" style={{ color: "var(--muted)" }}>
@@ -536,7 +557,7 @@ export function PolicyView({
 
       {/* Allowlist Policy */}
       <details
-        className="card p-5 group"
+        className="card p-5 group scroll-mt-24"
         open={openSections.allowlist}
         onToggle={(e) => {
           const next = e.currentTarget.open;
@@ -566,7 +587,7 @@ export function PolicyView({
 
         <div className="space-y-4 pt-4">
           {riskyAllowed.length > 0 && (
-            <div className="p-3 rounded-lg border border-amber-500/50 bg-amber-500/10 flex items-start gap-2.5 text-xs">
+            <div className="p-3 rounded-lg border bg-warning-surface flex items-start gap-2.5 text-xs">
               <AlertTriangle className="w-4 h-4 text-warning shrink-0 mt-0.5" aria-hidden="true" />
               <div>
                 <strong>Shell-escape binary warning:</strong>{" "}
@@ -586,10 +607,8 @@ export function PolicyView({
                 return (
                   <span
                     key={cmd}
-                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs mono border ${
-                      risky
-                        ? "border-amber-500/50 bg-amber-500/10 text-warning"
-                        : "surface-sub"
+                    className={`chip px-2 py-0.5 mono ${
+                      risky ? "bg-warning-surface text-warning" : ""
                     }`}
                   >
                     {cmd}
@@ -751,7 +770,7 @@ export function PolicyView({
 
       {/* Sandbox & Unrestricted */}
       <details
-        className="card p-5 group"
+        className="card p-5 group scroll-mt-24"
         open={openSections.sandbox}
         onToggle={(e) => {
           const next = e.currentTarget.open;
@@ -840,7 +859,7 @@ export function PolicyView({
 
       {/* Shell & Workspace Limits */}
       <details
-        className="card p-5 group"
+        className="card p-5 group scroll-mt-24"
         open={openSections.limits}
         onToggle={(e) => {
           const next = e.currentTarget.open;
@@ -1007,7 +1026,7 @@ export function PolicyView({
 
       {/* Extra Allowed Emails */}
       <details
-        className="card p-5 group"
+        className="card p-5 group scroll-mt-24"
         open={openSections.emails}
         onToggle={(e) => {
           const next = e.currentTarget.open;
@@ -1039,7 +1058,7 @@ export function PolicyView({
               {draft.allowed_emails.map((email) => (
                 <span
                   key={email}
-                  className="surface-sub px-2 py-0.5 rounded-md text-xs mono inline-flex items-center gap-1.5"
+                  className="chip px-2 py-0.5 mono"
                 >
                   {email}
                   <button

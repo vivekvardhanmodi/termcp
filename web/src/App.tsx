@@ -265,7 +265,7 @@ export function App() {
         {loadError && snapshot && (
           <div
             role="alert"
-            className="card p-3 mb-4 border-red-500/50 bg-red-500/10 flex flex-wrap items-center justify-between gap-3 text-sm"
+            className="card p-3 mb-4 bg-danger-surface flex flex-wrap items-center justify-between gap-3 text-sm"
           >
             <div className="min-w-0">
               <span className="font-semibold text-danger">Refresh error:</span>{" "}
