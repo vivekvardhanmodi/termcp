@@ -1,7 +1,9 @@
-import { type FormEvent, useEffect, useState } from "react";
-import { AlertTriangle, Plus, Save, SearchCheck, Trash2, X } from "lucide-react";
+import { type FormEvent, useEffect, useId, useState } from "react";
+import { AlertTriangle, ChevronRight, Plus, Save, SearchCheck, Trash2, X } from "lucide-react";
 import { api } from "../api";
 import type { McpTermConfig, OverviewSnapshot, SecurityMode } from "../types";
+import { formatDuration } from "../utils/duration";
+import { formatBytes, resolveDraftModeRule } from "../utils/policy";
 
 interface PolicyViewProps {
   snapshot: OverviewSnapshot;
@@ -25,6 +27,8 @@ function LimitNumberInput({
   min,
   step = 1,
   integer = true,
+  invalid = false,
+  describedBy,
   onCommit,
 }: {
   id: string;
@@ -32,6 +36,8 @@ function LimitNumberInput({
   min: number;
   step?: number;
   integer?: boolean;
+  invalid?: boolean;
+  describedBy?: string;
   onCommit: (next: number) => void;
 }) {
   const [text, setText] = useState(String(value));
@@ -50,13 +56,21 @@ function LimitNumberInput({
     return integer ? Math.round(parsed) : parsed;
   }
 
+  const typedNumber = text.trim() === "" ? null : Number(text);
+  const localInvalid =
+    focused && (typedNumber === null || !Number.isFinite(typedNumber) || typedNumber < min);
+  const isInvalid = invalid || localInvalid;
+
   return (
     <input
       id={id}
       type="number"
       min={min}
       step={step}
-      className="input-ctrl mono"
+      aria-invalid={isInvalid || undefined}
+      aria-describedby={describedBy}
+      className="input-ctrl mono tabular-nums"
+      style={isInvalid ? { borderColor: "var(--danger)" } : undefined}
       value={text}
       onFocus={() => setFocused(true)}
       onChange={(e) => {
@@ -99,9 +113,17 @@ export function PolicyView({
   onRefresh,
   onDirtyChange,
 }: PolicyViewProps) {
+  const defaultModeHeadingId = useId();
   const [draft, setDraft] = useState<McpTermConfig>(() => structuredClone(snapshot.config));
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+
+  const [openSections, setOpenSections] = useState(() => ({
+    allowlist: snapshot.config.mode === "allowlist",
+    sandbox: snapshot.config.mode !== "allowlist",
+    limits: false,
+    emails: false,
+  }));
 
   const [newCommand, setNewCommand] = useState("");
   const [newRoot, setNewRoot] = useState("");
@@ -114,6 +136,7 @@ export function PolicyView({
     effective_mode: string;
     matched_rule_root: string | null;
     source: string;
+    evaluatedOn: "draft" | "saved";
   } | null>(null);
 
   useEffect(() => {
@@ -133,6 +156,30 @@ export function PolicyView({
   const escapeSet = new Set(snapshot.escape_binaries);
   const riskyAllowed = draft.allowlist.commands.filter((c) => escapeSet.has(c));
 
+  const timeoutOrderInvalid =
+    draft.shell.default_timeout_seconds > draft.shell.max_timeout_seconds;
+  const defaultTimeoutError =
+    draft.shell.default_timeout_seconds < 1
+      ? "Must be at least 1s."
+      : timeoutOrderInvalid
+        ? `Cannot exceed Max Timeout (${draft.shell.max_timeout_seconds}s).`
+        : null;
+  const maxTimeoutError =
+    draft.shell.max_timeout_seconds < 1 ? "Must be at least 1s." : null;
+  const maxOutputBytesError =
+    draft.shell.max_output_bytes < 256 ? "Must be at least 256 B." : null;
+  const maxWorkspacesError =
+    draft.workspace.max_workspaces < 1 ? "Must be at least 1." : null;
+  const idleTtlError =
+    draft.workspace.idle_ttl_seconds < 0 ? "Must be 0s or greater." : null;
+  const hasLimitErrors = Boolean(
+    defaultTimeoutError ||
+      maxTimeoutError ||
+      maxOutputBytesError ||
+      maxWorkspacesError ||
+      idleTtlError,
+  );
+
   function updateDraft(updater: (prev: McpTermConfig) => McpTermConfig) {
     setDirty(true);
     setDraft((prev) => updater(structuredClone(prev)));
@@ -141,21 +188,17 @@ export function PolicyView({
   async function handleSave(e: FormEvent) {
     e.preventDefault();
     if (!dirty) return;
-    const { shell, workspace } = draft;
-    if (shell.default_timeout_seconds < 1 || shell.max_timeout_seconds < 1) {
-      onNotify("Shell timeouts must be at least 1 second.", true);
-      return;
-    }
-    if (shell.default_timeout_seconds > shell.max_timeout_seconds) {
-      onNotify("Default Timeout cannot exceed Max Timeout.", true);
-      return;
-    }
-    if (shell.max_output_bytes < 256) {
-      onNotify("Max Output Bytes must be at least 256.", true);
-      return;
-    }
-    if (workspace.max_workspaces < 1 || workspace.idle_ttl_seconds < 0) {
-      onNotify("Workspace limits are out of range.", true);
+    if (hasLimitErrors) {
+      setOpenSections((prev) => ({ ...prev, limits: true }));
+      onNotify(
+        defaultTimeoutError ||
+          maxTimeoutError ||
+          maxOutputBytesError ||
+          maxWorkspacesError ||
+          idleTtlError ||
+          "Fix validation errors before saving.",
+        true,
+      );
       return;
     }
 
@@ -240,18 +283,35 @@ export function PolicyView({
   }
 
   async function runPathTest() {
-    if (!testPath.trim()) return;
+    const trimmed = testPath.trim();
+    if (!trimmed) return;
+    if (dirty) {
+      const res = resolveDraftModeRule(trimmed, draft);
+      if (res) {
+        setTestResult({ ...res, evaluatedOn: "draft" });
+      }
+      return;
+    }
     try {
-      const res = await api.resolvePath(testPath.trim());
-      setTestResult(res);
+      const res = await api.resolvePath(trimmed);
+      setTestResult({ ...res, evaluatedOn: "saved" });
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), true);
     }
   }
 
+  const liveDraftResult =
+    dirty && testPath.trim() ? resolveDraftModeRule(testPath.trim(), draft) : null;
+  const displayedTestResult = liveDraftResult
+    ? { ...liveDraftResult, evaluatedOn: "draft" as const }
+    : testResult;
+
   return (
-    <form onSubmit={handleSave} className="space-y-6" aria-label="Security Policy and Configuration">
-      <div className="sticky top-0 z-10 py-2 flex flex-wrap items-center justify-between gap-3 backdrop-blur-sm" style={{ backgroundColor: "color-mix(in srgb, var(--bg) 88%, transparent)" }}>
+    <form onSubmit={handleSave} className="space-y-5" aria-label="Security Policy and Configuration">
+      <div
+        className="sticky top-0 z-10 py-3 border-b flex flex-wrap items-center justify-between gap-3"
+        style={{ backgroundColor: "var(--bg)", borderColor: "var(--border)" }}
+      >
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Policy &amp; Configuration</h1>
           <p className="text-xs mono" style={{ color: "var(--muted)" }}>
@@ -274,48 +334,71 @@ export function PolicyView({
           <button
             type="submit"
             disabled={saving || !dirty}
-            className="btn-primary text-sm inline-flex items-center gap-1.5"
+            className={dirty ? "btn-primary text-sm" : "btn-secondary text-sm"}
           >
-            <Save className="w-4 h-4" />
+            <Save className="w-4 h-4" aria-hidden="true" />
             {saving ? "Saving..." : dirty ? "Save Changes" : "Saved"}
           </button>
         </div>
       </div>
 
       {/* Default Security Mode */}
-      <fieldset className="card p-5 space-y-3">
-        <legend className="text-base font-semibold px-1">Default Security Mode</legend>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-          {(["allowlist", "sandbox", "unrestricted"] as SecurityMode[]).map((m) => (
-            <label
-              key={m}
-              className={`surface-sub p-3.5 cursor-pointer flex items-start gap-2.5 border ${
-                draft.mode === m ? "border-blue-500 ring-1 ring-blue-500" : ""
-              }`}
-            >
-              <input
-                type="radio"
-                name="default-mode"
-                value={m}
-                checked={draft.mode === m}
-                onChange={() => updateDraft((c) => ({ ...c, mode: m }))}
-                className="mt-1"
-              />
-              <div>
-                <div className="font-semibold mono text-sm">{m}</div>
-                <p className="text-xs mt-1" style={{ color: "var(--muted)" }}>
-                  {MODE_DESCRIPTIONS[m]}
-                </p>
-              </div>
-            </label>
-          ))}
+      <section className="card p-5 space-y-3" aria-labelledby={defaultModeHeadingId}>
+        <h2 id={defaultModeHeadingId} className="text-base font-semibold tracking-tight">
+          Default Security Mode
+        </h2>
+        <div
+          role="radiogroup"
+          aria-labelledby={defaultModeHeadingId}
+          className="grid grid-cols-1 md:grid-cols-3 gap-3"
+        >
+          {(["allowlist", "sandbox", "unrestricted"] as SecurityMode[]).map((m) => {
+            const selected = draft.mode === m;
+            return (
+              <label
+                key={m}
+                className={`p-3.5 rounded-lg cursor-pointer flex items-start gap-2.5 border transition-colors ${
+                  selected
+                    ? "border-[var(--accent)] ring-1 ring-[var(--accent)]"
+                    : "border-[var(--border)]"
+                }`}
+                style={{
+                  backgroundColor: selected
+                    ? "color-mix(in oklab, var(--accent) 8%, var(--surface-2))"
+                    : "var(--surface-2)",
+                }}
+              >
+                <input
+                  type="radio"
+                  name="default-mode"
+                  value={m}
+                  checked={selected}
+                  onChange={() => {
+                    updateDraft((c) => ({ ...c, mode: m }));
+                    setOpenSections((prev) => ({
+                      ...prev,
+                      allowlist: m === "allowlist" ? true : prev.allowlist,
+                      sandbox: m !== "allowlist" ? true : prev.sandbox,
+                    }));
+                  }}
+                  className="mt-1"
+                />
+                <div>
+                  <div className="font-semibold mono text-sm">{m}</div>
+                  <p className="text-xs mt-1" style={{ color: "var(--muted)" }}>
+                    {MODE_DESCRIPTIONS[m]}
+                  </p>
+                </div>
+              </label>
+            );
+          })}
         </div>
-      </fieldset>
+      </section>
 
       {/* Per-Folder Mode Rules */}
       <section className="card p-5 space-y-4">
         <div>
-          <h3 className="text-base font-semibold">Mode Rules</h3>
+          <h2 className="text-base font-semibold tracking-tight">Mode Rules</h2>
           <p className="text-xs" style={{ color: "var(--muted)" }}>
             Pin specific directories to a Security Mode (longest matching path wins). Folders pinned
             to <code>sandbox</code> isolate that folder as <code>/workspace</code>.
@@ -323,17 +406,20 @@ export function PolicyView({
         </div>
 
         {draft.mode_rules.length > 0 && (
-          <div className="space-y-2">
+          <div
+            className="border rounded-lg divide-y divide-[var(--border)]"
+            style={{ borderColor: "var(--border)" }}
+          >
             {draft.mode_rules.map((rule, idx) => (
               <div
                 key={`${rule.path}-${idx}`}
-                className="surface-sub p-2.5 flex flex-wrap items-center justify-between gap-2"
+                className="px-3 py-2.5 flex flex-wrap items-center justify-between gap-2"
               >
-                <span className="mono text-sm break-all">{rule.path}</span>
-                <div className="flex items-center gap-2">
+                <span className="mono text-sm break-all min-w-0">{rule.path}</span>
+                <div className="flex items-center gap-2 shrink-0">
                   <select
                     aria-label={`Security mode for ${rule.path}`}
-                    className="input-ctrl w-auto text-xs py-1 min-h-8 mono"
+                    className="input-ctrl w-auto min-w-40 shrink-0 text-xs py-1 min-h-8 mono"
                     value={rule.mode}
                     onChange={(e) =>
                       updateDraft((c) => {
@@ -349,7 +435,7 @@ export function PolicyView({
                   <button
                     type="button"
                     aria-label={`Remove rule ${rule.path}`}
-                    className="btn-secondary px-2 py-1 min-h-8 text-danger"
+                    className="btn-secondary px-2 py-1 min-h-8 text-danger shrink-0"
                     onClick={() =>
                       updateDraft((c) => {
                         c.mode_rules.splice(idx, 1);
@@ -357,7 +443,7 @@ export function PolicyView({
                       })
                     }
                   >
-                    <Trash2 className="w-4 h-4" />
+                    <Trash2 className="w-4 h-4" aria-hidden="true" />
                   </button>
                 </div>
               </div>
@@ -388,7 +474,7 @@ export function PolicyView({
           />
           <select
             aria-label="New rule Security Mode"
-            className="input-ctrl w-36 mono text-sm"
+            className="input-ctrl w-auto min-w-44 shrink-0 mono text-sm"
             value={newRuleMode}
             onChange={(e) => setNewRuleMode(e.target.value as SecurityMode)}
           >
@@ -398,18 +484,18 @@ export function PolicyView({
           </select>
           <button
             type="button"
-            className="btn-secondary inline-flex items-center gap-1 text-sm"
+            className="btn-secondary text-sm shrink-0"
             onClick={addModeRule}
           >
-            <Plus className="w-4 h-4" />
+            <Plus className="w-4 h-4" aria-hidden="true" />
             Add Rule
           </button>
         </div>
 
         {/* Live Path Resolution Tester */}
-        <div className="pt-2 border-t flex flex-wrap items-center gap-2" style={{ borderColor: "var(--border)" }}>
-          <label htmlFor="test-rule-path" className="text-xs font-medium">
-            Test path (saved config):
+        <div className="pt-3 border-t flex flex-wrap items-center gap-2" style={{ borderColor: "var(--border)" }}>
+          <label htmlFor="test-rule-path" className="text-xs font-medium shrink-0">
+            Test path ({dirty ? "draft" : "saved config"}):
           </label>
           <input
             id="test-rule-path"
@@ -430,206 +516,267 @@ export function PolicyView({
           />
           <button
             type="button"
-            className="btn-secondary text-xs inline-flex items-center gap-1"
+            className="btn-secondary min-h-8 px-2.5 py-1 text-xs shrink-0"
             onClick={runPathTest}
           >
-            <SearchCheck className="w-3.5 h-3.5" />
+            <SearchCheck className="w-3.5 h-3.5" aria-hidden="true" />
             Check
           </button>
-          {dirty && (
-            <span className="text-xs text-amber-500">
-              (unsaved edits not included until saved)
-            </span>
-          )}
-          {testResult && (
+          {displayedTestResult && (
             <span className="text-xs mono break-all">
-              → <strong>{testResult.effective_mode}</strong> ({testResult.source}
-              {testResult.matched_rule_root ? `: ${testResult.matched_rule_root}` : ""})
+              → <strong>{displayedTestResult.effective_mode}</strong> ({displayedTestResult.source}
+              {displayedTestResult.matched_rule_root
+                ? `: ${displayedTestResult.matched_rule_root}`
+                : ""}
+              {displayedTestResult.evaluatedOn === "draft" ? " · draft" : ""})
             </span>
           )}
         </div>
       </section>
 
-      {/* Mode 1: Allowlist */}
-      <section className="card p-5 space-y-4">
-        <h3 className="text-base font-semibold">Allowlist Settings (Mode 1)</h3>
-
-        {riskyAllowed.length > 0 && (
-          <div className="p-3 rounded-lg border border-amber-500/50 bg-amber-500/10 flex items-start gap-2.5 text-xs">
-            <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
-            <div>
-              <strong>Shell-escape binary warning:</strong>{" "}
-              <span className="mono">{riskyAllowed.join(", ")}</span> can invoke subshells or
-              arbitrary commands when allowlisted.
-            </div>
-          </div>
-        )}
-
-        <div className="space-y-2">
-          <span className="text-xs font-medium" style={{ color: "var(--muted)" }}>
-            Allowed Commands ({draft.allowlist.commands.length})
-          </span>
-          <div className="flex flex-wrap gap-1.5">
-            {draft.allowlist.commands.map((cmd) => {
-              const risky = escapeSet.has(cmd);
-              return (
-                <span
-                  key={cmd}
-                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs mono border ${
-                    risky
-                      ? "border-amber-500/50 bg-amber-500/10 text-warning"
-                      : "surface-sub"
-                  }`}
-                >
-                  {cmd}
-                  <button
-                    type="button"
-                    aria-label={`Remove command ${cmd}`}
-                    className="hover:text-[var(--danger)] cursor-pointer"
-                    onClick={() =>
-                      updateDraft((c) => {
-                        c.allowlist.commands = c.allowlist.commands.filter((x) => x !== cmd);
-                        return c;
-                      })
-                    }
-                  >
-                    <X className="w-3 h-3" />
-                  </button>
-                </span>
-              );
-            })}
-          </div>
-          <div className="flex gap-2">
-            <label htmlFor="add-allowlist-cmd" className="sr-only">
-              Add allowlist command
-            </label>
-            <input
-              id="add-allowlist-cmd"
-              type="text"
-              placeholder="e.g. pytest, rg, uv (space or comma separated)"
-              className="input-ctrl mono text-sm"
-              autoCorrect="off"
-              autoCapitalize="none"
-              spellCheck={false}
-              value={newCommand}
-              onChange={(e) => setNewCommand(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                  e.preventDefault();
-                  addCommand();
-                }
-              }}
+      {/* Allowlist Policy */}
+      <details
+        className="card p-5 group"
+        open={openSections.allowlist}
+        onToggle={(e) => {
+          const next = e.currentTarget.open;
+          setOpenSections((prev) => (prev.allowlist === next ? prev : { ...prev, allowlist: next }));
+        }}
+      >
+        <summary className="flex flex-wrap items-center justify-between gap-2 cursor-pointer select-none list-none [&::-webkit-details-marker]:hidden">
+          <span className="inline-flex items-center gap-2 font-semibold text-base tracking-tight">
+            <ChevronRight
+              className="w-4 h-4 shrink-0 transition-transform group-open:rotate-90"
+              style={{ color: "var(--muted)" }}
+              aria-hidden="true"
             />
-            <button type="button" className="btn-secondary text-sm" onClick={addCommand}>
-              Add
-            </button>
-          </div>
-        </div>
-
-        {/* Allowed Roots */}
-        <div className="space-y-2">
-          <span className="text-xs font-medium" style={{ color: "var(--muted)" }}>
-            Allowed Roots (empty = all host directories except protected config/data dirs)
+            <span>Allowlist Policy</span>
           </span>
-          {draft.allowlist.allowed_roots.map((root, idx) => (
-            <div key={`${root}-${idx}`} className="surface-sub px-3 py-1.5 flex items-center justify-between gap-2 text-xs mono">
-              <span className="break-all min-w-0">{root}</span>
+          <span className="text-xs tabular-nums flex items-center gap-2" style={{ color: "var(--muted)" }}>
+            <span>
+              {draft.allowlist.commands.length} commands · {draft.allowlist.allowed_roots.length} roots
+            </span>
+            {riskyAllowed.length > 0 && (
+              <span className="text-warning font-medium">
+                · {riskyAllowed.length} shell-escape
+              </span>
+            )}
+          </span>
+        </summary>
+
+        <div className="space-y-4 pt-4">
+          {riskyAllowed.length > 0 && (
+            <div className="p-3 rounded-lg border border-amber-500/50 bg-amber-500/10 flex items-start gap-2.5 text-xs">
+              <AlertTriangle className="w-4 h-4 text-warning shrink-0 mt-0.5" aria-hidden="true" />
+              <div>
+                <strong>Shell-escape binary warning:</strong>{" "}
+                <span className="mono">{riskyAllowed.join(", ")}</span> can invoke subshells or
+                arbitrary commands when allowlisted.
+              </div>
+            </div>
+          )}
+
+          <div className="space-y-2">
+            <span className="text-xs font-medium" style={{ color: "var(--muted)" }}>
+              Allowed Commands ({draft.allowlist.commands.length})
+            </span>
+            <div className="flex flex-wrap gap-1.5">
+              {draft.allowlist.commands.map((cmd) => {
+                const risky = escapeSet.has(cmd);
+                return (
+                  <span
+                    key={cmd}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs mono border ${
+                      risky
+                        ? "border-amber-500/50 bg-amber-500/10 text-warning"
+                        : "surface-sub"
+                    }`}
+                  >
+                    {cmd}
+                    <button
+                      type="button"
+                      aria-label={`Remove command ${cmd}`}
+                      className="hover:text-[var(--danger)] cursor-pointer"
+                      onClick={() =>
+                        updateDraft((c) => {
+                          c.allowlist.commands = c.allowlist.commands.filter((x) => x !== cmd);
+                          return c;
+                        })
+                      }
+                    >
+                      <X className="w-3 h-3" aria-hidden="true" />
+                    </button>
+                  </span>
+                );
+              })}
+            </div>
+            <div className="flex gap-2">
+              <label htmlFor="add-allowlist-cmd" className="sr-only">
+                Add allowlist command
+              </label>
+              <input
+                id="add-allowlist-cmd"
+                type="text"
+                placeholder="e.g. pytest, rg, uv (space or comma separated)"
+                className="input-ctrl mono text-sm"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                value={newCommand}
+                onChange={(e) => setNewCommand(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    addCommand();
+                  }
+                }}
+              />
               <button
                 type="button"
-                aria-label={`Remove allowed root ${root}`}
-                className="text-danger cursor-pointer shrink-0"
-                onClick={() =>
+                className="btn-secondary text-sm shrink-0"
+                onClick={addCommand}
+              >
+                Add
+              </button>
+            </div>
+          </div>
+
+          {/* Allowed Roots */}
+          <div className="space-y-2">
+            <span className="text-xs font-medium" style={{ color: "var(--muted)" }}>
+              Allowed Roots (empty = all host directories except protected config/data dirs)
+            </span>
+            {draft.allowlist.allowed_roots.length > 0 && (
+              <div
+                className="border rounded-lg divide-y divide-[var(--border)]"
+                style={{ borderColor: "var(--border)" }}
+              >
+                {draft.allowlist.allowed_roots.map((root, idx) => (
+                  <div
+                    key={`${root}-${idx}`}
+                    className="px-3 py-2 flex items-center justify-between gap-2 text-xs mono"
+                  >
+                    <span className="break-all min-w-0">{root}</span>
+                    <button
+                      type="button"
+                      aria-label={`Remove allowed root ${root}`}
+                      className="text-danger cursor-pointer shrink-0 p-1"
+                      onClick={() =>
+                        updateDraft((c) => {
+                          c.allowlist.allowed_roots.splice(idx, 1);
+                          return c;
+                        })
+                      }
+                    >
+                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="flex gap-2">
+              <label htmlFor="add-allowed-root" className="sr-only">
+                Add allowed root directory
+              </label>
+              <input
+                id="add-allowed-root"
+                type="text"
+                placeholder="/home/user/Projects"
+                className="input-ctrl mono text-sm"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                value={newRoot}
+                onChange={(e) => setNewRoot(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    addAllowedRoot();
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="btn-secondary text-sm shrink-0"
+                onClick={addAllowedRoot}
+              >
+                Add Root
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-6 text-sm pt-1">
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={draft.allowlist.allow_cd}
+                onChange={(e) =>
                   updateDraft((c) => {
-                    c.allowlist.allowed_roots.splice(idx, 1);
+                    c.allowlist.allow_cd = e.target.checked;
                     return c;
                   })
                 }
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          ))}
-          <div className="flex gap-2">
-            <label htmlFor="add-allowed-root" className="sr-only">
-              Add allowed root directory
+              />
+              <span>Allow <code>cd</code></span>
             </label>
-            <input
-              id="add-allowed-root"
-              type="text"
-              placeholder="/home/user/Projects"
-              className="input-ctrl mono text-sm"
-              autoCorrect="off"
-              autoCapitalize="none"
-              spellCheck={false}
-              value={newRoot}
-              onChange={(e) => setNewRoot(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                  e.preventDefault();
-                  addAllowedRoot();
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={draft.allowlist.allow_redirects}
+                onChange={(e) =>
+                  updateDraft((c) => {
+                    c.allowlist.allow_redirects = e.target.checked;
+                    return c;
+                  })
                 }
-              }}
-            />
-            <button
-              type="button"
-              className="btn-secondary text-sm"
-              onClick={addAllowedRoot}
-            >
-              Add Root
-            </button>
+              />
+              <span>Allow redirects (<code>&gt;</code>, <code>&gt;&gt;</code>)</span>
+            </label>
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={draft.allowlist.block_sudo}
+                onChange={(e) =>
+                  updateDraft((c) => {
+                    c.allowlist.block_sudo = e.target.checked;
+                    return c;
+                  })
+                }
+              />
+              <span>Block <code>sudo</code></span>
+            </label>
           </div>
         </div>
+      </details>
 
-        <div className="flex flex-wrap gap-6 text-sm pt-1">
-          <label className="inline-flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={draft.allowlist.allow_cd}
-              onChange={(e) =>
-                updateDraft((c) => {
-                  c.allowlist.allow_cd = e.target.checked;
-                  return c;
-                })
-              }
+      {/* Sandbox & Unrestricted */}
+      <details
+        className="card p-5 group"
+        open={openSections.sandbox}
+        onToggle={(e) => {
+          const next = e.currentTarget.open;
+          setOpenSections((prev) => (prev.sandbox === next ? prev : { ...prev, sandbox: next }));
+        }}
+      >
+        <summary className="flex flex-wrap items-center justify-between gap-2 cursor-pointer select-none list-none [&::-webkit-details-marker]:hidden">
+          <span className="inline-flex items-center gap-2 font-semibold text-base tracking-tight">
+            <ChevronRight
+              className="w-4 h-4 shrink-0 transition-transform group-open:rotate-90"
+              style={{ color: "var(--muted)" }}
+              aria-hidden="true"
             />
-            <span>Allow <code>cd</code></span>
-          </label>
-          <label className="inline-flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={draft.allowlist.allow_redirects}
-              onChange={(e) =>
-                updateDraft((c) => {
-                  c.allowlist.allow_redirects = e.target.checked;
-                  return c;
-                })
-              }
-            />
-            <span>Allow redirects (<code>&gt;</code>, <code>&gt;&gt;</code>)</span>
-          </label>
-          <label className="inline-flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={draft.allowlist.block_sudo}
-              onChange={(e) =>
-                updateDraft((c) => {
-                  c.allowlist.block_sudo = e.target.checked;
-                  return c;
-                })
-              }
-            />
-            <span>Block <code>sudo</code></span>
-          </label>
-        </div>
-      </section>
+            <span>Sandbox &amp; Unrestricted</span>
+          </span>
+          <span className="text-xs mono" style={{ color: "var(--muted)" }}>
+            net {draft.sandbox.share_net ? "on" : "off"} · sudo{" "}
+            {draft.sandbox.block_sudo ? "blocked" : "allowed"}
+          </span>
+        </summary>
 
-      {/* Sandbox + Unrestricted + Limits + Allowed Emails */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <section className="card p-5 space-y-4">
-          <h3 className="text-base font-semibold">Sandbox &amp; Unrestricted</h3>
+        <div className="space-y-4 pt-4 max-w-2xl">
           <div className="space-y-1.5">
-            <label htmlFor="sb-workspace-dir" className="text-xs font-medium">
-              Default Sandbox Root (<code>sandbox.workspace_dir</code>)
+            <label htmlFor="sb-workspace-dir" className="text-xs font-medium block">
+              Default Sandbox Root (<code className="mono">sandbox.workspace_dir</code>)
             </label>
             <input
               id="sb-workspace-dir"
@@ -688,156 +835,262 @@ export function PolicyView({
               <span>Block <code>sudo</code> in Unrestricted</span>
             </label>
           </div>
-        </section>
+        </div>
+      </details>
 
-        <section className="card p-5 space-y-4">
-          <h3 className="text-base font-semibold">Shell &amp; Workspace Limits</h3>
-          <div className="grid grid-cols-2 gap-3 text-xs">
-            <div>
-              <label htmlFor="shell-default-to" className="font-medium block mb-1">
+      {/* Shell & Workspace Limits */}
+      <details
+        className="card p-5 group"
+        open={openSections.limits}
+        onToggle={(e) => {
+          const next = e.currentTarget.open;
+          setOpenSections((prev) => (prev.limits === next ? prev : { ...prev, limits: next }));
+        }}
+      >
+        <summary className="flex flex-wrap items-center justify-between gap-2 cursor-pointer select-none list-none [&::-webkit-details-marker]:hidden">
+          <span className="inline-flex items-center gap-2 font-semibold text-base tracking-tight">
+            <ChevronRight
+              className="w-4 h-4 shrink-0 transition-transform group-open:rotate-90"
+              style={{ color: "var(--muted)" }}
+              aria-hidden="true"
+            />
+            <span>Shell &amp; Workspace Limits</span>
+          </span>
+          <span className="text-xs tabular-nums" style={{ color: "var(--muted)" }}>
+            {draft.shell.default_timeout_seconds}s / {draft.shell.max_timeout_seconds}s ·{" "}
+            {formatBytes(draft.shell.max_output_bytes)} · {draft.workspace.max_workspaces} workspaces
+          </span>
+        </summary>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 pt-4 text-xs">
+          <div>
+            <div className="flex items-baseline justify-between gap-2 mb-1">
+              <label htmlFor="shell-default-to" className="font-medium">
                 Default Timeout (s)
               </label>
-              <LimitNumberInput
-                id="shell-default-to"
-                min={1}
-                value={draft.shell.default_timeout_seconds}
-                onCommit={(v) =>
-                  updateDraft((c) => {
-                    c.shell.default_timeout_seconds = Math.round(v);
-                    return c;
-                  })
-                }
-              />
+              <span className="tabular-nums" style={{ color: "var(--muted)" }}>
+                {formatDuration(draft.shell.default_timeout_seconds)}
+              </span>
             </div>
-            <div>
-              <label htmlFor="shell-max-to" className="font-medium block mb-1">
+            <LimitNumberInput
+              id="shell-default-to"
+              min={1}
+              invalid={Boolean(defaultTimeoutError)}
+              describedBy={defaultTimeoutError ? "shell-default-to-err" : undefined}
+              value={draft.shell.default_timeout_seconds}
+              onCommit={(v) =>
+                updateDraft((c) => {
+                  c.shell.default_timeout_seconds = Math.round(v);
+                  return c;
+                })
+              }
+            />
+            {defaultTimeoutError && (
+              <p id="shell-default-to-err" className="text-danger mt-1">
+                {defaultTimeoutError}
+              </p>
+            )}
+          </div>
+          <div>
+            <div className="flex items-baseline justify-between gap-2 mb-1">
+              <label htmlFor="shell-max-to" className="font-medium">
                 Max Timeout (s)
               </label>
-              <LimitNumberInput
-                id="shell-max-to"
-                min={1}
-                value={draft.shell.max_timeout_seconds}
-                onCommit={(v) =>
-                  updateDraft((c) => {
-                    c.shell.max_timeout_seconds = Math.round(v);
-                    return c;
-                  })
-                }
-              />
+              <span className="tabular-nums" style={{ color: "var(--muted)" }}>
+                {formatDuration(draft.shell.max_timeout_seconds)}
+              </span>
             </div>
-            <div>
-              <label htmlFor="shell-max-bytes" className="font-medium block mb-1">
+            <LimitNumberInput
+              id="shell-max-to"
+              min={1}
+              invalid={Boolean(maxTimeoutError)}
+              describedBy={maxTimeoutError ? "shell-max-to-err" : undefined}
+              value={draft.shell.max_timeout_seconds}
+              onCommit={(v) =>
+                updateDraft((c) => {
+                  c.shell.max_timeout_seconds = Math.round(v);
+                  return c;
+                })
+              }
+            />
+            {maxTimeoutError && (
+              <p id="shell-max-to-err" className="text-danger mt-1">
+                {maxTimeoutError}
+              </p>
+            )}
+          </div>
+          <div>
+            <div className="flex items-baseline justify-between gap-2 mb-1">
+              <label htmlFor="shell-max-bytes" className="font-medium">
                 Max Output Bytes
               </label>
-              <LimitNumberInput
-                id="shell-max-bytes"
-                min={256}
-                value={draft.shell.max_output_bytes}
-                onCommit={(v) =>
-                  updateDraft((c) => {
-                    c.shell.max_output_bytes = Math.round(v);
-                    return c;
-                  })
-                }
-              />
+              <span className="tabular-nums" style={{ color: "var(--muted)" }}>
+                {formatBytes(draft.shell.max_output_bytes)}
+              </span>
             </div>
-            <div>
-              <label htmlFor="ws-max" className="font-medium block mb-1">
-                Max Workspaces
-              </label>
-              <LimitNumberInput
-                id="ws-max"
-                min={1}
-                value={draft.workspace.max_workspaces}
-                onCommit={(v) =>
-                  updateDraft((c) => {
-                    c.workspace.max_workspaces = Math.round(v);
-                    return c;
-                  })
-                }
-              />
-            </div>
-            <div className="col-span-2">
-              <label htmlFor="ws-ttl" className="font-medium block mb-1">
-                Workspace Idle TTL (seconds)
-              </label>
-              <LimitNumberInput
-                id="ws-ttl"
-                min={0}
-                step={60}
-                integer={false}
-                value={draft.workspace.idle_ttl_seconds}
-                onCommit={(v) =>
-                  updateDraft((c) => {
-                    c.workspace.idle_ttl_seconds = v;
-                    return c;
-                  })
-                }
-              />
-            </div>
+            <LimitNumberInput
+              id="shell-max-bytes"
+              min={256}
+              invalid={Boolean(maxOutputBytesError)}
+              describedBy={maxOutputBytesError ? "shell-max-bytes-err" : undefined}
+              value={draft.shell.max_output_bytes}
+              onCommit={(v) =>
+                updateDraft((c) => {
+                  c.shell.max_output_bytes = Math.round(v);
+                  return c;
+                })
+              }
+            />
+            {maxOutputBytesError && (
+              <p id="shell-max-bytes-err" className="text-danger mt-1">
+                {maxOutputBytesError}
+              </p>
+            )}
           </div>
-        </section>
-      </div>
+          <div>
+            <label htmlFor="ws-max" className="font-medium block mb-1">
+              Max Workspaces
+            </label>
+            <LimitNumberInput
+              id="ws-max"
+              min={1}
+              invalid={Boolean(maxWorkspacesError)}
+              describedBy={maxWorkspacesError ? "ws-max-err" : undefined}
+              value={draft.workspace.max_workspaces}
+              onCommit={(v) =>
+                updateDraft((c) => {
+                  c.workspace.max_workspaces = Math.round(v);
+                  return c;
+                })
+              }
+            />
+            {maxWorkspacesError && (
+              <p id="ws-max-err" className="text-danger mt-1">
+                {maxWorkspacesError}
+              </p>
+            )}
+          </div>
+          <div>
+            <div className="flex items-baseline justify-between gap-2 mb-1">
+              <label htmlFor="ws-ttl" className="font-medium">
+                Workspace Idle TTL (s)
+              </label>
+              <span className="tabular-nums" style={{ color: "var(--muted)" }}>
+                {draft.workspace.idle_ttl_seconds === 0
+                  ? "never expires"
+                  : formatDuration(draft.workspace.idle_ttl_seconds)}
+              </span>
+            </div>
+            <LimitNumberInput
+              id="ws-ttl"
+              min={0}
+              step={60}
+              integer={false}
+              invalid={Boolean(idleTtlError)}
+              describedBy={idleTtlError ? "ws-ttl-err" : undefined}
+              value={draft.workspace.idle_ttl_seconds}
+              onCommit={(v) =>
+                updateDraft((c) => {
+                  c.workspace.idle_ttl_seconds = v;
+                  return c;
+                })
+              }
+            />
+            {idleTtlError && (
+              <p id="ws-ttl-err" className="text-danger mt-1">
+                {idleTtlError}
+              </p>
+            )}
+          </div>
+        </div>
+      </details>
 
       {/* Extra Allowed Emails */}
-      <section className="card p-5 space-y-3">
-        <div>
-          <h3 className="text-base font-semibold">Additional Allowed Emails (<code>config.toml</code>)</h3>
+      <details
+        className="card p-5 group"
+        open={openSections.emails}
+        onToggle={(e) => {
+          const next = e.currentTarget.open;
+          setOpenSections((prev) => (prev.emails === next ? prev : { ...prev, emails: next }));
+        }}
+      >
+        <summary className="flex flex-wrap items-center justify-between gap-2 cursor-pointer select-none list-none [&::-webkit-details-marker]:hidden">
+          <span className="inline-flex items-center gap-2 font-semibold text-base tracking-tight">
+            <ChevronRight
+              className="w-4 h-4 shrink-0 transition-transform group-open:rotate-90"
+              style={{ color: "var(--muted)" }}
+              aria-hidden="true"
+            />
+            <span>Additional Allowed Emails</span>
+          </span>
+          <span className="text-xs tabular-nums" style={{ color: "var(--muted)" }}>
+            {draft.allowed_emails.length}{" "}
+            {draft.allowed_emails.length === 1 ? "email" : "emails"}
+          </span>
+        </summary>
+
+        <div className="space-y-3 pt-4">
           <p className="text-xs" style={{ color: "var(--muted)" }}>
-            Combined with <code>ALLOWED_EMAIL</code> in <code>secrets.env</code>. Note: hot-reloaded on every tool call.
+            Combined with <code>ALLOWED_EMAIL</code> in <code>secrets.env</code> (<code>config.toml</code>{" "}
+            is hot-reloaded on every tool call).
           </p>
-        </div>
-        <div className="flex flex-wrap gap-1.5">
-          {draft.allowed_emails.map((email) => (
-            <span key={email} className="surface-sub px-2 py-0.5 rounded-md text-xs mono inline-flex items-center gap-1.5">
-              {email}
-              <button
-                type="button"
-                aria-label={`Remove email ${email}`}
-                className="hover:text-[var(--danger)] cursor-pointer"
-                onClick={() =>
-                  updateDraft((c) => {
-                    c.allowed_emails = c.allowed_emails.filter((x) => x !== email);
-                    return c;
-                  })
+          {draft.allowed_emails.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {draft.allowed_emails.map((email) => (
+                <span
+                  key={email}
+                  className="surface-sub px-2 py-0.5 rounded-md text-xs mono inline-flex items-center gap-1.5"
+                >
+                  {email}
+                  <button
+                    type="button"
+                    aria-label={`Remove email ${email}`}
+                    className="hover:text-[var(--danger)] cursor-pointer"
+                    onClick={() =>
+                      updateDraft((c) => {
+                        c.allowed_emails = c.allowed_emails.filter((x) => x !== email);
+                        return c;
+                      })
+                    }
+                  >
+                    <X className="w-3 h-3" aria-hidden="true" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+          <div className="flex gap-2 max-w-lg">
+            <label htmlFor="add-allowed-email" className="sr-only">
+              Add allowed email
+            </label>
+            <input
+              id="add-allowed-email"
+              type="text"
+              inputMode="email"
+              placeholder="user@gmail.com"
+              className="input-ctrl text-sm"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              value={newEmail}
+              onChange={(e) => setNewEmail(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  addAllowedEmail();
                 }
-              >
-                <X className="w-3 h-3" />
-              </button>
-            </span>
-          ))}
+              }}
+            />
+            <button
+              type="button"
+              className="btn-secondary text-sm shrink-0"
+              onClick={addAllowedEmail}
+            >
+              Add Email
+            </button>
+          </div>
         </div>
-        <div className="flex gap-2 max-w-lg">
-          <label htmlFor="add-allowed-email" className="sr-only">
-            Add allowed email
-          </label>
-          <input
-            id="add-allowed-email"
-            type="text"
-            inputMode="email"
-            placeholder="user@gmail.com"
-            className="input-ctrl text-sm"
-            autoCorrect="off"
-            autoCapitalize="none"
-            spellCheck={false}
-            value={newEmail}
-            onChange={(e) => setNewEmail(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                e.preventDefault();
-                addAllowedEmail();
-              }
-            }}
-          />
-          <button
-            type="button"
-            className="btn-secondary text-sm"
-            onClick={addAllowedEmail}
-          >
-            Add Email
-          </button>
-        </div>
-      </section>
+      </details>
     </form>
   );
 }
