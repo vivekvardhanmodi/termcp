@@ -7,9 +7,10 @@ import {
   useRef,
   useState,
 } from "react";
-import { ChevronDown, ChevronRight, RefreshCw, Search } from "lucide-react";
+import { ChevronDown, ChevronRight, Copy, Search } from "lucide-react";
 import { api } from "../api";
 import type { AuditRecord, AuditSummary, OverviewSnapshot } from "../types";
+import { extractCompactTime, getAuditStatus } from "../utils/audit";
 import {
   AUDIT_TIMEZONE_STORAGE_KEY,
   formatAuditTimestamp,
@@ -18,6 +19,13 @@ import {
   isValidTimeZone,
   loadSavedTimeZonePref,
 } from "../utils/timezone";
+
+const STATUS_TONE_CLASS = {
+  danger: "text-danger",
+  warning: "text-warning",
+  info: "text-info",
+  success: "text-success",
+} as const;
 
 interface AuditViewProps {
   snapshot: OverviewSnapshot;
@@ -32,6 +40,7 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
     () => filterPreset?.allowed ?? "all",
   );
   const [toolFilter, setToolFilter] = useState("all");
+  const [workspaceFilter, setWorkspaceFilter] = useState("all");
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [tail, setTail] = useState(100);
@@ -39,6 +48,11 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
     loadSavedTimeZonePref(),
   );
   const [loading, setLoading] = useState(false);
+  const [scrollIndicators, setScrollIndicators] = useState({
+    overflows: false,
+    canLeft: false,
+    canRight: false,
+  });
 
   const localTimeZone = useMemo(() => getLocalTimeZone(), []);
   const timezoneGroups = useMemo(() => getTimeZoneGroups(), []);
@@ -75,10 +89,32 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
 
   const requestSeqRef = useRef(0);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const tableWrapperRef = useRef<HTMLDivElement | null>(null);
+
+  const updateScrollIndicators = useCallback(() => {
+    const el = tableWrapperRef.current;
+    if (!el) return;
+    const horiz = el.scrollWidth > el.clientWidth + 1;
+    const vert = el.scrollHeight > el.clientHeight + 1;
+    const canLeft = horiz && el.scrollLeft > 2;
+    const canRight = horiz && el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
+    setScrollIndicators((prev) =>
+      prev.overflows === (horiz || vert) &&
+      prev.canLeft === canLeft &&
+      prev.canRight === canRight
+        ? prev
+        : { overflows: horiz || vert, canLeft, canRight },
+    );
+  }, []);
 
   useEffect(() => {
     if (filterPreset) {
       setAllowedFilter(filterPreset.allowed);
+      setModeFilter("all");
+      setToolFilter("all");
+      setWorkspaceFilter("all");
+      setQuery("");
+      setDebouncedQuery("");
     }
   }, [filterPreset]);
 
@@ -100,6 +136,7 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
           tail,
           mode: modeFilter,
           allowed: allowedFilter,
+          workspace_id: workspaceFilter !== "all" ? workspaceFilter : undefined,
           tool: toolFilter,
           q: debouncedQuery || undefined,
         },
@@ -122,7 +159,7 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
         setLoading(false);
       }
     }
-  }, [tail, modeFilter, allowedFilter, toolFilter, debouncedQuery, onNotify]);
+  }, [tail, modeFilter, allowedFilter, workspaceFilter, toolFilter, debouncedQuery, onNotify]);
 
   useEffect(() => {
     fetchAudit();
@@ -131,7 +168,58 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
     };
   }, [fetchAudit, snapshot.audit_summary.total_records]);
 
+  useEffect(() => {
+    const el = tableWrapperRef.current;
+    if (!el) return;
+    updateScrollIndicators();
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(updateScrollIndicators);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+  }, [records, expandedKey, updateScrollIndicators]);
+
   const tools = Object.keys(snapshot.audit_summary.tool_counts);
+  const workspaceIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const ws of snapshot.workspaces) {
+      if (ws.workspace_id) ids.add(ws.workspace_id);
+    }
+    for (const key of Object.keys(snapshot.audit_summary.workspace_command_counts ?? {})) {
+      if (key) ids.add(key);
+    }
+    for (const stat of snapshot.audit_summary.workspace_command_stats ?? []) {
+      if (stat.workspace_id) ids.add(stat.workspace_id);
+    }
+    return Array.from(ids).sort((a, b) => a.localeCompare(b));
+  }, [
+    snapshot.workspaces,
+    snapshot.audit_summary.workspace_command_counts,
+    snapshot.audit_summary.workspace_command_stats,
+  ]);
+
+  const hasActiveFilters =
+    query.trim() !== "" ||
+    modeFilter !== "all" ||
+    allowedFilter !== "all" ||
+    toolFilter !== "all" ||
+    workspaceFilter !== "all";
+
+  function resetFilters() {
+    setQuery("");
+    setDebouncedQuery("");
+    setModeFilter("all");
+    setAllowedFilter("all");
+    setToolFilter("all");
+    setWorkspaceFilter("all");
+  }
+
+  function copyText(label: string, text: string) {
+    navigator.clipboard
+      .writeText(text)
+      .then(() => onNotify(`Copied ${label} to clipboard.`))
+      .catch(() => onNotify(`Could not copy ${label}.`, true));
+  }
 
   return (
     <div className="space-y-5">
@@ -142,56 +230,74 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
         </p>
       </div>
 
-      {/* Telemetry Cards */}
+      {/* Telemetry Strip */}
       <section
-        className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3"
+        className="card grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 divide-y sm:divide-y-0 sm:divide-x divide-[var(--border)]"
+        style={{ borderColor: "var(--border)" }}
         aria-label="Audit Telemetry"
       >
-        <div className="card p-3.5">
+        <div className="p-3.5">
           <div className="text-xs" style={{ color: "var(--muted)" }}>
             Matching Calls
           </div>
-          <div className="text-xl font-bold mt-0.5">{totalMatching}</div>
+          <div className="text-lg font-semibold mt-0.5 tabular-nums">
+            {totalMatching}
+          </div>
         </div>
-        <div className="card p-3.5">
-          <div className="text-xs" style={{ color: "var(--muted)" }}>
+        <div className="p-3.5">
+          <div className="text-xs flex items-center gap-1.5" style={{ color: "var(--muted)" }}>
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" aria-hidden="true" />
             Allowed
           </div>
-          <div className="text-xl font-bold mt-0.5 tabular-nums text-success">
+          <div className="text-lg font-semibold mt-0.5 tabular-nums">
             {summary.allowed}
           </div>
         </div>
-        <div className="card p-3.5">
-          <div className="text-xs" style={{ color: "var(--muted)" }}>
+        <div className="p-3.5">
+          <div className="text-xs flex items-center gap-1.5" style={{ color: "var(--muted)" }}>
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${summary.blocked > 0 ? "bg-red-500" : "bg-zinc-500"}`}
+              aria-hidden="true"
+            />
             Blocked
           </div>
-          <div className="text-xl font-bold mt-0.5 tabular-nums text-danger">
+          <div
+            className={`text-lg font-semibold mt-0.5 tabular-nums ${
+              summary.blocked > 0 ? "text-danger" : ""
+            }`}
+          >
             {summary.blocked}
           </div>
         </div>
-        <div className="card p-3.5">
-          <div className="text-xs" style={{ color: "var(--muted)" }}>
-            Errors / Non-0
+        <div className="p-3.5">
+          <div className="text-xs flex items-center gap-1.5" style={{ color: "var(--muted)" }}>
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${
+                summary.nonzero_exits + summary.timed_out > 0 ? "bg-amber-500" : "bg-zinc-500"
+              }`}
+              aria-hidden="true"
+            />
+            Non-0 / Timeout
           </div>
-          <div className="text-xl font-bold mt-0.5 tabular-nums text-warning">
-            {summary.errors} / {summary.nonzero_exits}
+          <div className="text-lg font-semibold mt-0.5 tabular-nums">
+            {summary.nonzero_exits} / {summary.timed_out}
           </div>
         </div>
-        <div className="card p-3.5">
+        <div className="p-3.5">
           <div className="text-xs" style={{ color: "var(--muted)" }}>
             Latency p50
           </div>
-          <div className="text-xl font-bold mt-0.5 mono">
+          <div className="text-lg font-semibold mt-0.5 mono tabular-nums">
             {summary.p50_duration_ms !== null
               ? `${summary.p50_duration_ms}ms`
               : "—"}
           </div>
         </div>
-        <div className="card p-3.5">
+        <div className="p-3.5">
           <div className="text-xs" style={{ color: "var(--muted)" }}>
             Latency p95
           </div>
-          <div className="text-xl font-bold mt-0.5 mono">
+          <div className="text-lg font-semibold mt-0.5 mono tabular-nums">
             {summary.p95_duration_ms !== null
               ? `${summary.p95_duration_ms}ms`
               : "—"}
@@ -199,7 +305,7 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
         </div>
       </section>
 
-      {/* Filter Bar */}
+      {/* Primary Filter Bar */}
       <search>
         <form
           onSubmit={(e) => {
@@ -217,8 +323,9 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
             </label>
             <div className="relative">
               <Search
-                className="w-4 h-4 absolute left-3 top-3"
+                className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
                 style={{ color: "var(--muted)" }}
+                aria-hidden="true"
               />
               <input
                 id="audit-search"
@@ -243,7 +350,7 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
             </label>
             <select
               id="audit-mode"
-              className="input-ctrl text-sm"
+              className="input-ctrl w-auto min-w-36 text-sm"
               value={modeFilter}
               onChange={(e) => setModeFilter(e.target.value)}
             >
@@ -263,7 +370,7 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
             </label>
             <select
               id="audit-allowed"
-              className="input-ctrl text-sm"
+              className="input-ctrl w-auto min-w-28 text-sm"
               value={allowedFilter}
               onChange={(e) => setAllowedFilter(e.target.value)}
             >
@@ -282,7 +389,7 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
             </label>
             <select
               id="audit-tool"
-              className="input-ctrl text-sm"
+              className="input-ctrl w-auto min-w-32 text-sm"
               value={toolFilter}
               onChange={(e) => setToolFilter(e.target.value)}
             >
@@ -295,16 +402,61 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
             </select>
           </div>
 
-          <div>
-            <label
-              htmlFor="audit-tail"
-              className="text-xs font-medium block mb-1"
-            >
+          {workspaceIds.length > 0 && (
+            <div>
+              <label
+                htmlFor="audit-workspace"
+                className="text-xs font-medium block mb-1"
+              >
+                Workspace
+              </label>
+              <select
+                id="audit-workspace"
+                className="input-ctrl w-auto min-w-36 max-w-52 mono text-sm"
+                value={workspaceFilter}
+                onChange={(e) => setWorkspaceFilter(e.target.value)}
+              >
+                <option value="all">All workspaces</option>
+                {workspaceIds.map((wsId) => (
+                  <option key={wsId} value={wsId}>
+                    {wsId}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          <div className="flex items-center gap-2">
+            <button type="submit" className="btn-secondary text-sm">
+              Filter
+            </button>
+            {hasActiveFilters && (
+              <button
+                type="button"
+                className="btn-secondary text-sm"
+                onClick={resetFilters}
+              >
+                Reset
+              </button>
+            )}
+          </div>
+        </form>
+      </search>
+
+      {/* Table Utility Row */}
+      <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+        <span className="tabular-nums" style={{ color: "var(--muted)" }}>
+          Showing {records.length} of {totalMatching} matching records
+          {loading ? " · Updating..." : ""}
+        </span>
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-1.5">
+            <label htmlFor="audit-tail" style={{ color: "var(--muted)" }}>
               Limit
             </label>
             <select
               id="audit-tail"
-              className="input-ctrl text-sm"
+              className="input-ctrl w-auto min-h-8 h-8 py-0 px-2 text-xs tabular-nums"
               value={tail}
               onChange={(e) => setTail(Number(e.target.value))}
             >
@@ -314,17 +466,13 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
               <option value={500}>500</option>
             </select>
           </div>
-
-          <div>
-            <label
-              htmlFor="audit-timezone"
-              className="text-xs font-medium block mb-1"
-            >
+          <div className="flex items-center gap-1.5">
+            <label htmlFor="audit-timezone" style={{ color: "var(--muted)" }}>
               Timezone
             </label>
             <select
               id="audit-timezone"
-              className="input-ctrl text-sm max-w-56"
+              className="input-ctrl w-auto max-w-48 min-h-8 h-8 py-0 px-2 text-xs"
               value={timezonePref}
               onChange={(e) => handleTimezoneChange(e.target.value)}
             >
@@ -344,188 +492,267 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
               ))}
             </select>
           </div>
-
-          <button
-            type="submit"
-            className="btn-secondary inline-flex items-center gap-1.5 text-sm"
-          >
-            <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
-            Filter
-          </button>
-        </form>
-      </search>
+        </div>
+      </div>
 
       {/* Audit Table */}
-      <div
-        tabIndex={0}
-        role="region"
-        aria-labelledby={captionId}
-        className="table-wrapper scroller"
-      >
-        <table className="audit-table">
-          <caption id={captionId} className="sr-only">
-            Audit Records
-          </caption>
-          <thead>
-            <tr>
-              <th scope="col">Time</th>
-              <th scope="col">Tool / Workspace</th>
-              <th scope="col">Mode</th>
-              <th scope="col">Command</th>
-              <th scope="col">Status</th>
-              <th scope="col">Duration</th>
-            </tr>
-          </thead>
-          <tbody>
-            {records.length === 0 ? (
+      <div className="relative">
+        {scrollIndicators.canLeft && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-y-px left-px w-6 rounded-l-xl z-10"
+            style={{
+              background: "linear-gradient(to right, var(--surface), transparent)",
+            }}
+          />
+        )}
+        {scrollIndicators.canRight && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-y-px right-px w-6 rounded-r-xl z-10"
+            style={{
+              background: "linear-gradient(to left, var(--surface), transparent)",
+            }}
+          />
+        )}
+        <div
+          ref={tableWrapperRef}
+          tabIndex={scrollIndicators.overflows ? 0 : undefined}
+          onScroll={updateScrollIndicators}
+          role="region"
+          aria-labelledby={captionId}
+          className="table-wrapper scroller"
+        >
+          <table className="audit-table audit-log-table">
+            <caption id={captionId} className="sr-only">
+              Audit Records
+            </caption>
+            <thead>
               <tr>
-                <td
-                  colSpan={6}
-                  className="text-center py-8"
-                  style={{ color: "var(--muted)" }}
-                >
-                  No matching audit records found.
-                </td>
+                <th scope="col">Time</th>
+                <th scope="col">Tool / Workspace</th>
+                <th scope="col" className="col-mode">
+                  Mode
+                </th>
+                <th scope="col">Command</th>
+                <th scope="col">Status</th>
+                <th scope="col">Duration</th>
               </tr>
-            ) : (
-              records.map((rec, idx) => {
-                const rowKey = `${rec.timestamp}|${rec.workspace_id ?? ""}|${rec.session_id}|${rec.command}`;
-                const isExpanded = expandedKey === rowKey;
-                const formattedTime = formatAuditTimestamp(
-                  rec.timestamp,
-                  activeTimeZone,
-                );
-                return (
-                  <Fragment key={`${rowKey}-${idx}`}>
-                    <tr
-                      className="cursor-pointer"
-                      onClick={() => setExpandedKey(isExpanded ? null : rowKey)}
-                    >
-                      <td
-                        data-label="Time"
-                        className="mono text-xs whitespace-nowrap"
+            </thead>
+            <tbody>
+              {records.length === 0 ? (
+                <tr>
+                  <td
+                    colSpan={6}
+                    className="text-center py-8"
+                    style={{ color: "var(--muted)" }}
+                  >
+                    No matching audit records found.
+                  </td>
+                </tr>
+              ) : (
+                records.map((rec, idx) => {
+                  const rowKey = `${rec.timestamp}|${rec.workspace_id ?? ""}|${rec.session_id}|${rec.command}`;
+                  const isExpanded = expandedKey === rowKey;
+                  const formattedTime = formatAuditTimestamp(
+                    rec.timestamp,
+                    activeTimeZone,
+                  );
+                  const compactTime = extractCompactTime(formattedTime.dateTime);
+                  const status = getAuditStatus(rec);
+                  return (
+                    <Fragment key={`${rowKey}-${idx}`}>
+                      <tr
+                        className="audit-row cursor-pointer"
+                        onClick={() => setExpandedKey(isExpanded ? null : rowKey)}
                       >
-                        <button
-                          type="button"
-                          aria-expanded={isExpanded}
-                          aria-label={`${isExpanded ? "Collapse" : "Expand"} ${formattedTime.full} for ${rec.command}`}
-                          title={`${formattedTime.full}\nRecorded: ${rec.timestamp || "—"}`}
-                          className="inline-flex flex-wrap items-center gap-1 text-left cursor-pointer"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setExpandedKey(isExpanded ? null : rowKey);
-                          }}
-                        >
-                          {isExpanded ? (
-                            <ChevronDown className="w-3.5 h-3.5 shrink-0" />
-                          ) : (
-                            <ChevronRight className="w-3.5 h-3.5 shrink-0" />
-                          )}
-                          <span>{formattedTime.dateTime}</span>
-                          {formattedTime.zoneName && (
-                            <span style={{ color: "var(--muted)" }}>
-                              {formattedTime.zoneName}
-                            </span>
-                          )}
-                        </button>
-                      </td>
-                      <td
-                        data-label="Tool / Workspace"
-                        className="mono text-xs whitespace-nowrap"
-                      >
-                        <div>{rec.tool || "exec_command"}</div>
-                        <div style={{ color: "var(--muted)" }}>
-                          {rec.workspace_id || "—"}
-                        </div>
-                      </td>
-                      <td
-                        data-label="Mode"
-                        className="mono text-xs whitespace-nowrap"
-                      >
-                        {rec.mode}
-                      </td>
-                      <td data-label="Command" className="mono text-xs">
-                        <div className="max-w-md truncate" title={rec.command}>
-                          {rec.command}
-                        </div>
-                      </td>
-                      <td
-                        data-label="Status"
-                        className="text-xs whitespace-nowrap"
-                      >
-                        {rec.allowed ? (
-                          <span className="text-success font-semibold">
-                            OK
-                            {rec.exit_code !== null
-                              ? ` (${rec.exit_code})`
-                              : ""}
-                          </span>
-                        ) : (
-                          <span className="text-danger font-semibold">
-                            BLOCKED
-                          </span>
-                        )}
-                        {rec.timed_out && (
-                          <span className="text-warning"> · timeout</span>
-                        )}
-                        {rec.running && (
-                          <span className="text-info"> · yielded</span>
-                        )}
-                      </td>
-                      <td
-                        data-label="Duration"
-                        className="mono text-xs whitespace-nowrap"
-                      >
-                        {rec.duration_ms !== null
-                          ? `${rec.duration_ms}ms`
-                          : "—"}
-                      </td>
-                    </tr>
-                    {isExpanded && (
-                      <tr>
                         <td
-                          colSpan={6}
-                          className="p-4"
-                          style={{ backgroundColor: "var(--surface-2)" }}
+                          data-label="Time"
+                          className="mono text-xs whitespace-nowrap"
                         >
-                          <div className="space-y-2 text-xs">
-                            <div
-                              className="flex flex-wrap gap-4 mono"
-                              style={{ color: "var(--muted)" }}
-                            >
-                              <span>time: {formattedTime.full}</span>
-                              <span>recorded: {rec.timestamp || "—"}</span>
-                              <span>cwd: {rec.cwd || "—"}</span>
-                              <span>session: {rec.session_id || "—"}</span>
-                              {rec.user && <span>user: {rec.user}</span>}
-                              {rec.spillover_id && (
-                                <span>spillover: {rec.spillover_id}</span>
-                              )}
-                            </div>
-                            {rec.error && (
-                              <div className="p-2 rounded border bg-danger-surface text-danger mono">
-                                Error: {rec.error}
-                              </div>
+                          <button
+                            type="button"
+                            aria-expanded={isExpanded}
+                            aria-label={`${isExpanded ? "Collapse" : "Expand"} ${formattedTime.full} for ${rec.command}`}
+                            title={`${formattedTime.full}\nRecorded: ${rec.timestamp || "—"}`}
+                            className="inline-flex items-center gap-1 text-left cursor-pointer whitespace-nowrap"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setExpandedKey(isExpanded ? null : rowKey);
+                            }}
+                          >
+                            {isExpanded ? (
+                              <ChevronDown className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            ) : (
+                              <ChevronRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                             )}
-                            <pre
-                              className="p-3 rounded border mono overflow-auto max-h-64 whitespace-pre-wrap break-words"
-                              style={{
-                                backgroundColor: "var(--bg)",
-                                borderColor: "var(--border)",
-                              }}
-                            >
-                              {rec.output || "[No stdout/stderr recorded]"}
-                            </pre>
+                            <span className="tabular-nums">{compactTime}</span>
+                          </button>
+                        </td>
+                        <td
+                          data-label="Tool / Workspace"
+                          className="mono text-xs whitespace-nowrap"
+                        >
+                          <div>{rec.tool || "exec_command"}</div>
+                          <div style={{ color: "var(--muted)" }}>
+                            <span>{rec.workspace_id || "—"}</span>
+                            <span className="audit-inline-mode"> · {rec.mode}</span>
                           </div>
                         </td>
+                        <td
+                          data-label="Mode"
+                          className="col-mode mono text-xs whitespace-nowrap"
+                        >
+                          {rec.mode}
+                        </td>
+                        <td data-label="Command" className="mono text-xs">
+                          <div
+                            className="audit-cmd-text max-w-md truncate"
+                            title={rec.command}
+                          >
+                            {rec.command}
+                          </div>
+                        </td>
+                        <td
+                          data-label="Status"
+                          className="text-xs whitespace-nowrap"
+                        >
+                          <span className={`${STATUS_TONE_CLASS[status.tone]} font-semibold`}>
+                            {status.label}
+                          </span>
+                        </td>
+                        <td
+                          data-label="Duration"
+                          className="mono text-xs tabular-nums whitespace-nowrap"
+                        >
+                          {rec.duration_ms !== null
+                            ? `${rec.duration_ms}ms`
+                            : "—"}
+                        </td>
                       </tr>
-                    )}
-                  </Fragment>
-                );
-              })
-            )}
-          </tbody>
-        </table>
+                      {isExpanded && (
+                        <tr>
+                          <td
+                            colSpan={6}
+                            className="p-4"
+                            style={{ backgroundColor: "var(--surface-2)" }}
+                          >
+                            <div className="space-y-3 text-xs">
+                              <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1.5">
+                                <div className="flex items-baseline gap-2 min-w-0">
+                                  <dt className="shrink-0" style={{ color: "var(--muted)" }}>
+                                    Time
+                                  </dt>
+                                  <dd className="mono truncate" title={rec.timestamp || undefined}>
+                                    {formattedTime.full}
+                                  </dd>
+                                </div>
+                                <div className="flex items-baseline gap-2 min-w-0">
+                                  <dt className="shrink-0" style={{ color: "var(--muted)" }}>
+                                    CWD
+                                  </dt>
+                                  <dd className="mono break-all min-w-0">{rec.cwd || "—"}</dd>
+                                </div>
+                                <div className="flex items-baseline gap-2 min-w-0">
+                                  <dt className="shrink-0" style={{ color: "var(--muted)" }}>
+                                    Workspace
+                                  </dt>
+                                  <dd className="mono truncate">
+                                    {rec.workspace_id || "—"} ({rec.mode})
+                                  </dd>
+                                </div>
+                                <div className="flex items-baseline gap-2 min-w-0">
+                                  <dt className="shrink-0" style={{ color: "var(--muted)" }}>
+                                    Session
+                                  </dt>
+                                  <dd className="mono truncate">{rec.session_id || "—"}</dd>
+                                </div>
+                                {rec.user && (
+                                  <div className="flex items-baseline gap-2 min-w-0">
+                                    <dt className="shrink-0" style={{ color: "var(--muted)" }}>
+                                      User
+                                    </dt>
+                                    <dd className="mono truncate">{rec.user}</dd>
+                                  </div>
+                                )}
+                                {rec.spillover_id && (
+                                  <div className="flex items-baseline gap-2 min-w-0">
+                                    <dt className="shrink-0" style={{ color: "var(--muted)" }}>
+                                      Spillover
+                                    </dt>
+                                    <dd className="mono truncate">{rec.spillover_id}</dd>
+                                  </div>
+                                )}
+                              </dl>
+
+                              <div className="space-y-1">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-medium" style={{ color: "var(--muted)" }}>
+                                    Command
+                                  </span>
+                                  <button
+                                    type="button"
+                                    className="btn-secondary min-h-7 h-7 px-2 py-0 text-xs"
+                                    onClick={() => copyText("command", rec.command)}
+                                  >
+                                    <Copy className="w-3 h-3" aria-hidden="true" />
+                                    Copy Command
+                                  </button>
+                                </div>
+                                <pre
+                                  className="p-2.5 rounded border mono whitespace-pre-wrap break-all"
+                                  style={{
+                                    backgroundColor: "var(--bg)",
+                                    borderColor: "var(--border)",
+                                  }}
+                                >
+                                  {rec.command}
+                                </pre>
+                              </div>
+
+                              {rec.error && (
+                                <div className="p-2.5 rounded border bg-danger-surface text-danger mono">
+                                  Error: {rec.error}
+                                </div>
+                              )}
+
+                              <div className="space-y-1">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-medium" style={{ color: "var(--muted)" }}>
+                                    Output
+                                  </span>
+                                  {rec.output && (
+                                    <button
+                                      type="button"
+                                      className="btn-secondary min-h-7 h-7 px-2 py-0 text-xs"
+                                      onClick={() => copyText("output", rec.output)}
+                                    >
+                                      <Copy className="w-3 h-3" aria-hidden="true" />
+                                      Copy Output
+                                    </button>
+                                  )}
+                                </div>
+                                <pre
+                                  className="p-3 rounded border mono overflow-auto max-h-64 whitespace-pre-wrap break-words"
+                                  style={{
+                                    backgroundColor: "var(--bg)",
+                                    borderColor: "var(--border)",
+                                  }}
+                                >
+                                  {rec.output || "[No stdout/stderr recorded]"}
+                                </pre>
+                              </div>
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
   );

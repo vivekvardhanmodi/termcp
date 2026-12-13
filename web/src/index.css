@@ -287,6 +287,29 @@ dialog::backdrop {
   background-color: var(--surface-2);
 }
 
+.audit-table tbody tr.audit-row:focus-within {
+  background-color: var(--surface-2);
+  box-shadow: inset 2px 0 0 var(--focus-ring);
+}
+
+.audit-log-table .audit-inline-mode {
+  display: none;
+}
+
+@container (width < 880px) {
+  .audit-log-table .col-mode {
+    display: none;
+  }
+
+  .audit-log-table .audit-inline-mode {
+    display: inline;
+  }
+
+  .audit-log-table .audit-cmd-text {
+    max-width: 14rem;
+  }
+}
+
 @container (width < 640px) {
   .audit-table,
   .audit-table thead,
@@ -320,6 +343,14 @@ dialog::backdrop {
 
   .audit-table td[data-label="Time"] {
     white-space: normal;
+  }
+
+  .audit-log-table .col-mode {
+    display: block;
+  }
+
+  .audit-log-table .audit-cmd-text {
+    max-width: 100%;
   }
 }
 
