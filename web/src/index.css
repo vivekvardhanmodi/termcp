@@ -254,6 +254,7 @@ dialog::backdrop {
 }
 
 .table-wrapper.table-flush {
+  max-inline-size: calc(100% + 2.5rem);
   border: 0;
   border-top: 1px solid var(--border);
   border-radius: 0 0 0.75rem 0.75rem;
