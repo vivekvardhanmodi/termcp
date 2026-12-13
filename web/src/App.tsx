@@ -338,7 +338,12 @@ export function App() {
               />
             )}
             {tab === "setup" && (
-              <SetupView snapshot={snapshot} onNotify={notify} onRefresh={refresh} />
+              <SetupView
+                snapshot={snapshot}
+                onNotify={notify}
+                onRefresh={refresh}
+                onNavigate={navigateTo}
+              />
             )}
           </>
         )}
