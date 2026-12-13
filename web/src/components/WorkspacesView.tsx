@@ -1,11 +1,14 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { FolderLock, RefreshCw, Skull, TerminalSquare, Trash2 } from "lucide-react";
 import { api } from "../api";
-import type { OverviewSnapshot, WorkspaceInfo } from "../types";
+import type { OverviewSnapshot, WorkspaceCommandStat, WorkspaceInfo } from "../types";
+import { formatDuration } from "../utils/duration";
+import type { CommandTelemetry } from "../utils/telemetry";
 import { ConfirmDialog } from "./ConfirmDialog";
 
 interface WorkspacesViewProps {
   snapshot: OverviewSnapshot;
+  telemetry: CommandTelemetry | null;
   onNotify: (msg: string, isError?: boolean) => void;
   onRefresh: () => Promise<boolean>;
 }
@@ -18,11 +21,38 @@ const MODE_BADGE: Record<string, string> = {
 
 export function WorkspacesView({
   snapshot,
+  telemetry,
   onNotify,
   onRefresh,
 }: WorkspacesViewProps) {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [resetAllOpen, setResetAllOpen] = useState(false);
+  const [snapshotAtMs, setSnapshotAtMs] = useState<number>(() => Date.now());
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const now = Date.now();
+    setSnapshotAtMs(now);
+    setNowMs(now);
+  }, [snapshot]);
+
+  useEffect(() => {
+    if (snapshot.workspaces.length === 0) return;
+    const id = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [snapshot.workspaces.length]);
+
+  const elapsedSec = Math.max(0, (nowMs - snapshotAtMs) / 1000);
+
+  const commandStatsByWorkspace = useMemo(() => {
+    const map = new Map<string, WorkspaceCommandStat>();
+    for (const st of telemetry?.workspace_command_stats ?? []) {
+      map.set(st.workspace_id, st);
+    }
+    return map;
+  }, [telemetry]);
 
   async function runOp(key: string, fn: () => Promise<string | void>) {
     setBusyId(key);
@@ -107,7 +137,21 @@ export function WorkspacesView({
         </div>
       ) : (
         <div className="space-y-4">
-          {snapshot.workspaces.map((ws) => (
+          {snapshot.workspaces.map((ws) => {
+            const cmdStat = commandStatsByWorkspace.get(ws.workspace_id);
+            const totalCmds = cmdStat?.total_commands ?? 0;
+            const cmds1h = cmdStat?.commands_last_hour ?? 0;
+            const cmds1m = cmdStat?.commands_last_minute ?? 0;
+            const blockedCmds = cmdStat?.blocked_commands ?? 0;
+            const hasRunningSession = ws.sessions.some((s) => s.running);
+            const isBusy = ws.in_flight > 0 || hasRunningSession;
+            const wsAge =
+              typeof ws.age_seconds === "number" ? ws.age_seconds + elapsedSec : null;
+            const wsIdle = isBusy ? ws.idle_seconds : ws.idle_seconds + elapsedSec;
+            const wsTtl = isBusy
+              ? ws.ttl_remaining_seconds
+              : Math.max(0, ws.ttl_remaining_seconds - elapsedSec);
+            return (
             <article key={ws.workspace_id} className="card p-5 space-y-4">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="space-y-1 min-w-0">
@@ -137,9 +181,22 @@ export function WorkspacesView({
                       ? ` (Sandbox Root: ${ws.sandbox_root})`
                       : ""}
                   </p>
-                  <p className="text-xs" style={{ color: "var(--muted)" }}>
-                    Idle {ws.idle_seconds}s · TTL left {ws.ttl_remaining_seconds}s · In-flight:{" "}
-                    {ws.in_flight}
+                  <p className="text-xs tabular-nums" style={{ color: "var(--muted)" }}>
+                    <span title={wsAge !== null ? `Workspace age: ${formatDuration(wsAge, "long")}` : undefined}>
+                      Age {formatDuration(wsAge)}
+                    </span>{" "}
+                    · Idle {formatDuration(wsIdle)} · TTL left {formatDuration(wsTtl)} · In-flight:{" "}
+                    {ws.in_flight} · Commands:{" "}
+                    <span className="font-semibold" style={{ color: "var(--text)" }}>
+                      {totalCmds}
+                    </span>{" "}
+                    total ({cmds1h} in 1h, {cmds1m}/min)
+                    {blockedCmds > 0 && (
+                      <span className="text-red-500 font-semibold">
+                        {" "}
+                        · {blockedCmds} blocked
+                      </span>
+                    )}
                   </p>
                 </div>
 
@@ -219,13 +276,18 @@ export function WorkspacesView({
                   </p>
                 ) : (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                    {ws.sessions.map((sess) => (
+                    {ws.sessions.map((sess) => {
+                      const sessAge =
+                        typeof sess.age_seconds === "number"
+                          ? sess.age_seconds + elapsedSec
+                          : null;
+                      return (
                       <div
                         key={sess.session_id}
                         className="surface-sub p-3 flex items-center justify-between gap-2 text-xs"
                       >
                         <div className="min-w-0 space-y-0.5">
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             <span className="mono font-semibold">{sess.session_id}</span>
                             {sess.is_primary && (
                               <span className="px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-500">
@@ -238,6 +300,13 @@ export function WorkspacesView({
                               }
                             >
                               {sess.running ? "running" : sess.alive ? "idle" : "exited"}
+                            </span>
+                            <span
+                              className="tabular-nums"
+                              style={{ color: "var(--muted)" }}
+                              title={sessAge !== null ? `Session age: ${formatDuration(sessAge, "long")}` : undefined}
+                            >
+                              · age {formatDuration(sessAge)}
                             </span>
                           </div>
                           <div className="mono truncate" style={{ color: "var(--muted)" }}>
@@ -276,12 +345,14 @@ export function WorkspacesView({
                           </button>
                         </div>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
             </article>
-          ))}
+            );
+          })}
         </div>
       )}
 

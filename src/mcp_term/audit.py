@@ -148,6 +148,22 @@ def _infer_tool_name(record: dict[str, Any]) -> str:
     return "exec_command"
 
 
+def _parse_audit_timestamp(raw: Any) -> datetime | None:
+    """Parses an ISO-8601 audit timestamp into a UTC-aware datetime, or None."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def _percentile(sorted_vals: list[float], pct: float) -> float | None:
     """Computes linear-interpolated percentile over an already-sorted list."""
     n = len(sorted_vals)
@@ -162,10 +178,29 @@ def _percentile(sorted_vals: list[float], pct: float) -> float | None:
     return round(val, 2)
 
 
-def summarize_audit_records(records: list[dict[str, Any]]) -> dict[str, Any]:
-    """Aggregates tool/command counts, errors, drops/resets, truncations, yields, and latency percentiles."""
+def summarize_audit_records(
+    records: list[dict[str, Any]],
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Aggregates tool/command counts, time-windowed rates, per-workspace counts, errors, and latencies."""
+    current_now = (
+        now.replace(tzinfo=timezone.utc)
+        if now is not None and now.tzinfo is None
+        else now.astimezone(timezone.utc)
+        if now is not None
+        else datetime.now(timezone.utc)
+    )
+
     tool_counts: dict[str, int] = {}
     command_counts: dict[str, int] = {}
+    workspace_stats: dict[str, dict[str, Any]] = {}
+    total_commands = 0
+    commands_last_hour = 0
+    commands_last_5m = 0
+    commands_last_minute = 0
+    commands_per_minute_buckets = [0] * 60
+
     allowed_count = 0
     blocked_count = 0
     error_count = 0
@@ -183,6 +218,60 @@ def summarize_audit_records(records: list[dict[str, Any]]) -> dict[str, Any]:
         cmd = str(r.get("command") or "").strip()
         if cmd:
             command_counts[cmd] = command_counts.get(cmd, 0) + 1
+
+        if tool_name == "exec_command":
+            total_commands += 1
+            raw_ws_id = r.get("workspace_id")
+            ws_key = (
+                raw_ws_id.strip()
+                if isinstance(raw_ws_id, str) and raw_ws_id.strip()
+                else "(unassigned)"
+            )
+            ws_entry = workspace_stats.get(ws_key)
+            if ws_entry is None:
+                ws_entry = {
+                    "workspace_id": ws_key,
+                    "total_commands": 0,
+                    "allowed_commands": 0,
+                    "blocked_commands": 0,
+                    "commands_last_hour": 0,
+                    "commands_last_minute": 0,
+                    "last_cwd": "",
+                    "last_command_at": None,
+                    "_last_ts": None,
+                }
+                workspace_stats[ws_key] = ws_entry
+
+            ws_entry["total_commands"] += 1
+            if r.get("allowed") is True:
+                ws_entry["allowed_commands"] += 1
+            elif r.get("allowed") is False:
+                ws_entry["blocked_commands"] += 1
+
+            cwd_val = str(r.get("cwd") or "").strip()
+            ts = _parse_audit_timestamp(r.get("timestamp"))
+            if ts is not None:
+                prev_ts = ws_entry["_last_ts"]
+                if prev_ts is None or ts >= prev_ts:
+                    ws_entry["_last_ts"] = ts
+                    ws_entry["last_command_at"] = ts.isoformat()
+                    if cwd_val:
+                        ws_entry["last_cwd"] = cwd_val
+                age_sec = (current_now - ts).total_seconds()
+                # Allow minor clock skew (-5s) while counting commands in the past 60 minutes.
+                if -5.0 <= age_sec <= 3600.0:
+                    commands_last_hour += 1
+                    ws_entry["commands_last_hour"] += 1
+                    if age_sec <= 300.0:
+                        commands_last_5m += 1
+                    if age_sec <= 60.0:
+                        commands_last_minute += 1
+                        ws_entry["commands_last_minute"] += 1
+                    clamped_age = max(0.0, min(3599.999, age_sec))
+                    bucket_idx = 59 - int(clamped_age // 60)
+                    commands_per_minute_buckets[bucket_idx] += 1
+            elif cwd_val and not ws_entry["last_cwd"]:
+                ws_entry["last_cwd"] = cwd_val
 
         if r.get("allowed") is True:
             allowed_count += 1
@@ -217,9 +306,44 @@ def summarize_audit_records(records: list[dict[str, Any]]) -> dict[str, Any]:
     sorted_commands = dict(
         sorted(command_counts.items(), key=lambda kv: (-kv[1], kv[0]))
     )
+    sorted_ws_stats = sorted(
+        workspace_stats.values(),
+        key=lambda item: (-item["commands_last_hour"], -item["total_commands"], item["workspace_id"]),
+    )
+    workspace_command_stats = [
+        {
+            "workspace_id": item["workspace_id"],
+            "total_commands": item["total_commands"],
+            "allowed_commands": item["allowed_commands"],
+            "blocked_commands": item["blocked_commands"],
+            "commands_last_hour": item["commands_last_hour"],
+            "commands_last_minute": item["commands_last_minute"],
+            "commands_per_minute": round(item["commands_last_hour"] / 60.0, 2),
+            "last_cwd": item["last_cwd"],
+            "last_command_at": item["last_command_at"],
+        }
+        for item in sorted_ws_stats
+    ]
+    workspace_command_counts = {
+        item["workspace_id"]: item["total_commands"]
+        for item in sorted(
+            workspace_stats.values(),
+            key=lambda entry: (-entry["total_commands"], entry["workspace_id"]),
+        )
+    }
 
     return {
         "total_records": len(records),
+        "total_commands": total_commands,
+        "commands_last_hour": commands_last_hour,
+        "commands_last_5m": commands_last_5m,
+        "commands_last_minute": commands_last_minute,
+        "commands_per_minute": round(commands_last_hour / 60.0, 2),
+        "commands_per_minute_5m": round(commands_last_5m / 5.0, 2),
+        "commands_per_minute_1h": round(commands_last_hour / 60.0, 2),
+        "commands_per_minute_buckets": commands_per_minute_buckets,
+        "workspace_command_counts": workspace_command_counts,
+        "workspace_command_stats": workspace_command_stats,
         "allowed": allowed_count,
         "blocked": blocked_count,
         "errors": error_count,

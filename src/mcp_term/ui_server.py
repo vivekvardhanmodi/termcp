@@ -231,7 +231,7 @@ def create_ui_app(
     audit_cache_lock = threading.Lock()
     audit_cache: dict[str, Any] = {
         "key": None,
-        "summary": summarize_audit_records([]),
+        "records": [],
         "recent": [],
     }
 
@@ -277,9 +277,13 @@ def create_ui_app(
             if audit_cache["key"] != cache_key:
                 all_records = read_audit_records(tail=None)
                 audit_cache["key"] = cache_key
-                audit_cache["summary"] = summarize_audit_records(all_records)
+                audit_cache["records"] = all_records
                 audit_cache["recent"] = list(reversed(all_records[-25:]))
-            return audit_cache["summary"], audit_cache["recent"]
+            records = audit_cache["records"]
+            recent = audit_cache["recent"]
+
+        # Recompute outside the file cache miss so rolling 1h/1m command rates stay current as time passes.
+        return summarize_audit_records(records), recent
 
     async def _get_serve_and_workspaces() -> tuple[dict[str, Any], bool, list[dict[str, Any]]]:
         serve_status = await get_serve_status()
@@ -655,8 +659,13 @@ def create_ui_app(
                     "workspaces": [
                         {
                             **ws,
+                            "age_seconds": None,
                             "idle_seconds": None,
                             "ttl_remaining_seconds": None,
+                            "sessions": [
+                                {**sess, "age_seconds": None}
+                                for sess in ws.get("sessions", [])
+                            ],
                         }
                         for ws in snapshot.get("workspaces", [])
                     ],

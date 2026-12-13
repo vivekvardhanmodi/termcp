@@ -407,6 +407,7 @@ class Workspace:
     shell_manager: StatefulShellManager
     context_harness: ContextHarness
     last_used: float
+    created_at: float | None = None
     key: str | None = None
     spillover_dir: Path | None = None
     in_flight: int = 0
@@ -685,18 +686,21 @@ class WorkspaceManager:
         self._evict_if_full()
         ws_id = self._generate_id()
         spillover_dir = get_data_dir() / "spillover" / ws_id
+        now = self._clock()
 
         sm = StatefulShellManager(
             config_manager=self._config_manager,
             initial_cwd=initial_cwd,
             spillover_dir=spillover_dir,
+            clock=self._clock,
         )
         ws = Workspace(
             workspace_id=ws_id,
             root_path=initial_cwd,
             shell_manager=sm,
             context_harness=self._clone_context_harness(),
-            last_used=self._clock(),
+            last_used=now,
+            created_at=now,
             key=cleaned_key,
             spillover_dir=spillover_dir,
             host_root_path=host_root_path or sandbox_root or initial_cwd,
@@ -749,6 +753,8 @@ class WorkspaceManager:
             if ws.closing:
                 continue
             eff_cfg = ws.effective_config(cfg)
+            created_at = ws.created_at if ws.created_at is not None else ws.last_used
+            age_sec = max(0.0, now - created_at)
             idle_sec = max(0.0, now - ws.last_used)
             sessions = await ws.shell_manager.describe_sessions()
             snapshots.append(
@@ -765,6 +771,7 @@ class WorkspaceManager:
                     "mode_override": ws.mode_override,
                     "effective_mode": eff_cfg.mode,
                     "in_flight": ws.in_flight,
+                    "age_seconds": round(age_sec, 1),
                     "idle_seconds": round(idle_sec, 1),
                     "ttl_remaining_seconds": round(max(0.0, ttl - idle_sec), 1),
                     "loaded_skills": sorted(ws.context_harness._loaded_skills.keys()),

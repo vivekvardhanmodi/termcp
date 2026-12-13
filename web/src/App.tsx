@@ -16,6 +16,7 @@ import { OverviewView } from "./components/OverviewView";
 import { PolicyView } from "./components/PolicyView";
 import { SetupView } from "./components/SetupView";
 import { WorkspacesView } from "./components/WorkspacesView";
+import { useCommandTelemetry } from "./hooks/useCommandTelemetry";
 import type { OverviewSnapshot } from "./types";
 
 type TabId = "overview" | "workspaces" | "policy" | "audit" | "setup";
@@ -36,6 +37,7 @@ export function App() {
 
   const refreshReqIdRef = useRef(0);
   const refreshInFlightRef = useRef(0);
+  const commandTelemetry = useCommandTelemetry(snapshot);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -263,13 +265,19 @@ export function App() {
             {tab === "overview" && (
               <OverviewView
                 snapshot={snapshot}
+                telemetry={commandTelemetry}
                 onNotify={notify}
                 onRefresh={refresh}
                 onNavigate={navigateTo}
               />
             )}
             {tab === "workspaces" && (
-              <WorkspacesView snapshot={snapshot} onNotify={notify} onRefresh={refresh} />
+              <WorkspacesView
+                snapshot={snapshot}
+                telemetry={commandTelemetry}
+                onNotify={notify}
+                onRefresh={refresh}
+              />
             )}
             {tab === "policy" && (
               <PolicyView

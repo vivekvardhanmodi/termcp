@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import {
   Activity,
   Copy,
@@ -12,10 +12,12 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import type { OverviewSnapshot } from "../types";
+import { type CommandTelemetry, mergeWorkspaceCommandRows } from "../utils/telemetry";
 import { ConfirmDialog } from "./ConfirmDialog";
 
 interface OverviewViewProps {
   snapshot: OverviewSnapshot;
+  telemetry: CommandTelemetry | null;
   onNotify: (msg: string, isError?: boolean) => void;
   onRefresh: (refreshTunnel?: boolean) => Promise<boolean>;
   onNavigate: (tab: "overview" | "workspaces" | "policy" | "audit" | "setup") => void;
@@ -23,16 +25,26 @@ interface OverviewViewProps {
 
 export function OverviewView({
   snapshot,
+  telemetry,
   onNotify,
   onRefresh,
   onNavigate,
 }: OverviewViewProps) {
+  const cmdHeadingId = useId();
+  const wsTableCaptionId = useId();
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [killConfirmOpen, setKillConfirmOpen] = useState(false);
   const [servePort, setServePort] = useState(String(snapshot.serve.port || 8000));
   const [portEdited, setPortEdited] = useState(false);
 
   const { serve, tunnel, secrets, config, workspaces, audit_summary } = snapshot;
+
+  const mergedWorkspaces = useMemo(
+    () => mergeWorkspaceCommandRows(workspaces, telemetry?.workspace_command_stats ?? []),
+    [workspaces, telemetry],
+  );
+  const buckets = telemetry?.commands_per_minute_buckets ?? [];
+  const peakBucket = useMemo(() => Math.max(0, ...buckets), [buckets]);
   const serveHost = serve.host || "127.0.0.1";
   const uiPort =
     Number(window.location.port) || (window.location.protocol === "https:" ? 443 : 80);
@@ -430,6 +442,207 @@ export function OverviewView({
           </button>
         </section>
       </div>
+
+      {/* Command Activity & Workspace Breakdown */}
+      <section className="card p-5 space-y-4" aria-labelledby={cmdHeadingId}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 id={cmdHeadingId} className="text-base font-semibold">
+              Command Activity
+            </h2>
+            <p className="text-xs" style={{ color: "var(--muted)" }}>
+              Shell command throughput and per-workspace totals (<code>exec_command</code>)
+              {telemetry?.fromFallback && audit_summary.total_records > 1000
+                ? " · Sampled from latest 1,000 audit records"
+                : ""}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate("audit")}
+            className="btn-secondary text-xs px-3 py-1.5 min-h-8"
+          >
+            View Audit Log
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="surface-sub p-3.5">
+            <div className="text-xs" style={{ color: "var(--muted)" }}>
+              Commands (Past 1h)
+            </div>
+            <div className="text-2xl font-bold mt-0.5 tabular-nums">
+              {telemetry?.commands_last_hour ?? 0}
+            </div>
+            <div className="text-xs mt-1 tabular-nums" style={{ color: "var(--muted)" }}>
+              All-time: {telemetry?.total_commands ?? 0}
+            </div>
+          </div>
+
+          <div className="surface-sub p-3.5">
+            <div className="text-xs" style={{ color: "var(--muted)" }}>
+              Commands / min (1m)
+            </div>
+            <div className="text-2xl font-bold mt-0.5 tabular-nums">
+              {telemetry?.commands_last_minute ?? 0}
+              <span className="text-xs font-normal ml-1" style={{ color: "var(--muted)" }}>
+                /min
+              </span>
+            </div>
+            <div className="text-xs mt-1 tabular-nums" style={{ color: "var(--muted)" }}>
+              5m avg: {(telemetry?.commands_per_minute_5m ?? 0).toFixed(1)}/min
+            </div>
+          </div>
+
+          <div className="surface-sub p-3.5">
+            <div className="text-xs" style={{ color: "var(--muted)" }}>
+              Commands / min (1h avg)
+            </div>
+            <div className="text-2xl font-bold mt-0.5 tabular-nums">
+              {(telemetry?.commands_per_minute_1h ?? 0).toFixed(2)}
+              <span className="text-xs font-normal ml-1" style={{ color: "var(--muted)" }}>
+                /min
+              </span>
+            </div>
+            <div className="text-xs mt-1" style={{ color: "var(--muted)" }}>
+              Past 60 min average
+            </div>
+          </div>
+
+          <div className="surface-sub p-3.5 flex flex-col justify-between">
+            <div className="flex items-center justify-between text-xs" style={{ color: "var(--muted)" }}>
+              <span>60-Min Activity</span>
+              <span className="tabular-nums">Peak: {peakBucket}/m</span>
+            </div>
+            <div
+              role="img"
+              aria-label={`Commands per minute over the past 60 minutes, peak ${peakBucket} commands per minute`}
+              className="mt-2 h-9 flex items-end gap-px"
+            >
+              {(buckets.length === 60 ? buckets : new Array<number>(60).fill(0)).map((count, idx) => {
+                const heightPct = peakBucket > 0 && count > 0 ? Math.max(12, Math.round((count / peakBucket) * 100)) : 0;
+                const minsAgo = 59 - idx;
+                const label = minsAgo === 0 ? "Current minute" : `${minsAgo}m ago`;
+                return (
+                  <div
+                    key={idx}
+                    title={`${label}: ${count} command${count === 1 ? "" : "s"}`}
+                    className="flex-1 rounded-t-xs transition-[height]"
+                    style={{
+                      height: heightPct > 0 ? `${heightPct}%` : "2px",
+                      backgroundColor: count > 0 ? "var(--accent)" : "var(--border)",
+                      opacity: count > 0 ? 0.9 : 0.65,
+                    }}
+                  />
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        <div className="space-y-2">
+          <h3
+            id={wsTableCaptionId}
+            className="text-xs uppercase tracking-wider font-semibold"
+            style={{ color: "var(--muted)" }}
+          >
+            Commands by Workspace ({mergedWorkspaces.length})
+          </h3>
+          {mergedWorkspaces.length === 0 ? (
+            <div className="surface-sub p-4 text-xs text-center" style={{ color: "var(--muted)" }}>
+              No workspace commands recorded yet.
+            </div>
+          ) : (
+            <div
+              tabIndex={0}
+              role="region"
+              aria-labelledby={wsTableCaptionId}
+              className="table-wrapper scroller"
+              style={{ maxBlockSize: "min(360px, 50vh)" }}
+            >
+              <table className="audit-table">
+                <caption className="sr-only">Commands run from each workspace</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Workspace</th>
+                    <th scope="col">Directory</th>
+                    <th scope="col">Past 1h</th>
+                    <th scope="col">Cmd / min (1h)</th>
+                    <th scope="col">Total</th>
+                    <th scope="col">Blocked</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {mergedWorkspaces.map((row) => (
+                    <tr key={row.workspace_id}>
+                      <th scope="row" className="mono text-xs whitespace-nowrap font-semibold">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span>{row.workspace_id}</span>
+                          {row.is_active ? (
+                            <span className="px-1.5 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-500 border border-emerald-500/30">
+                              Active
+                            </span>
+                          ) : (
+                            <span
+                              className="px-1.5 py-0.5 rounded-full text-[11px] font-medium border"
+                              style={{ color: "var(--muted)", borderColor: "var(--border)" }}
+                            >
+                              Closed
+                            </span>
+                          )}
+                          {row.key && (
+                            <span className="text-[11px] font-normal" style={{ color: "var(--muted)" }}>
+                              key={row.key}
+                            </span>
+                          )}
+                        </div>
+                      </th>
+                      <td data-label="Directory" className="mono text-xs">
+                        <div className="max-w-xs truncate" title={row.directory || undefined}>
+                          {row.directory || "—"}
+                        </div>
+                      </td>
+                      <td
+                        data-label="Past 1h"
+                        className="mono text-xs font-semibold tabular-nums whitespace-nowrap"
+                      >
+                        {row.commands_last_hour}
+                      </td>
+                      <td
+                        data-label="Cmd / min (1h)"
+                        className="mono text-xs tabular-nums whitespace-nowrap"
+                      >
+                        {row.commands_per_minute.toFixed(2)}/m
+                        {row.commands_last_minute > 0 && (
+                          <span style={{ color: "var(--muted)" }}>
+                            {" "}
+                            ({row.commands_last_minute} in 1m)
+                          </span>
+                        )}
+                      </td>
+                      <td
+                        data-label="Total"
+                        className="mono text-xs font-semibold tabular-nums whitespace-nowrap"
+                      >
+                        {row.total_commands}
+                      </td>
+                      <td
+                        data-label="Blocked"
+                        className={`mono text-xs tabular-nums whitespace-nowrap ${
+                          row.blocked_commands > 0 ? "text-red-500 font-semibold" : ""
+                        }`}
+                        style={row.blocked_commands === 0 ? { color: "var(--muted)" } : undefined}
+                      >
+                        {row.blocked_commands}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </section>
 
       {/* Live Server Logs */}
       <section className="card p-5 space-y-3">

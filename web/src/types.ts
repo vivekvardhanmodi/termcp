@@ -92,6 +92,7 @@ export interface PtySessionInfo {
   spawned_mode: SecurityMode;
   sandbox_root: string | null;
   share_net: boolean | null;
+  age_seconds?: number;
 }
 
 export interface WorkspaceInfo {
@@ -107,6 +108,7 @@ export interface WorkspaceInfo {
   mode_override: "allowlist" | "unrestricted" | null;
   effective_mode: SecurityMode;
   in_flight: number;
+  age_seconds?: number;
   idle_seconds: number;
   ttl_remaining_seconds: number;
   loaded_skills: string[];
@@ -135,8 +137,30 @@ export interface AuditRecord {
   user: string | null;
 }
 
+export interface WorkspaceCommandStat {
+  workspace_id: string;
+  total_commands: number;
+  allowed_commands: number;
+  blocked_commands: number;
+  commands_last_hour: number;
+  commands_last_minute: number;
+  commands_per_minute: number;
+  last_cwd: string;
+  last_command_at: string | null;
+}
+
 export interface AuditSummary {
   total_records: number;
+  total_commands?: number;
+  commands_last_hour?: number;
+  commands_last_5m?: number;
+  commands_last_minute?: number;
+  commands_per_minute?: number;
+  commands_per_minute_5m?: number;
+  commands_per_minute_1h?: number;
+  commands_per_minute_buckets?: number[];
+  workspace_command_counts?: Record<string, number>;
+  workspace_command_stats?: WorkspaceCommandStat[];
   allowed: number;
   blocked: number;
   errors: number;

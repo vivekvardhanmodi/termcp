@@ -206,6 +206,11 @@ dialog::backdrop {
     padding: 0.25rem 0;
   }
 
+  .audit-table tbody th {
+    background-color: var(--surface-2);
+    font-weight: 600;
+  }
+
   .audit-table td[data-label]::before {
     content: attr(data-label) ": ";
     font-weight: 600;

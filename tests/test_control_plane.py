@@ -235,7 +235,21 @@ async def test_control_socket_and_ui_api(
             assert ov_data["ipc_connected"] is True
             assert len(ov_data["workspaces"]) == 1
             assert ov_data["workspaces"][0]["workspace_id"] == ws_id
-            assert any(s["session_id"] == sess_id and s["running"] for s in ov_data["workspaces"][0]["sessions"])
+            assert isinstance(ov_data["workspaces"][0]["age_seconds"], (int, float))
+            assert ov_data["workspaces"][0]["age_seconds"] >= 0
+            assert any(
+                s["session_id"] == sess_id
+                and s["running"]
+                and isinstance(s["age_seconds"], (int, float))
+                and s["age_seconds"] >= 0
+                for s in ov_data["workspaces"][0]["sessions"]
+            )
+            audit_summary = ov_data["audit_summary"]
+            assert audit_summary["total_commands"] >= 2
+            assert audit_summary["commands_last_hour"] >= 2
+            assert audit_summary["commands_per_minute_1h"] > 0
+            assert len(audit_summary["commands_per_minute_buckets"]) == 60
+            assert audit_summary["workspace_command_counts"][ws_id] >= 2
 
             # 4. Mode override + kill PTY session + close workspace via Control Plane API
             ov_mode = await client.post(

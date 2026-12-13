@@ -510,6 +510,7 @@ class PtySession:
     spawned_state: Tuple[str, str, bool]
     spawned_mode: str = "allowlist"
     is_primary: bool = True
+    created_at: float = field(default_factory=time.monotonic)
     running: bool = False
     pending_token: str | None = None
     pending_pattern: re.Pattern[bytes] | None = None
@@ -651,9 +652,11 @@ class StatefulShellManager:
         initial_cwd: str | None = None,
         spillover_dir: Path | str | None = None,
         config_resolver: Callable[[Config], Config] | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ):
         self.config_manager = config_manager or ConfigManager()
         self._config_resolver = config_resolver
+        self._clock = clock
         self.lock = asyncio.Lock()
         self.primary_session: PtySession | None = None
         self.sessions: dict[str, PtySession] = {}
@@ -713,11 +716,13 @@ class StatefulShellManager:
         """Returns JSON-serializable metadata for all active PTY sessions under self.lock."""
         async with self.lock:
             eff_mode = self._get_effective_config().mode
+            now = self._clock()
             items: list[dict[str, Any]] = []
             for sess in self.sessions.values():
                 if sess.closed:
                     continue
                 alive = sess.proc.poll() is None
+                age_sec = max(0.0, now - sess.created_at)
                 items.append(
                     {
                         "session_id": sess.session_id,
@@ -729,6 +734,7 @@ class StatefulShellManager:
                         "spawned_mode": eff_mode if sess.spawned_mode != "sandbox" else "sandbox",
                         "sandbox_root": sess.spawned_state[1] if sess.spawned_state[0] == "sandbox" else None,
                         "share_net": sess.spawned_state[2] if sess.spawned_state[0] == "sandbox" else None,
+                        "age_seconds": round(age_sec, 1),
                     }
                 )
             return items
@@ -934,6 +940,7 @@ class StatefulShellManager:
             spawned_state=state,
             spawned_mode=config.mode,
             is_primary=is_primary,
+            created_at=self._clock(),
         )
         self.sessions[sess_id] = session
         if self._closed:
