@@ -66,6 +66,8 @@ class _InotifyWatcher:
         | 0x00000400  # IN_DELETE_SELF
         | 0x00000800  # IN_MOVE_SELF
     )
+    _IN_DELETE_SELF = 0x00000400
+    _IN_MOVE_SELF = 0x00000800
     _IN_Q_OVERFLOW = 0x00004000
     _IN_IGNORED = 0x00008000
     _EVENT_STRUCT = struct.Struct("iIII")
@@ -75,7 +77,8 @@ class _InotifyWatcher:
         self._fd: int = -1
         self._libc: Any = None
         self._path_to_wd: dict[str, int] = {}
-        self._wd_to_path: dict[int, str] = {}
+        self._wd_to_paths: dict[int, set[str]] = {}
+        self._wd_inode: dict[int, tuple[int, int]] = {}
         self._wd_gen: dict[int, int] = {}
         self._global_gen: int = 0
         self._overflow_gen: int = 0
@@ -83,11 +86,17 @@ class _InotifyWatcher:
         if sys.platform != "linux":
             return
         try:
-            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            try:
+                libc = ctypes.CDLL(None, use_errno=True)
+                _ = libc.inotify_init1
+            except (OSError, AttributeError):
+                libc = ctypes.CDLL("libc.so.6", use_errno=True)
             libc.inotify_init1.argtypes = [ctypes.c_int]
             libc.inotify_init1.restype = ctypes.c_int
             libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
             libc.inotify_add_watch.restype = ctypes.c_int
+            libc.inotify_rm_watch.argtypes = [ctypes.c_int, ctypes.c_int]
+            libc.inotify_rm_watch.restype = ctypes.c_int
             fd = libc.inotify_init1(self._IN_NONBLOCK | self._IN_CLOEXEC)
             if fd >= 0:
                 self._libc = libc
@@ -95,6 +104,20 @@ class _InotifyWatcher:
                 self.enabled = True
         except Exception:
             self.enabled = False
+
+    def _evict_wd_locked(self, wd: int, *, rm_kernel_watch: bool = False) -> None:
+        if rm_kernel_watch and self._fd >= 0 and self._libc is not None:
+            try:
+                self._libc.inotify_rm_watch(self._fd, wd)
+            except Exception:
+                pass
+        old_paths = self._wd_to_paths.pop(wd, None)
+        if old_paths:
+            for p in old_paths:
+                if self._path_to_wd.get(p) == wd:
+                    del self._path_to_wd[p]
+        self._wd_inode.pop(wd, None)
+        self._wd_gen.pop(wd, None)
 
     def _drain_locked(self) -> None:
         fd = self._fd
@@ -108,6 +131,9 @@ class _InotifyWatcher:
             except BlockingIOError:
                 break
             except OSError:
+                # Fail closed on unexpected read errors
+                self._global_gen += 1
+                self._overflow_gen += 1
                 break
             if not buf:
                 break
@@ -122,16 +148,58 @@ class _InotifyWatcher:
                 else:
                     self._wd_gen[wd] = self._wd_gen.get(wd, 0) + 1
                     if mask & self._IN_IGNORED:
-                        old_path = self._wd_to_path.pop(wd, None)
-                        if old_path is not None and self._path_to_wd.get(old_path) == wd:
-                            del self._path_to_wd[old_path]
+                        self._evict_wd_locked(wd, rm_kernel_watch=False)
+                    elif mask & (self._IN_MOVE_SELF | self._IN_DELETE_SELF):
+                        # Directory was moved or unlinked; drop path bindings so a new dir
+                        # created at the same path gets a fresh watch descriptor.
+                        old_paths = self._wd_to_paths.pop(wd, None)
+                        if old_paths:
+                            for p in old_paths:
+                                if self._path_to_wd.get(p) == wd:
+                                    del self._path_to_wd[p]
+                        self._wd_inode.pop(wd, None)
 
     @staticmethod
     def _dirs_for_paths(paths: list[str]) -> set[str]:
         dirs: set[str] = set()
+        seen_prefixes: set[str] = set()
+
+        def _watch_symlink_hops(path_str: str) -> None:
+            # Watch parent dir of any symlink component along path_str (and its target chain)
+            cur_p = path_str
+            for _ in range(16):
+                parts = cur_p.split("/")
+                prefix = "/" if cur_p.startswith("/") else ""
+                found_link = False
+                for idx, part in enumerate(parts):
+                    if not part:
+                        continue
+                    nxt = f"/{part}" if prefix == "/" else (f"{prefix}/{part}" if prefix else part)
+                    if nxt not in seen_prefixes:
+                        seen_prefixes.add(nxt)
+                        try:
+                            lst = os.lstat(nxt)
+                            if stat.S_ISLNK(lst.st_mode):
+                                parent_dir = os.path.dirname(nxt)
+                                if parent_dir:
+                                    dirs.add(parent_dir)
+                                target = os.readlink(nxt)
+                                if not os.path.isabs(target):
+                                    target = os.path.normpath(os.path.join(parent_dir or ".", target))
+                                rest = "/".join(parts[idx + 1 :])
+                                cur_p = os.path.join(target, rest) if rest else target
+                                found_link = True
+                                break
+                        except OSError:
+                            break
+                    prefix = nxt
+                if not found_link:
+                    break
+
         for p in paths:
             if not p:
                 continue
+            _watch_symlink_hops(p)
             cur = p
             # If path exists as a directory, watch it AND its parent (in case it is renamed/deleted)
             try:
@@ -148,6 +216,7 @@ class _InotifyWatcher:
                         dirs.add(parent)
                     try:
                         real = os.path.realpath(cur)
+                        _watch_symlink_hops(real)
                         if os.path.isdir(real):
                             dirs.add(real)
                         rp = os.path.dirname(real)
@@ -179,22 +248,46 @@ class _InotifyWatcher:
         dirs = self._dirs_for_paths(paths)
         if not dirs:
             return None
+        # Stat directories outside the lock to verify inode identity
+        dir_inodes: list[tuple[str, tuple[int, int]]] = []
+        for d in dirs:
+            try:
+                st = os.stat(d)
+                if not stat.S_ISDIR(st.st_mode):
+                    return None
+                dir_inodes.append((d, (st.st_dev, st.st_ino)))
+            except OSError:
+                return None
         with self._lock:
             self._drain_locked()
             wds: list[tuple[int, int]] = []
-            for d in dirs:
+            for d, inode_key in dir_inodes:
                 wd = self._path_to_wd.get(d)
+                if wd is not None and self._wd_inode.get(wd) != inode_key:
+                    # Directory at path `d` was replaced with a different inode
+                    self._evict_wd_locked(wd, rm_kernel_watch=True)
+                    wd = None
                 if wd is None:
-                    if len(self._path_to_wd) >= _MAX_INOTIFY_WATCHES:
-                        return None
+                    while len(self._wd_to_paths) >= _MAX_INOTIFY_WATCHES:
+                        oldest_wd = next(iter(self._wd_to_paths))
+                        self._evict_wd_locked(oldest_wd, rm_kernel_watch=True)
                     wd = self._libc.inotify_add_watch(
                         self._fd, os.fsencode(d), self._IN_MASK
                     )
                     if wd < 0:
                         return None
                     self._path_to_wd[d] = wd
-                    self._wd_to_path[wd] = d
+                    self._wd_to_paths.setdefault(wd, set()).add(d)
+                    self._wd_inode[wd] = inode_key
                     self._wd_gen.setdefault(wd, 0)
+                else:
+                    # Refresh LRU order for wd
+                    paths_set = self._wd_to_paths.pop(wd, None)
+                    if paths_set is None:
+                        paths_set = {d}
+                    else:
+                        paths_set.add(d)
+                    self._wd_to_paths[wd] = paths_set
                 wds.append((wd, self._wd_gen.get(wd, 0)))
             return _InotifySnapshot(
                 global_gen=self._global_gen,
@@ -640,7 +733,7 @@ def _scan_skill_dir(
             sig = sk_lsig
 
         resolved_skill = Path(resolved_skill_str)
-        cache_key = (resolved_skill_str, sig)
+        cache_key = (resolved_skill_str, dirent.name, sig)
         meta: SkillMetadata | None = None
         if not _is_racy_sig(sig, now_ns):
             with _CACHE_LOCK:
@@ -875,8 +968,17 @@ class ContextHarness:
         *,
         _watch_paths: list[str] | None = None,
         _git_root_out: list[Path | None] | None = None,
+        _git_watch_paths_out: list[str] | None = None,
     ) -> tuple[str, list[dict[str, str]], str | None]:
         """Collects applicable global and project rules with strict per-root containment."""
+        if _watch_paths is not None:
+            if cwd:
+                _watch_paths.append(cwd)
+            if sandbox_workspace_dir:
+                _watch_paths.append(sandbox_workspace_dir)
+            _watch_paths.append(str(self.global_agents_dir))
+            if self.gemini_dir is not None:
+                _watch_paths.append(str(self.gemini_dir))
         host_cwd, boundary = self._resolve_host_cwd(cwd, mode, sandbox_workspace_dir)
         rule_files: list[tuple[str, Path, Path | None]] = []
         seen_paths: set[Path] = set()
@@ -912,11 +1014,17 @@ class ContextHarness:
         if self.gemini_dir is not None:
             _add_file("global", self.gemini_dir / "GEMINI.md", self.gemini_dir)
 
+        git_watch_paths: list[str] | None = [] if (_watch_paths is not None or _git_watch_paths_out is not None) else None
         git_root = (
-            find_git_root(host_cwd, boundary=boundary, _watch_paths=_watch_paths)
+            find_git_root(host_cwd, boundary=boundary, _watch_paths=git_watch_paths)
             if host_cwd
             else None
         )
+        if git_watch_paths:
+            if _watch_paths is not None:
+                _watch_paths.extend(git_watch_paths)
+            if _git_watch_paths_out is not None:
+                _git_watch_paths_out.extend(git_watch_paths)
         if _git_root_out is not None:
             _git_root_out.append(git_root)
         git_branch = read_git_branch(git_root, boundary=boundary, _watch_paths=_watch_paths)
@@ -1084,6 +1192,7 @@ class ContextHarness:
         delta: dict[str, Any] = {}
         cache_key = (cwd, mode, sandbox_workspace_dir)
         git_root_holder: list[Path | None] = []
+        git_watch_paths_holder: list[str] = []
 
         rules_fast_hit = (
             not force
@@ -1101,6 +1210,7 @@ class ContextHarness:
             if self._cached_git_branch:
                 delta["git_branch"] = self._cached_git_branch
         else:
+            read_start_ns = time.time_ns()
             raw_rule_paths: list[str] = []
             rules_hash, rules_payload, git_branch = self.collect_rules(
                 cwd,
@@ -1108,14 +1218,14 @@ class ContextHarness:
                 sandbox_workspace_dir,
                 _watch_paths=raw_rule_paths,
                 _git_root_out=git_root_holder,
+                _git_watch_paths_out=git_watch_paths_holder,
             )
-            snap_ns = time.time_ns()
             dedup_rule_paths = list(dict.fromkeys(raw_rule_paths))
             rule_watches: list[tuple[str, _STAT_SIG | None, _STAT_SIG | None]] = []
             rule_racy = False
             for p in dedup_rule_paths:
                 lsig, ssig = _watch_probe(p)
-                if _is_racy_sig(lsig, snap_ns) or _is_racy_sig(ssig, snap_ns):
+                if _is_racy_sig(lsig, read_start_ns) or _is_racy_sig(ssig, read_start_ns):
                     rule_racy = True
                 rule_watches.append((p, lsig, ssig))
             self._rules_cache_key = cache_key
@@ -1148,8 +1258,20 @@ class ContextHarness:
             )
         )
         if not skills_fast_hit:
+            skills_read_start_ns = time.time_ns()
             raw_skill_paths: list[str] = []
+            if cwd:
+                raw_skill_paths.append(cwd)
+            if sandbox_workspace_dir:
+                raw_skill_paths.append(sandbox_workspace_dir)
+            raw_skill_paths.append(str(self.global_agents_dir))
+            if self.gemini_dir is not None:
+                raw_skill_paths.append(str(self.gemini_dir))
+            for extra_dir in self.extra_global_skill_dirs:
+                raw_skill_paths.append(str(extra_dir))
             pre_git = (True, git_root_holder[0]) if git_root_holder else None
+            if pre_git is not None and git_watch_paths_holder:
+                raw_skill_paths.extend(git_watch_paths_holder)
             skills_hash, catalog = self.collect_skills(
                 cwd,
                 mode,
@@ -1157,13 +1279,12 @@ class ContextHarness:
                 _watch_paths=raw_skill_paths,
                 _precomputed_git_root=pre_git,
             )
-            snap_ns = time.time_ns()
             dedup_skill_paths = list(dict.fromkeys(raw_skill_paths))
             skill_watches: list[tuple[str, _STAT_SIG | None, _STAT_SIG | None]] = []
             skill_racy = False
             for p in dedup_skill_paths:
                 lsig, ssig = _watch_probe(p)
-                if _is_racy_sig(lsig, snap_ns) or _is_racy_sig(ssig, snap_ns):
+                if _is_racy_sig(lsig, skills_read_start_ns) or _is_racy_sig(ssig, skills_read_start_ns):
                     skill_racy = True
                 skill_watches.append((p, lsig, ssig))
             self._skills_cache_key = cache_key

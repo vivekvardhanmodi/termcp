@@ -80,10 +80,19 @@ async def run_all() -> list[dict[str, Any]]:
         # ------------------------------------------------------------------
         # 1. ContextHarness (real host ~/.agents + ~/.gemini + repo)
         # ------------------------------------------------------------------
+        from mcp_term import context as ctx_mod
+
+        def _cold_context() -> dict[str, Any]:
+            with ctx_mod._CACHE_LOCK:
+                ctx_mod._SKILL_DIR_CACHE.clear()
+                ctx_mod._SKILL_META_CACHE.clear()
+                ctx_mod._DISABLED_PLUGINS_CACHE.clear()
+            return ContextHarness().get_delta_context(cwd=repo_cwd, mode="unrestricted")
+
         results.append(
             bench_sync(
                 "context.get_delta_context (cold)",
-                lambda: ContextHarness().get_delta_context(cwd=repo_cwd, mode="unrestricted"),
+                _cold_context,
                 iters=15,
                 warmup=1,
             )
@@ -211,7 +220,7 @@ async def run_all() -> list[dict[str, Any]]:
             results.append(
                 await bench_async(
                     "shell.exec_command (PTY 4MB stdout)",
-                    lambda: sm.exec_command("python3 -c 'import sys; sys.stdout.write(\"a\"*79+\"\\n\" for _ in range(1))' >/dev/null 2>&1; yes '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' | head -c 4194304"),
+                    lambda: sm.exec_command("yes '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' | head -c 4194304"),
                     iters=10,
                     warmup=1,
                 )
@@ -224,10 +233,19 @@ async def run_all() -> list[dict[str, Any]]:
                     warmup=2,
                 )
             )
+            def _spawn_and_close() -> None:
+                sess = sm._spawn_shell(cfg)
+                sess.close_fd_now()
+                try:
+                    sess.proc.kill()
+                    sess.proc.wait(timeout=2)
+                except Exception:
+                    pass
+
             results.append(
                 bench_sync(
                     "shell._create_pty_session (cold bash spawn)",
-                    lambda: sm._spawn_shell(cfg),
+                    _spawn_and_close,
                     iters=10,
                     warmup=1,
                 )

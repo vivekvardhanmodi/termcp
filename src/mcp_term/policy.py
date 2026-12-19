@@ -53,23 +53,15 @@ _SAFE_BASE_FROZEN = frozenset(SAFE_BASE_NODE_TYPES)
 _SAFE_WITH_REDIRECTS_FROZEN = frozenset(SAFE_BASE_NODE_TYPES | SAFE_REDIRECT_NODE_TYPES)
 
 FORBIDDEN_COMMAND_NAMES = {"sudo", "su", "doas", "pkexec"}
-_FORBIDDEN_DIRS_CACHE: tuple[str | None, tuple[tuple[str, str], ...]] | None = None
 
 
 def _get_forbidden_dirs() -> tuple[tuple[str, str], ...]:
-    global _FORBIDDEN_DIRS_CACHE
-    home_env = os.environ.get("HOME")
-    cached = _FORBIDDEN_DIRS_CACHE
-    if cached is not None and cached[0] == home_env:
-        return cached[1]
     home = Path.home()
     dirs = (
         os.path.realpath(str(home / ".config" / "mcp-term")),
         os.path.realpath(str(home / ".local" / "share" / "mcp-term")),
     )
-    result = tuple((d, d + os.sep) for d in dirs)
-    _FORBIDDEN_DIRS_CACHE = (home_env, result)
-    return result
+    return tuple((d, d + os.sep) for d in dirs)
 
 
 def _strip_quotes(text: str) -> str:

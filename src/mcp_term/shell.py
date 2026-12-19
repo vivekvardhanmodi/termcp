@@ -1070,11 +1070,12 @@ class StatefulShellManager:
         start_time = loop.time()
         wake_event = asyncio.Event()
         session._wake_event = wake_event
-        marker_prefix = (
-            f"__MCP_DONE_{session.pending_token}_".encode("utf-8")
-            if session.pending_token
-            else None
-        )
+        pat_bytes = pattern.pattern
+        marker_prefix: bytes | None = None
+        if isinstance(pat_bytes, bytes) and pat_bytes.startswith(b"__MCP_DONE_"):
+            tok_end = pat_bytes.find(b"_(-?\\d+)_")
+            if tok_end > len(b"__MCP_DONE_"):
+                marker_prefix = pat_bytes[: tok_end + 1]
         search_from = 0
 
         def _check_complete() -> tuple[bool, _ProcessedOutput, int | None, str] | None:
@@ -1710,7 +1711,7 @@ class StatefulShellManager:
                 cmd_payload = (
                     f"{{\n{effective_cmd}\n}}; "
                     f"__mcp_rc=$?; "
-                    f"if [ -n \"$PWD\" ] && [ \"$PWD\" -ef . ]; then __mcp_pwd=$PWD; else __mcp_pwd=$(pwd); fi; "
+                    f"case \"${{PWD-}}\" in /*$'\\n'|/*/|*/.|*/..|*/./*|*/../*|//*) __mcp_pwd=$(builtin pwd) ;; /*) if [[ \"${{PWD-}}\" -ef . ]]; then __mcp_pwd=$PWD; else __mcp_pwd=$(builtin pwd); fi ;; *) __mcp_pwd=$(builtin pwd) ;; esac; "
                     f"printf '\\n__MCP_DONE_{token}_%d_%s__\\n' \"$__mcp_rc\" \"$__mcp_pwd\"\n"
                 )
 
@@ -2160,7 +2161,7 @@ class StatefulShellManager:
             cmd_payload = (
                 f"{command}\n"
                 f"__mcp_rc=$?; "
-                f"if [ -n \"$PWD\" ] && [ \"$PWD\" -ef . ]; then __mcp_pwd=$PWD; else __mcp_pwd=$(pwd); fi; "
+                f"case \"${{PWD-}}\" in /*$'\\n'|/*/|*/.|*/..|*/./*|*/../*|//*) __mcp_pwd=$(builtin pwd) ;; /*) if [[ \"${{PWD-}}\" -ef . ]]; then __mcp_pwd=$PWD; else __mcp_pwd=$(builtin pwd); fi ;; *) __mcp_pwd=$(builtin pwd) ;; esac; "
                 f"printf '\\n__MCP_DONE_{token}_%d_%s__\\n' \"$__mcp_rc\" \"$__mcp_pwd\"\n"
             )
 

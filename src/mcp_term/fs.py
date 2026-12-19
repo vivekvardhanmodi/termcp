@@ -24,7 +24,6 @@ from mcp_term.config import (
 MAX_READ_FILE_BYTES = 64 * 1024 * 1024  # 64 MiB safety ceiling
 _BINARY_SAMPLE_BYTES = 8192
 _SPILLOVER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
-_PROTECTED_DIRS_CACHE: tuple[tuple[str | None, str | None, str | None, str | None], tuple[Path, ...]] | None = None
 
 
 class FsError(ValueError):
@@ -32,25 +31,13 @@ class FsError(ValueError):
 
 
 def _protected_dirs() -> list[Path]:
-    global _PROTECTED_DIRS_CACHE
-    env_key = (
-        os.environ.get("MCP_TERM_CONFIG_PATH"),
-        os.environ.get("MCP_TERM_SECRETS_PATH"),
-        os.environ.get("MCP_TERM_DATA_DIR"),
-        os.environ.get("HOME"),
-    )
-    cached = _PROTECTED_DIRS_CACHE
-    if cached is not None and cached[0] == env_key:
-        return list(cached[1])
-    dirs = tuple({
+    return list({
         DEFAULT_CONFIG_DIR.resolve(),
         DEFAULT_DATA_DIR.resolve(),
         get_config_path().parent.resolve(),
         get_secrets_path().parent.resolve(),
         get_data_dir().resolve(),
     })
-    _PROTECTED_DIRS_CACHE = (env_key, dirs)
-    return list(dirs)
 
 
 def _is_within(path: Path, root: Path) -> bool:
@@ -286,10 +273,23 @@ def _read_regular_fd_bytes(
     chunks: list[bytes] = []
     total = 0
     checked_sample = False
+    if check_binary and st.st_size > 65536:
+        sample = os.read(fd, _BINARY_SAMPLE_BYTES)
+        if not sample:
+            return b"", st.st_mode & 0o777
+        _check_binary_sample(sample, display_path, is_spillover=is_spillover)
+        checked_sample = True
+        total = len(sample)
+        if max_read_bytes is not None and total > max_read_bytes:
+            raise FsError(
+                f"File '{display_path}' exceeds maximum readable size ({max_read_bytes} bytes)."
+            )
+        chunks.append(sample)
     if st.st_size > 0:
-        target_read = st.st_size + 1
+        remaining = max(0, st.st_size - total)
+        target_read = remaining + 1
         if max_read_bytes is not None:
-            target_read = min(target_read, max_read_bytes + 1)
+            target_read = min(target_read, max(1, (max_read_bytes - total) + 1))
         read_size = max(65536, target_read)
     else:
         read_size = 65536

@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import threading
 from typing import Any
 
@@ -14,7 +15,12 @@ from mcp_term.config import get_data_dir
 
 _AUDIT_LOCK = threading.Lock()
 _ENSURED_AUDIT_DIRS: set[str] = set()
+_ENSURED_AUDIT_FILES: set[str] = set()
+_MAX_ENSURED_CACHE = 256
 _TAIL_CHUNK_BYTES = 65536
+_CANONICAL_UTC_ISO_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{6})?\+00:00$"
+)
 
 
 def get_audit_path() -> Path:
@@ -49,7 +55,8 @@ def log_audit(
     """Appends a structured JSONL audit record to audit.jsonl with 0600 permissions."""
     path = audit_file or get_audit_path()
     parent = path.parent
-    parent_key = str(parent)
+    parent_key = os.path.abspath(parent)
+    file_key = os.path.abspath(path)
 
     # Cap audit output string to 16 KB max to prevent log bloating
     audit_output = output
@@ -87,7 +94,10 @@ def log_audit(
                 os.chmod(parent, 0o700)
             except OSError:
                 pass
+            if len(_ENSURED_AUDIT_DIRS) >= _MAX_ENSURED_CACHE:
+                _ENSURED_AUDIT_DIRS.clear()
             _ENSURED_AUDIT_DIRS.add(parent_key)
+        recreated = False
         try:
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         except FileNotFoundError:
@@ -97,7 +107,16 @@ def log_audit(
             except OSError:
                 pass
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            recreated = True
         try:
+            if recreated or file_key not in _ENSURED_AUDIT_FILES:
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    pass
+                if len(_ENSURED_AUDIT_FILES) >= _MAX_ENSURED_CACHE:
+                    _ENSURED_AUDIT_FILES.clear()
+                _ENSURED_AUDIT_FILES.add(file_key)
             view = memoryview(line_bytes)
             written = 0
             while written < len(line_bytes):
@@ -117,22 +136,19 @@ def _read_tail_lines_bytes(path: Path, tail: int) -> list[bytes]:
         if pos == 0:
             return []
         chunks: list[bytes] = []
-        newline_count = 0
-        target_newlines = tail + 2
-        while pos > 0 and newline_count < target_newlines:
+        non_empty: list[bytes] = []
+        while pos > 0:
             read_size = min(_TAIL_CHUNK_BYTES, pos)
             pos -= read_size
             f.seek(pos)
             chunk = f.read(read_size)
             chunks.append(chunk)
-            newline_count += chunk.count(b"\n")
-        chunks.reverse()
-        data = b"".join(chunks)
-        raw_lines = data.splitlines()
-        if pos > 0 and raw_lines:
-            # First element may be a partial line cut mid-line by chunk boundary
-            raw_lines = raw_lines[1:]
-        non_empty = [ln for ln in raw_lines if ln.strip()]
+            data = chunks[0] if len(chunks) == 1 else b"".join(reversed(chunks))
+            raw_lines = data.split(b"\n")
+            candidate = raw_lines[1:] if pos > 0 else raw_lines
+            non_empty = [ln for ln in candidate if ln.strip()]
+            if len(non_empty) >= tail:
+                return non_empty[-tail:]
         return non_empty[-tail:]
 
 
@@ -211,25 +227,6 @@ def _parse_audit_timestamp(raw: Any) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
-def _parse_audit_timestamp_epoch(raw: Any) -> tuple[float, datetime] | None:
-    """Fast-path ISO-8601 UTC timestamp parser returning (epoch_seconds, utc_datetime)."""
-    if not isinstance(raw, str) or not raw:
-        return None
-    text = raw if raw[0] != " " and raw[-1] != " " else raw.strip()
-    if not text:
-        return None
-    try:
-        dt = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    tz = dt.tzinfo
-    if tz is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    elif tz is not timezone.utc:
-        dt = dt.astimezone(timezone.utc)
-    return dt.timestamp(), dt
-
-
 def _percentile(sorted_vals: list[float], pct: float) -> float | None:
     """Computes linear-interpolated percentile over an already-sorted list."""
     n = len(sorted_vals)
@@ -258,9 +255,12 @@ def summarize_audit_records(
         else datetime.now(timezone.utc)
     )
     now_epoch = current_now.timestamp()
-    cutoff_prefix = (current_now - timedelta(seconds=3605)).strftime("%Y-%m-%dT%H:%M:%S")
+    cutoff_dt = current_now - timedelta(seconds=3605)
+    cutoff_epoch = cutoff_dt.timestamp()
+    cutoff_prefix = cutoff_dt.strftime("%Y-%m-%dT%H:%M:%S")
     fromisoformat = datetime.fromisoformat
     utc = timezone.utc
+    canonical_utc_match = _CANONICAL_UTC_ISO_RE.match
 
     tool_counts: dict[str, int] = {}
     command_counts: dict[str, int] = {}
@@ -317,6 +317,7 @@ def summarize_audit_records(
                     "_last_ts": None,
                     "_last_epoch": None,
                     "_last_utc_raw": None,
+                    "_last_utc_norm": None,
                 }
                 workspace_stats[ws_key] = ws_entry
 
@@ -336,20 +337,35 @@ def summarize_audit_records(
             if isinstance(raw_ts, str) and raw_ts:
                 # Fast path for standard UTC ISO timestamps older than the 1-hour window
                 if (
-                    len(raw_ts) >= 25
+                    len(raw_ts) in (25, 32)
                     and raw_ts.endswith("+00:00")
                     and raw_ts[10] == "T"
                     and raw_ts[:19] < cutoff_prefix
+                    and canonical_utc_match(raw_ts) is not None
                 ):
                     fast_old_utc = True
-                    prev_raw = ws_entry["_last_utc_raw"]
-                    if ws_entry["_last_epoch"] is None and (prev_raw is None or raw_ts >= prev_raw):
-                        ws_entry["_last_utc_raw"] = raw_ts
-                        if cwd_val:
-                            ws_entry["last_cwd"] = cwd_val
+                    norm_ts = raw_ts if len(raw_ts) == 32 else f"{raw_ts[:19]}.000000+00:00"
+                    prev_epoch = ws_entry["_last_epoch"]
+                    if prev_epoch is None:
+                        prev_norm = ws_entry["_last_utc_norm"]
+                        if prev_norm is None or norm_ts >= prev_norm:
+                            ws_entry["_last_utc_raw"] = raw_ts
+                            ws_entry["_last_utc_norm"] = norm_ts
+                            if cwd_val:
+                                ws_entry["last_cwd"] = cwd_val
+                    elif prev_epoch < cutoff_epoch:
+                        # Prior timestamp was also old (from slow path, e.g. 'Z' or non-UTC offset);
+                        # parse this record to compare exact instants cleanly.
+                        fast_old_utc = False
+                        try:
+                            dt = fromisoformat(raw_ts)
+                            ts_dt = dt
+                            ts_epoch = dt.timestamp()
+                        except ValueError:
+                            pass
                 else:
                     try:
-                        dt = fromisoformat(raw_ts if raw_ts[0] != " " and raw_ts[-1] != " " else raw_ts.strip())
+                        dt = fromisoformat(raw_ts.strip())
                         tz = dt.tzinfo
                         if tz is None:
                             dt = dt.replace(tzinfo=utc)
@@ -363,10 +379,19 @@ def summarize_audit_records(
                 pass
             elif ts_epoch is not None:
                 prev_epoch = ws_entry["_last_epoch"]
+                if prev_epoch is None and ws_entry["_last_utc_raw"] is not None:
+                    prev_dt = _parse_audit_timestamp(ws_entry["_last_utc_raw"])
+                    if prev_dt is not None:
+                        prev_epoch = prev_dt.timestamp()
+                        ws_entry["_last_epoch"] = prev_epoch
+                        ws_entry["_last_ts"] = prev_dt
+                        ws_entry["_last_utc_raw"] = None
+                        ws_entry["_last_utc_norm"] = None
                 if prev_epoch is None or ts_epoch >= prev_epoch:
                     ws_entry["_last_epoch"] = ts_epoch
                     ws_entry["_last_ts"] = ts_dt
                     ws_entry["_last_utc_raw"] = None
+                    ws_entry["_last_utc_norm"] = None
                     if cwd_val:
                         ws_entry["last_cwd"] = cwd_val
                 age_sec = now_epoch - ts_epoch
@@ -426,29 +451,24 @@ def summarize_audit_records(
         workspace_stats.values(),
         key=lambda item: (-item["commands_last_hour"], -item["total_commands"], item["workspace_id"]),
     )
-    workspace_command_stats = [
-        {
-            "workspace_id": item["workspace_id"],
-            "total_commands": item["total_commands"],
-            "allowed_commands": item["allowed_commands"],
-            "blocked_commands": item["blocked_commands"],
-            "commands_last_hour": item["commands_last_hour"],
-            "commands_last_minute": item["commands_last_minute"],
-            "commands_per_minute": round(item["commands_last_hour"] / 60.0, 2),
-            "last_cwd": item["last_cwd"],
-            "last_command_at": (
-                item["_last_ts"].isoformat()
-                if item["_last_ts"] is not None
-                else (
-                    _parse_audit_timestamp(item["_last_utc_raw"]).isoformat()
-                    if item["_last_utc_raw"] is not None
-                    and _parse_audit_timestamp(item["_last_utc_raw"]) is not None
-                    else None
-                )
-            ),
-        }
-        for item in sorted_ws_stats
-    ]
+    workspace_command_stats = []
+    for item in sorted_ws_stats:
+        last_ts = item["_last_ts"]
+        if last_ts is None and item["_last_utc_raw"] is not None:
+            last_ts = _parse_audit_timestamp(item["_last_utc_raw"])
+        workspace_command_stats.append(
+            {
+                "workspace_id": item["workspace_id"],
+                "total_commands": item["total_commands"],
+                "allowed_commands": item["allowed_commands"],
+                "blocked_commands": item["blocked_commands"],
+                "commands_last_hour": item["commands_last_hour"],
+                "commands_last_minute": item["commands_last_minute"],
+                "commands_per_minute": round(item["commands_last_hour"] / 60.0, 2),
+                "last_cwd": item["last_cwd"],
+                "last_command_at": last_ts.isoformat() if last_ts is not None else None,
+            }
+        )
     workspace_command_counts = {
         item["workspace_id"]: item["total_commands"]
         for item in sorted(

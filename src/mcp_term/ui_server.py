@@ -232,8 +232,10 @@ def create_ui_app(
     audit_cache: dict[str, Any] = {
         "key": None,
         "path": None,
+        "dev": None,
         "ino": None,
         "offset": 0,
+        "anchor": b"",
         "records": [],
         "recent": [],
     }
@@ -270,52 +272,102 @@ def create_ui_app(
 
     def _get_cached_audit_overview() -> tuple[dict[str, Any], list[dict[str, Any]]]:
         audit_path = get_audit_path()
+        path_str = str(audit_path)
         try:
             st = audit_path.stat()
-            path_str = str(audit_path)
-            cache_key = (path_str, st.st_ino, st.st_mtime_ns, st.st_size)
+            cache_key = (path_str, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
         except OSError:
-            path_str = str(audit_path)
             st = None
-            cache_key = (path_str, None, None, 0)
+            cache_key = (path_str, None, None, None, 0)
 
         with audit_cache_lock:
             if audit_cache["key"] != cache_key:
                 can_append = (
                     st is not None
                     and audit_cache["path"] == path_str
+                    and audit_cache["dev"] == st.st_dev
                     and audit_cache["ino"] == st.st_ino
-                    and 0 < audit_cache["offset"] <= st.st_size
+                    and 0 <= audit_cache["offset"] <= st.st_size
                 )
                 if can_append:
                     new_records: list[dict[str, Any]] = []
-                    new_offset = audit_cache["offset"]
+                    old_offset = audit_cache["offset"]
                     try:
                         with open(audit_path, "rb") as f:
-                            f.seek(audit_cache["offset"])
-                            raw_tail = f.read()
-                            new_offset = f.tell()
-                        for raw_line in raw_tail.splitlines():
+                            fst = os.fstat(f.fileno())
+                            if (
+                                fst.st_dev != audit_cache["dev"]
+                                or fst.st_ino != audit_cache["ino"]
+                                or old_offset > fst.st_size
+                            ):
+                                can_append = False
+                            else:
+                                if old_offset > 0:
+                                    anchor_len = len(audit_cache["anchor"])
+                                    f.seek(old_offset - anchor_len)
+                                    if f.read(anchor_len) != audit_cache["anchor"]:
+                                        can_append = False
+                                else:
+                                    f.seek(0)
+                            if can_append:
+                                raw_tail = f.read()
+                                last_nl = raw_tail.rfind(b"\n")
+                                if last_nl != -1:
+                                    complete_bytes = raw_tail[: last_nl + 1]
+                                    for raw_line in complete_bytes.split(b"\n"):
+                                        stripped = raw_line.strip()
+                                        if not stripped:
+                                            continue
+                                        try:
+                                            new_records.append(json.loads(stripped))
+                                        except (json.JSONDecodeError, UnicodeDecodeError):
+                                            continue
+                                    new_offset = old_offset + last_nl + 1
+                                    if len(complete_bytes) >= 64:
+                                        new_anchor = complete_bytes[-64:]
+                                    else:
+                                        new_anchor = (audit_cache["anchor"] + complete_bytes)[-64:]
+                                    if new_records:
+                                        audit_cache["records"].extend(new_records)
+                                        audit_cache["recent"] = list(reversed(audit_cache["records"][-25:]))
+                                    audit_cache["offset"] = new_offset
+                                    audit_cache["anchor"] = new_anchor
+                                cache_key = (path_str, fst.st_dev, fst.st_ino, fst.st_mtime_ns, fst.st_size)
+                    except OSError:
+                        can_append = False
+                if not can_append:
+                    all_records: list[dict[str, Any]] = []
+                    try:
+                        with open(audit_path, "rb") as f:
+                            fst = os.fstat(f.fileno())
+                            raw_all = f.read()
+                        last_nl = raw_all.rfind(b"\n")
+                        complete_bytes = raw_all[: last_nl + 1] if last_nl != -1 else b""
+                        for raw_line in complete_bytes.split(b"\n"):
                             stripped = raw_line.strip()
                             if not stripped:
                                 continue
                             try:
-                                new_records.append(json.loads(stripped))
+                                all_records.append(json.loads(stripped))
                             except (json.JSONDecodeError, UnicodeDecodeError):
                                 continue
-                        if new_records:
-                            audit_cache["records"].extend(new_records)
-                            audit_cache["recent"] = list(reversed(audit_cache["records"][-25:]))
-                        audit_cache["offset"] = new_offset
+                        audit_cache["records"] = all_records
+                        audit_cache["recent"] = list(reversed(all_records[-25:]))
+                        audit_cache["path"] = path_str
+                        audit_cache["dev"] = fst.st_dev
+                        audit_cache["ino"] = fst.st_ino
+                        audit_cache["offset"] = len(complete_bytes)
+                        audit_cache["anchor"] = complete_bytes[-64:]
+                        cache_key = (path_str, fst.st_dev, fst.st_ino, fst.st_mtime_ns, fst.st_size)
                     except OSError:
-                        can_append = False
-                if not can_append:
-                    all_records = read_audit_records(tail=None)
-                    audit_cache["records"] = all_records
-                    audit_cache["recent"] = list(reversed(all_records[-25:]))
-                    audit_cache["path"] = path_str
-                    audit_cache["ino"] = st.st_ino if st is not None else None
-                    audit_cache["offset"] = st.st_size if st is not None else 0
+                        audit_cache["records"] = []
+                        audit_cache["recent"] = []
+                        audit_cache["path"] = path_str
+                        audit_cache["dev"] = None
+                        audit_cache["ino"] = None
+                        audit_cache["offset"] = 0
+                        audit_cache["anchor"] = b""
+                        cache_key = (path_str, None, None, None, 0)
                 audit_cache["key"] = cache_key
             records = list(audit_cache["records"])
             recent = audit_cache["recent"]

@@ -266,6 +266,14 @@ def _find_closest_mismatch_region(
         win_chars = (prefix_lens[idx + win_len] - prefix_lens[idx]) + nl_overhead
         total_chars = old_len + win_chars
         if total_chars == 0:
+            ratio = 1.0
+            if ratio > best_ratio or (
+                ratio == best_ratio
+                and ratio >= min_similarity
+                and abs(idx - search_start) < abs(best_start - search_start)
+            ):
+                best_ratio = ratio
+                best_start = idx
             return
         if (2.0 * (old_len if old_len < win_chars else win_chars)) / total_chars < threshold:
             return
