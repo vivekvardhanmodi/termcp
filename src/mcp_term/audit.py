@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import math
 import os
@@ -13,6 +13,8 @@ from typing import Any
 from mcp_term.config import get_data_dir
 
 _AUDIT_LOCK = threading.Lock()
+_ENSURED_AUDIT_DIRS: set[str] = set()
+_TAIL_CHUNK_BYTES = 65536
 
 
 def get_audit_path() -> Path:
@@ -46,11 +48,8 @@ def log_audit(
 ) -> dict[str, Any]:
     """Appends a structured JSONL audit record to audit.jsonl with 0600 permissions."""
     path = audit_file or get_audit_path()
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    try:
-        os.chmod(path.parent, 0o700)
-    except OSError:
-        pass
+    parent = path.parent
+    parent_key = str(parent)
 
     # Cap audit output string to 16 KB max to prevent log bloating
     audit_output = output
@@ -79,21 +78,62 @@ def log_audit(
         "user": user,
     }
 
-    line = json.dumps(record, ensure_ascii=False) + "\n"
+    line_bytes = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
 
     with _AUDIT_LOCK:
-        file_existed = path.exists()
-        with open(path, "a", encoding="utf-8") as f:
-            if not file_existed:
-                try:
-                    os.chmod(path, 0o600)
-                except OSError:
-                    pass
-            f.write(line)
-            f.flush()
-            os.fsync(f.fileno())
+        if parent_key not in _ENSURED_AUDIT_DIRS:
+            parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            try:
+                os.chmod(parent, 0o700)
+            except OSError:
+                pass
+            _ENSURED_AUDIT_DIRS.add(parent_key)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        except FileNotFoundError:
+            parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            try:
+                os.chmod(parent, 0o700)
+            except OSError:
+                pass
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            view = memoryview(line_bytes)
+            written = 0
+            while written < len(line_bytes):
+                written += os.write(fd, view[written:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
     return record
+
+
+def _read_tail_lines_bytes(path: Path, tail: int) -> list[bytes]:
+    """Reads the last `tail` non-empty lines by seeking backward from EOF in 64 KB chunks."""
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        pos = f.tell()
+        if pos == 0:
+            return []
+        chunks: list[bytes] = []
+        newline_count = 0
+        target_newlines = tail + 2
+        while pos > 0 and newline_count < target_newlines:
+            read_size = min(_TAIL_CHUNK_BYTES, pos)
+            pos -= read_size
+            f.seek(pos)
+            chunk = f.read(read_size)
+            chunks.append(chunk)
+            newline_count += chunk.count(b"\n")
+        chunks.reverse()
+        data = b"".join(chunks)
+        raw_lines = data.splitlines()
+        if pos > 0 and raw_lines:
+            # First element may be a partial line cut mid-line by chunk boundary
+            raw_lines = raw_lines[1:]
+        non_empty = [ln for ln in raw_lines if ln.strip()]
+        return non_empty[-tail:]
 
 
 def read_audit_records(
@@ -101,30 +141,37 @@ def read_audit_records(
 ) -> list[dict[str, Any]]:
     """Reads the last N records (or all records when tail is None) from the audit log."""
     path = audit_file or get_audit_path()
-    if not path.exists():
+    if tail is not None and tail <= 0:
         return []
 
     records: list[dict[str, Any]] = []
+    loads = json.loads
     with _AUDIT_LOCK:
         try:
-            lines = path.read_text(encoding="utf-8").splitlines()
+            if tail is not None:
+                selected_bytes = _read_tail_lines_bytes(path, tail)
+            else:
+                selected_bytes = None
+                with open(path, "rb") as f:
+                    for raw_line in f:
+                        stripped = raw_line.strip()
+                        if not stripped:
+                            continue
+                        try:
+                            records.append(loads(stripped))
+                        except (json.JSONDecodeError, UnicodeDecodeError):
+                            continue
+                return records
         except OSError:
             return []
 
-    if tail is None:
-        selected_lines = lines
-    elif tail <= 0:
-        selected_lines = []
-    else:
-        selected_lines = lines[-tail:]
-
-    for line in selected_lines:
-        line = line.strip()
-        if not line:
+    for raw_line in selected_bytes:
+        stripped = raw_line.strip()
+        if not stripped:
             continue
         try:
-            records.append(json.loads(line))
-        except json.JSONDecodeError:
+            records.append(loads(stripped))
+        except (json.JSONDecodeError, UnicodeDecodeError):
             continue
     return records
 
@@ -164,6 +211,25 @@ def _parse_audit_timestamp(raw: Any) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
+def _parse_audit_timestamp_epoch(raw: Any) -> tuple[float, datetime] | None:
+    """Fast-path ISO-8601 UTC timestamp parser returning (epoch_seconds, utc_datetime)."""
+    if not isinstance(raw, str) or not raw:
+        return None
+    text = raw if raw[0] != " " and raw[-1] != " " else raw.strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    tz = dt.tzinfo
+    if tz is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    elif tz is not timezone.utc:
+        dt = dt.astimezone(timezone.utc)
+    return dt.timestamp(), dt
+
+
 def _percentile(sorted_vals: list[float], pct: float) -> float | None:
     """Computes linear-interpolated percentile over an already-sorted list."""
     n = len(sorted_vals)
@@ -191,6 +257,10 @@ def summarize_audit_records(
         if now is not None
         else datetime.now(timezone.utc)
     )
+    now_epoch = current_now.timestamp()
+    cutoff_prefix = (current_now - timedelta(seconds=3605)).strftime("%Y-%m-%dT%H:%M:%S")
+    fromisoformat = datetime.fromisoformat
+    utc = timezone.utc
 
     tool_counts: dict[str, int] = {}
     command_counts: dict[str, int] = {}
@@ -215,7 +285,13 @@ def summarize_audit_records(
         tool_name = _infer_tool_name(r)
         tool_counts[tool_name] = tool_counts.get(tool_name, 0) + 1
 
-        cmd = str(r.get("command") or "").strip()
+        raw_cmd = r.get("command")
+        if isinstance(raw_cmd, str):
+            cmd = raw_cmd.strip()
+        elif raw_cmd is not None:
+            cmd = str(raw_cmd).strip()
+        else:
+            cmd = ""
         if cmd:
             command_counts[cmd] = command_counts.get(cmd, 0) + 1
 
@@ -239,25 +315,61 @@ def summarize_audit_records(
                     "last_cwd": "",
                     "last_command_at": None,
                     "_last_ts": None,
+                    "_last_epoch": None,
+                    "_last_utc_raw": None,
                 }
                 workspace_stats[ws_key] = ws_entry
 
             ws_entry["total_commands"] += 1
-            if r.get("allowed") is True:
+            allowed_val = r.get("allowed")
+            if allowed_val is True:
                 ws_entry["allowed_commands"] += 1
-            elif r.get("allowed") is False:
+            elif allowed_val is False:
                 ws_entry["blocked_commands"] += 1
 
-            cwd_val = str(r.get("cwd") or "").strip()
-            ts = _parse_audit_timestamp(r.get("timestamp"))
-            if ts is not None:
-                prev_ts = ws_entry["_last_ts"]
-                if prev_ts is None or ts >= prev_ts:
-                    ws_entry["_last_ts"] = ts
-                    ws_entry["last_command_at"] = ts.isoformat()
+            raw_cwd = r.get("cwd")
+            cwd_val = raw_cwd.strip() if isinstance(raw_cwd, str) else (str(raw_cwd).strip() if raw_cwd else "")
+            raw_ts = r.get("timestamp")
+            ts_epoch: float | None = None
+            ts_dt: datetime | None = None
+            fast_old_utc = False
+            if isinstance(raw_ts, str) and raw_ts:
+                # Fast path for standard UTC ISO timestamps older than the 1-hour window
+                if (
+                    len(raw_ts) >= 25
+                    and raw_ts.endswith("+00:00")
+                    and raw_ts[10] == "T"
+                    and raw_ts[:19] < cutoff_prefix
+                ):
+                    fast_old_utc = True
+                    prev_raw = ws_entry["_last_utc_raw"]
+                    if ws_entry["_last_epoch"] is None and (prev_raw is None or raw_ts >= prev_raw):
+                        ws_entry["_last_utc_raw"] = raw_ts
+                        if cwd_val:
+                            ws_entry["last_cwd"] = cwd_val
+                else:
+                    try:
+                        dt = fromisoformat(raw_ts if raw_ts[0] != " " and raw_ts[-1] != " " else raw_ts.strip())
+                        tz = dt.tzinfo
+                        if tz is None:
+                            dt = dt.replace(tzinfo=utc)
+                        elif tz is not utc:
+                            dt = dt.astimezone(utc)
+                        ts_dt = dt
+                        ts_epoch = dt.timestamp()
+                    except ValueError:
+                        pass
+            if fast_old_utc:
+                pass
+            elif ts_epoch is not None:
+                prev_epoch = ws_entry["_last_epoch"]
+                if prev_epoch is None or ts_epoch >= prev_epoch:
+                    ws_entry["_last_epoch"] = ts_epoch
+                    ws_entry["_last_ts"] = ts_dt
+                    ws_entry["_last_utc_raw"] = None
                     if cwd_val:
                         ws_entry["last_cwd"] = cwd_val
-                age_sec = (current_now - ts).total_seconds()
+                age_sec = now_epoch - ts_epoch
                 # Allow minor clock skew (-5s) while counting commands in the past 60 minutes.
                 if -5.0 <= age_sec <= 3600.0:
                     commands_last_hour += 1
@@ -273,9 +385,10 @@ def summarize_audit_records(
             elif cwd_val and not ws_entry["last_cwd"]:
                 ws_entry["last_cwd"] = cwd_val
 
-        if r.get("allowed") is True:
+        allowed_v = r.get("allowed")
+        if allowed_v is True:
             allowed_count += 1
-        elif r.get("allowed") is False:
+        elif allowed_v is False:
             blocked_count += 1
 
         if r.get("error"):
@@ -288,10 +401,13 @@ def summarize_audit_records(
         if r.get("session_reset"):
             session_reset_count += 1
 
-        output_str = str(r.get("output") or "")
         has_spillover = bool(r.get("spillover_id")) and tool_name != "read_file"
-        if r.get("truncated") or has_spillover or "[... truncated" in output_str:
+        if r.get("truncated") or has_spillover:
             truncation_count += 1
+        else:
+            raw_out = r.get("output")
+            if raw_out and "[... truncated" in (raw_out if isinstance(raw_out, str) else str(raw_out)):
+                truncation_count += 1
         if r.get("running"):
             yield_count += 1
 
@@ -320,7 +436,16 @@ def summarize_audit_records(
             "commands_last_minute": item["commands_last_minute"],
             "commands_per_minute": round(item["commands_last_hour"] / 60.0, 2),
             "last_cwd": item["last_cwd"],
-            "last_command_at": item["last_command_at"],
+            "last_command_at": (
+                item["_last_ts"].isoformat()
+                if item["_last_ts"] is not None
+                else (
+                    _parse_audit_timestamp(item["_last_utc_raw"]).isoformat()
+                    if item["_last_utc_raw"] is not None
+                    and _parse_audit_timestamp(item["_last_utc_raw"]) is not None
+                    else None
+                )
+            ),
         }
         for item in sorted_ws_stats
     ]

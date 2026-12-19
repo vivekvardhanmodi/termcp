@@ -231,6 +231,9 @@ def create_ui_app(
     audit_cache_lock = threading.Lock()
     audit_cache: dict[str, Any] = {
         "key": None,
+        "path": None,
+        "ino": None,
+        "offset": 0,
         "records": [],
         "recent": [],
     }
@@ -269,17 +272,52 @@ def create_ui_app(
         audit_path = get_audit_path()
         try:
             st = audit_path.stat()
-            cache_key = (str(audit_path), st.st_mtime_ns, st.st_size)
+            path_str = str(audit_path)
+            cache_key = (path_str, st.st_ino, st.st_mtime_ns, st.st_size)
         except OSError:
-            cache_key = (str(audit_path), None, 0)
+            path_str = str(audit_path)
+            st = None
+            cache_key = (path_str, None, None, 0)
 
         with audit_cache_lock:
             if audit_cache["key"] != cache_key:
-                all_records = read_audit_records(tail=None)
+                can_append = (
+                    st is not None
+                    and audit_cache["path"] == path_str
+                    and audit_cache["ino"] == st.st_ino
+                    and 0 < audit_cache["offset"] <= st.st_size
+                )
+                if can_append:
+                    new_records: list[dict[str, Any]] = []
+                    new_offset = audit_cache["offset"]
+                    try:
+                        with open(audit_path, "rb") as f:
+                            f.seek(audit_cache["offset"])
+                            raw_tail = f.read()
+                            new_offset = f.tell()
+                        for raw_line in raw_tail.splitlines():
+                            stripped = raw_line.strip()
+                            if not stripped:
+                                continue
+                            try:
+                                new_records.append(json.loads(stripped))
+                            except (json.JSONDecodeError, UnicodeDecodeError):
+                                continue
+                        if new_records:
+                            audit_cache["records"].extend(new_records)
+                            audit_cache["recent"] = list(reversed(audit_cache["records"][-25:]))
+                        audit_cache["offset"] = new_offset
+                    except OSError:
+                        can_append = False
+                if not can_append:
+                    all_records = read_audit_records(tail=None)
+                    audit_cache["records"] = all_records
+                    audit_cache["recent"] = list(reversed(all_records[-25:]))
+                    audit_cache["path"] = path_str
+                    audit_cache["ino"] = st.st_ino if st is not None else None
+                    audit_cache["offset"] = st.st_size if st is not None else 0
                 audit_cache["key"] = cache_key
-                audit_cache["records"] = all_records
-                audit_cache["recent"] = list(reversed(all_records[-25:]))
-            records = audit_cache["records"]
+            records = list(audit_cache["records"])
             recent = audit_cache["recent"]
 
         # Recompute outside the file cache miss so rolling 1h/1m command rates stay current as time passes.

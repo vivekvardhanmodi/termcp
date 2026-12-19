@@ -24,6 +24,7 @@ from mcp_term.config import (
 MAX_READ_FILE_BYTES = 64 * 1024 * 1024  # 64 MiB safety ceiling
 _BINARY_SAMPLE_BYTES = 8192
 _SPILLOVER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+_PROTECTED_DIRS_CACHE: tuple[tuple[str | None, str | None, str | None, str | None], tuple[Path, ...]] | None = None
 
 
 class FsError(ValueError):
@@ -31,13 +32,24 @@ class FsError(ValueError):
 
 
 def _protected_dirs() -> list[Path]:
-    dirs = {
+    global _PROTECTED_DIRS_CACHE
+    env_key = (
+        os.environ.get("MCP_TERM_CONFIG_PATH"),
+        os.environ.get("MCP_TERM_SECRETS_PATH"),
+        os.environ.get("MCP_TERM_DATA_DIR"),
+        os.environ.get("HOME"),
+    )
+    cached = _PROTECTED_DIRS_CACHE
+    if cached is not None and cached[0] == env_key:
+        return list(cached[1])
+    dirs = tuple({
         DEFAULT_CONFIG_DIR.resolve(),
         DEFAULT_DATA_DIR.resolve(),
         get_config_path().parent.resolve(),
         get_secrets_path().parent.resolve(),
         get_data_dir().resolve(),
-    }
+    })
+    _PROTECTED_DIRS_CACHE = (env_key, dirs)
     return list(dirs)
 
 
@@ -266,12 +278,23 @@ def _read_regular_fd_bytes(
         raise FsError(f"Path '{display_path}' is a directory, not a regular file.")
     if not stat.S_ISREG(st.st_mode):
         raise FsError(f"Target '{display_path}' is not a regular file.")
+    if max_read_bytes is not None and st.st_size > max_read_bytes:
+        raise FsError(
+            f"File '{display_path}' exceeds maximum readable size ({max_read_bytes} bytes)."
+        )
 
     chunks: list[bytes] = []
     total = 0
     checked_sample = False
+    if st.st_size > 0:
+        target_read = st.st_size + 1
+        if max_read_bytes is not None:
+            target_read = min(target_read, max_read_bytes + 1)
+        read_size = max(65536, target_read)
+    else:
+        read_size = 65536
     while True:
-        chunk = os.read(fd, 65536)
+        chunk = os.read(fd, read_size)
         if not chunk:
             break
         if check_binary and not checked_sample:
@@ -285,7 +308,11 @@ def _read_regular_fd_bytes(
                 f"File '{display_path}' exceeds maximum readable size ({max_read_bytes} bytes)."
             )
         chunks.append(chunk)
-    return b"".join(chunks), st.st_mode & 0o777
+        if st.st_size > 0 and total >= st.st_size:
+            # Reached expected EOF; next read verifies no concurrent growth
+            read_size = 65536
+    data = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+    return data, st.st_mode & 0o777
 
 
 def _sandbox_read_bytes(
@@ -544,6 +571,43 @@ def _utf8_prefix(text: str, max_bytes: int) -> str:
     return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
 
+def _find_line_byte_offset(
+    raw_bytes: bytes,
+    target_line: int,
+    total_lines: int,
+    *,
+    ends_with_nl: bool,
+) -> int:
+    """Finds the 0-based byte offset where 1-based `target_line` begins without decoding the file."""
+    if target_line <= 1:
+        return 0
+    steps_from_start = target_line - 1
+    # Number of '\n' chars after target_line's start:
+    # If ends_with_nl, there are total_lines newlines; the newline before target_line is index (target_line - 2).
+    # From the end, skipping back (total_lines - target_line + 1) newlines lands on that exact '\n'.
+    steps_from_end = total_lines - target_line + (1 if ends_with_nl else 0)
+    if steps_from_start <= steps_from_end:
+        pos = 0
+        find = raw_bytes.find
+        for _ in range(steps_from_start):
+            nl = find(b"\n", pos)
+            if nl == -1:
+                return len(raw_bytes)
+            pos = nl + 1
+        return pos
+    else:
+        pos = len(raw_bytes)
+        if ends_with_nl:
+            pos -= 1  # skip the final trailing '\n'
+        rfind = raw_bytes.rfind
+        for _ in range(total_lines - target_line + 1):
+            nl = rfind(b"\n", 0, pos)
+            if nl == -1:
+                return 0
+            pos = nl
+        return pos + 1
+
+
 def read_file(
     path: str | None = None,
     *,
@@ -579,16 +643,7 @@ def read_file(
         display_path, raw_bytes = read_bytes(path, cwd, config, "read_file")
 
     sha256 = hashlib.sha256(raw_bytes).hexdigest()
-    text = raw_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n")
-    if text == "":
-        lines: list[str] = []
-    elif text.endswith("\n"):
-        lines = text[:-1].split("\n")
-    else:
-        lines = text.split("\n")
-
-    total_lines = len(lines)
-    if total_lines == 0:
+    if not raw_bytes:
         return {
             "path": display_path,
             "content": "",
@@ -598,6 +653,10 @@ def read_file(
             "truncated": False,
             "sha256": sha256,
         }
+
+    nl_count = raw_bytes.count(b"\n")
+    ends_with_nl = raw_bytes[-1] == 10  # ord('\n')
+    total_lines = nl_count if ends_with_nl else nl_count + 1
 
     if start_line > total_lines:
         return {
@@ -616,11 +675,29 @@ def read_file(
     actual_end = start_line - 1
     truncated = False
 
+    pos = _find_line_byte_offset(
+        raw_bytes, start_line, total_lines, ends_with_nl=ends_with_nl
+    )
+    raw_len = len(raw_bytes)
+    find = raw_bytes.find
+
     for line_no in range(start_line, eff_end + 1):
-        raw_line = lines[line_no - 1]
+        nl = find(b"\n", pos)
+        if nl == -1:
+            line_bytes = raw_bytes[pos:raw_len]
+            pos = raw_len
+        else:
+            if nl > pos and raw_bytes[nl - 1] == 13:  # ord('\r') for CRLF
+                line_bytes = raw_bytes[pos : nl - 1]
+            else:
+                line_bytes = raw_bytes[pos:nl]
+            pos = nl + 1
+
+        raw_line = line_bytes.decode("utf-8", errors="replace")
         formatted = f"{line_no}: {raw_line}" if line_numbers else raw_line
-        sep = "\n" if out_parts else ""
-        addition_bytes = len((sep + formatted).encode("utf-8"))
+        sep_bytes = 1 if out_parts else 0
+        fmt_bytes = len(formatted) if formatted.isascii() else len(formatted.encode("utf-8"))
+        addition_bytes = sep_bytes + fmt_bytes
 
         if used_bytes + addition_bytes > max_bytes:
             if not out_parts:

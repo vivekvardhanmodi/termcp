@@ -194,18 +194,38 @@ def _find_subsequence(
         ] == [s.rstrip() for s in needle]:
             return eof_pos
 
-    for idx in range(start, h_len - n_len + 1):
-        if haystack[idx : idx + n_len] == needle:
+    limit = h_len - n_len + 1
+    first = needle[0]
+    idx = start
+    while idx < limit:
+        try:
+            idx = haystack.index(first, idx, limit)
+        except ValueError:
+            break
+        if n_len == 1 or haystack[idx : idx + n_len] == needle:
             return idx
+        idx += 1
 
     needle_stripped = [s.rstrip() for s in needle]
-    for idx in range(start, h_len - n_len + 1):
-        if [s.rstrip() for s in haystack[idx : idx + n_len]] == needle_stripped:
-            return idx
+    first_stripped = needle_stripped[0]
+    for idx in range(start, limit):
+        if haystack[idx].rstrip() == first_stripped:
+            if n_len == 1 or all(
+                haystack[idx + off].rstrip() == needle_stripped[off]
+                for off in range(1, n_len)
+            ):
+                return idx
 
-    for idx in range(0, min(start, h_len - n_len + 1)):
-        if haystack[idx : idx + n_len] == needle:
+    wrap_limit = min(start, limit)
+    idx = 0
+    while idx < wrap_limit:
+        try:
+            idx = haystack.index(first, idx, wrap_limit)
+        except ValueError:
+            break
+        if n_len == 1 or haystack[idx : idx + n_len] == needle:
             return idx
+        idx += 1
 
     return -1
 
@@ -223,18 +243,35 @@ def _find_closest_mismatch_region(
         return None
 
     old_text = "\n".join(old_chunk)
+    old_len = len(old_text)
     win_len = min(len(lines), len(old_chunk))
     max_start = len(lines) - win_len
+    # Prefix sums of line lengths allow O(1) window length checks before joining strings
+    prefix_lens = [0] * (len(lines) + 1)
+    acc_len = 0
+    for i, ln in enumerate(lines):
+        acc_len += len(ln)
+        prefix_lens[i + 1] = acc_len
+    nl_overhead = win_len - 1
+
+    # Reuse one SequenceMatcher with old_text as seq2 so b2j & fullbcount are computed once
+    sm = difflib.SequenceMatcher(None, "", old_text, autojunk=False)
 
     best_ratio = 0.0
     best_start = 0
 
     def _eval_window(idx: int) -> None:
         nonlocal best_ratio, best_start
-        window_text = "\n".join(lines[idx : idx + win_len])
-        sm = difflib.SequenceMatcher(None, old_text, window_text, autojunk=False)
         threshold = max(min_similarity, best_ratio)
-        if sm.real_quick_ratio() < threshold or sm.quick_ratio() < threshold:
+        win_chars = (prefix_lens[idx + win_len] - prefix_lens[idx]) + nl_overhead
+        total_chars = old_len + win_chars
+        if total_chars == 0:
+            return
+        if (2.0 * (old_len if old_len < win_chars else win_chars)) / total_chars < threshold:
+            return
+        window_text = "\n".join(lines[idx : idx + win_len])
+        sm.set_seq1(window_text)
+        if sm.quick_ratio() < threshold:
             return
         ratio = sm.ratio()
         if ratio > best_ratio or (
@@ -252,8 +289,12 @@ def _find_closest_mismatch_region(
         step = max(1, win_len // 4)
         candidates: list[tuple[float, int]] = []
         for idx in range(0, max_start + 1, step):
+            win_chars = (prefix_lens[idx + win_len] - prefix_lens[idx]) + nl_overhead
+            total_chars = old_len + win_chars
+            if total_chars == 0 or (2.0 * (old_len if old_len < win_chars else win_chars)) / total_chars < min_similarity:
+                continue
             window_text = "\n".join(lines[idx : idx + win_len])
-            sm = difflib.SequenceMatcher(None, old_text, window_text, autojunk=False)
+            sm.set_seq1(window_text)
             if sm.quick_ratio() >= min_similarity:
                 candidates.append((sm.ratio(), idx))
         candidates.sort(reverse=True)
@@ -284,8 +325,12 @@ def _find_closest_mismatch_region(
 
 def _apply_hunks(original_text: str, hunks: list[Hunk], display_path: str) -> str:
     """Applies all hunks to original_text in memory, preserving CRLF and trailing blank lines."""
-    newline = "\r\n" if "\r\n" in original_text else "\n"
-    normalized = original_text.replace("\r\n", "\n")
+    if "\r\n" in original_text:
+        newline = "\r\n"
+        normalized = original_text.replace("\r\n", "\n")
+    else:
+        newline = "\n"
+        normalized = original_text
     had_trailing_newline = normalized.endswith("\n")
 
     if normalized == "":

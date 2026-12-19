@@ -83,6 +83,13 @@ _SUPPORTED_KILL_SIGNALS: dict[str, signal.Signals] = {
     "KILL": signal.SIGKILL,
 }
 
+_SENSITIVE_ENV_RE = re.compile(
+    "|".join(fnmatch.translate(p) for p in SENSITIVE_ENV_PATTERNS),
+    re.IGNORECASE,
+)
+_PTY_READ_CHUNK_BYTES = 65536
+_PTY_DRAIN_CAP_BYTES = 262144
+
 
 class ModeSwitchError(RuntimeError):
     """Raised when a security mode or sandbox change terminates existing PTY sessions."""
@@ -93,26 +100,24 @@ class ModeChangedError(RuntimeError):
 
 
 def _is_env_sensitive(key: str) -> bool:
-    key_upper = key.upper()
-    for pattern in SENSITIVE_ENV_PATTERNS:
-        if fnmatch.fnmatch(key_upper, pattern):
-            return True
-    return False
+    return _SENSITIVE_ENV_RE.match(key) is not None
 
 
 def get_sanitized_env() -> dict[str, str]:
     """Builds a sanitized copy of os.environ with secret tokens, color overrides, and interactive pagers neutralized."""
-    sanitized: dict[str, str] = {}
-    for k, v in os.environ.items():
-        if not _is_env_sensitive(k):
-            sanitized[k] = v
+    is_sens = _SENSITIVE_ENV_RE.match
+    sanitized = {k: v for k, v in os.environ.items() if is_sens(k) is None}
     sanitized.update(NON_PAGING_ENV)
     return sanitized
 
 
 def clean_ansi_and_eol(text: str) -> str:
     """Normalizes CRLF line endings to LF and strips ANSI/CSI/OSC escape sequences."""
-    return _ANSI_ESCAPE_RE.sub("", text).replace("\r\n", "\n")
+    if "\x1b" in text or "\x9b" in text:
+        text = _ANSI_ESCAPE_RE.sub("", text)
+    if "\r\n" in text:
+        return text.replace("\r\n", "\n")
+    return text
 
 
 def _trim_utf8_edges(data: bytes, *, from_end: bool = False, from_start: bool = False) -> bytes:
@@ -299,6 +304,12 @@ class _OutputAccumulator:
     def _process_bytes(self, raw_chunk: bytes) -> bytes:
         if not raw_chunk or self.raw_pty:
             return raw_chunk
+        if (
+            raw_chunk.isascii()
+            and b"\x1b" not in raw_chunk
+            and b"\r\n" not in raw_chunk
+        ):
+            return raw_chunk
         text = raw_chunk.decode("utf-8", errors="replace")
         return clean_ansi_and_eol(text).encode("utf-8")
 
@@ -395,7 +406,11 @@ class _OutputAccumulator:
                 )
                 if total_bytes <= self.output_cap:
                     output_str = full_bytes.decode("utf-8", errors="replace")
-                    shown_bytes = len(output_str.encode("utf-8"))
+                    shown_bytes = (
+                        len(output_str)
+                        if output_str.isascii()
+                        else len(output_str.encode("utf-8"))
+                    )
                     return _ProcessedOutput(
                         output=output_str,
                         total_bytes=total_bytes,
@@ -417,7 +432,11 @@ class _OutputAccumulator:
                     max_bytes=self.output_cap,
                 )
                 output_str = capped.decode("utf-8", errors="replace")
-                shown_bytes = len(output_str.encode("utf-8"))
+                shown_bytes = (
+                    len(output_str)
+                    if output_str.isascii()
+                    else len(output_str.encode("utf-8"))
+                )
                 return _ProcessedOutput(
                     output=output_str,
                     total_bytes=total_bytes,
@@ -453,7 +472,11 @@ class _OutputAccumulator:
                     pass
                 self.spillover_id = None
                 output_str = full_bytes.decode("utf-8", errors="replace")
-                shown_bytes = len(output_str.encode("utf-8"))
+                shown_bytes = (
+                    len(output_str)
+                    if output_str.isascii()
+                    else len(output_str.encode("utf-8"))
+                )
                 return _ProcessedOutput(
                     output=output_str,
                     total_bytes=self.total_bytes,
@@ -487,7 +510,11 @@ class _OutputAccumulator:
                 max_bytes=self.output_cap,
             )
             output_str = capped.decode("utf-8", errors="replace")
-            shown_bytes = len(output_str.encode("utf-8"))
+            shown_bytes = (
+                len(output_str)
+                if output_str.isascii()
+                else len(output_str.encode("utf-8"))
+            )
             return _ProcessedOutput(
                 output=output_str,
                 total_bytes=self.total_bytes,
@@ -857,11 +884,13 @@ class StatefulShellManager:
         except Exception:
             pass
 
+        termios_ok = False
         try:
             attrs = termios.tcgetattr(slave)
             attrs[1] = attrs[1] & ~termios.ONLCR
             attrs[3] = attrs[3] & ~termios.ECHO
             termios.tcsetattr(slave, termios.TCSANOW, attrs)
+            termios_ok = True
         except Exception:
             pass
 
@@ -906,16 +935,15 @@ class StatefulShellManager:
         export_pairs = " ".join(
             f"{k}={shlex.quote(v)}" for k, v in NON_PAGING_ENV.items()
         )
+        stty_prefix = "" if termios_ok else "stty -echo -onlcr 2>/dev/null; "
         init_cmd = (
-            f"stty -echo -onlcr 2>/dev/null; PS1=''; PS2=''; PROMPT_COMMAND=''; export {export_pairs}\n"
+            f"{stty_prefix}PS1=''; PS2=''; PROMPT_COMMAND=''; export {export_pairs}\n"
             f"printf '\\n__MCP_INIT_%s__\\n' '{init_token}'\n"
         )
         os.write(master, init_cmd.encode("utf-8"))
 
-        init_pattern = re.compile(
-            rf"__MCP_INIT_{init_token}__\r?\n".encode("utf-8")
-        )
-        init_buf = b""
+        init_marker = f"__MCP_INIT_{init_token}__".encode("utf-8")
+        init_buf = bytearray()
         start = time.monotonic()
         while time.monotonic() - start < 5.0:
             r, _, _ = select.select([master], [], [], 0.05)
@@ -924,8 +952,9 @@ class StatefulShellManager:
                     data = os.read(master, 4096)
                     if not data:
                         break
-                    init_buf += data
-                    if init_pattern.search(init_buf):
+                    init_buf.extend(data)
+                    idx = init_buf.find(init_marker)
+                    if idx != -1 and b"\n" in init_buf[idx + len(init_marker) :]:
                         break
                 except OSError:
                     break
@@ -1041,10 +1070,24 @@ class StatefulShellManager:
         start_time = loop.time()
         wake_event = asyncio.Event()
         session._wake_event = wake_event
+        marker_prefix = (
+            f"__MCP_DONE_{session.pending_token}_".encode("utf-8")
+            if session.pending_token
+            else None
+        )
+        search_from = 0
 
         def _check_complete() -> tuple[bool, _ProcessedOutput, int | None, str] | None:
+            nonlocal search_from
             if write_offset >= len(payload_bytes):
-                match = pattern.search(buf)
+                if marker_prefix is not None:
+                    pos = buf.find(marker_prefix, search_from)
+                    if pos == -1:
+                        search_from = max(0, len(buf) - len(marker_prefix))
+                        return None
+                    match = pattern.search(buf, pos)
+                else:
+                    match = pattern.search(buf)
                 if match:
                     processed = acc.finalize(
                         bytes(buf[: match.start()]),
@@ -1054,6 +1097,14 @@ class StatefulShellManager:
                     cwd = match.group(2).decode("utf-8", errors="replace").strip()
                     return True, processed, exit_code, cwd
             return None
+
+        def _flush_buf() -> None:
+            nonlocal search_from
+            before_len = len(buf)
+            acc.flush_from_buffer(buf)
+            dropped = before_len - len(buf)
+            if dropped > 0:
+                search_from = max(0, search_from - dropped)
 
         try:
             # Drain any already-buffered PTY output BEFORE writing payload_bytes so we never write
@@ -1067,7 +1118,7 @@ class StatefulShellManager:
                     ):
                         break
                     try:
-                        chunk = os.read(session.master_fd, 4096)
+                        chunk = os.read(session.master_fd, _PTY_READ_CHUNK_BYTES)
                     except BlockingIOError:
                         break
                     except OSError:
@@ -1081,7 +1132,7 @@ class StatefulShellManager:
                         done = _check_complete()
                         if done is not None:
                             return done
-                    acc.flush_from_buffer(buf)
+                    _flush_buf()
 
             if not payload_bytes:
                 done = _check_complete()
@@ -1113,9 +1164,9 @@ class StatefulShellManager:
                     wake_event.set()
                     return
                 read_bytes = 0
-                while read_bytes < 65536:
+                while read_bytes < _PTY_DRAIN_CAP_BYTES:
                     try:
-                        chunk = os.read(session.master_fd, 4096)
+                        chunk = os.read(session.master_fd, _PTY_READ_CHUNK_BYTES)
                     except BlockingIOError:
                         break
                     except OSError:
@@ -1163,14 +1214,14 @@ class StatefulShellManager:
                 done = _check_complete()
                 if done is not None:
                     return done
-                acc.flush_from_buffer(buf)
+                _flush_buf()
 
                 if session.closed or session._fd_closed or session.eof:
                     break
                 if session.proc.poll() is not None:
                     while not session._fd_closed:
                         try:
-                            chunk = os.read(session.master_fd, 4096)
+                            chunk = os.read(session.master_fd, _PTY_READ_CHUNK_BYTES)
                         except (BlockingIOError, OSError):
                             break
                         if not chunk:
@@ -1179,7 +1230,7 @@ class StatefulShellManager:
                     done = _check_complete()
                     if done is not None:
                         return done
-                    acc.flush_from_buffer(buf)
+                    _flush_buf()
                     break
 
                 elapsed = loop.time() - start_time
@@ -1454,9 +1505,9 @@ class StatefulShellManager:
         def _on_stdout_readable() -> None:
             nonlocal eof
             read_bytes = 0
-            while read_bytes < 65536:
+            while read_bytes < _PTY_DRAIN_CAP_BYTES:
                 try:
-                    chunk = os.read(stdout_fd, 4096)
+                    chunk = os.read(stdout_fd, _PTY_READ_CHUNK_BYTES)
                 except BlockingIOError:
                     break
                 except OSError:
@@ -1468,8 +1519,8 @@ class StatefulShellManager:
                     _detach_stdout()
                     break
                 buf.extend(chunk)
-                acc.flush_from_buffer(buf)
                 read_bytes += len(chunk)
+            acc.flush_from_buffer(buf)
             wake_event.set()
 
         try:
@@ -1481,14 +1532,14 @@ class StatefulShellManager:
                 if proc.poll() is not None:
                     while True:
                         try:
-                            chunk = os.read(stdout_fd, 4096)
+                            chunk = os.read(stdout_fd, _PTY_READ_CHUNK_BYTES)
                         except (BlockingIOError, OSError):
                             break
                         if not chunk:
                             eof = True
                             break
                         buf.extend(chunk)
-                        acc.flush_from_buffer(buf)
+                    acc.flush_from_buffer(buf)
                     break
                 elapsed = loop.time() - start_time
                 remaining = wait_seconds - elapsed
@@ -1658,7 +1709,9 @@ class StatefulShellManager:
                 pattern = re.compile(rf"__MCP_DONE_{token}_(-?\d+)_(.*)__".encode("utf-8"))
                 cmd_payload = (
                     f"{{\n{effective_cmd}\n}}; "
-                    f"__mcp_rc=$?; printf '\\n__MCP_DONE_{token}_%d_%s__\\n' \"$__mcp_rc\" \"$(pwd)\"\n"
+                    f"__mcp_rc=$?; "
+                    f"if [ -n \"$PWD\" ] && [ \"$PWD\" -ef . ]; then __mcp_pwd=$PWD; else __mcp_pwd=$(pwd); fi; "
+                    f"printf '\\n__MCP_DONE_{token}_%d_%s__\\n' \"$__mcp_rc\" \"$__mcp_pwd\"\n"
                 )
 
                 session.running = True
@@ -2106,7 +2159,9 @@ class StatefulShellManager:
             pattern = re.compile(rf"__MCP_DONE_{token}_(-?\d+)_(.*)__".encode("utf-8"))
             cmd_payload = (
                 f"{command}\n"
-                f"__mcp_rc=$?; printf '\\n__MCP_DONE_{token}_%d_%s__\\n' \"$__mcp_rc\" \"$(pwd)\"\n"
+                f"__mcp_rc=$?; "
+                f"if [ -n \"$PWD\" ] && [ \"$PWD\" -ef . ]; then __mcp_pwd=$PWD; else __mcp_pwd=$(pwd); fi; "
+                f"printf '\\n__MCP_DONE_{token}_%d_%s__\\n' \"$__mcp_rc\" \"$__mcp_pwd\"\n"
             )
 
             completed, processed, exit_code, new_cwd = (

@@ -49,7 +49,27 @@ SAFE_REDIRECT_NODE_TYPES = {
     "file_descriptor",
 }
 
+_SAFE_BASE_FROZEN = frozenset(SAFE_BASE_NODE_TYPES)
+_SAFE_WITH_REDIRECTS_FROZEN = frozenset(SAFE_BASE_NODE_TYPES | SAFE_REDIRECT_NODE_TYPES)
+
 FORBIDDEN_COMMAND_NAMES = {"sudo", "su", "doas", "pkexec"}
+_FORBIDDEN_DIRS_CACHE: tuple[str | None, tuple[tuple[str, str], ...]] | None = None
+
+
+def _get_forbidden_dirs() -> tuple[tuple[str, str], ...]:
+    global _FORBIDDEN_DIRS_CACHE
+    home_env = os.environ.get("HOME")
+    cached = _FORBIDDEN_DIRS_CACHE
+    if cached is not None and cached[0] == home_env:
+        return cached[1]
+    home = Path.home()
+    dirs = (
+        os.path.realpath(str(home / ".config" / "mcp-term")),
+        os.path.realpath(str(home / ".local" / "share" / "mcp-term")),
+    )
+    result = tuple((d, d + os.sep) for d in dirs)
+    _FORBIDDEN_DIRS_CACHE = (home_env, result)
+    return result
 
 
 def _strip_quotes(text: str) -> str:
@@ -89,12 +109,8 @@ def _is_path_forbidden(path_str: str, cwd: str) -> bool:
             else:
                 target_path = os.path.realpath(expanded)
 
-            forbidden_dirs = [
-                os.path.realpath(str(Path.home() / ".config" / "mcp-term")),
-                os.path.realpath(str(Path.home() / ".local" / "share" / "mcp-term")),
-            ]
-            for fdir in forbidden_dirs:
-                if target_path == fdir or target_path.startswith(fdir + os.sep):
+            for fdir, fdir_prefix in _get_forbidden_dirs():
+                if target_path == fdir or target_path.startswith(fdir_prefix):
                     return True
         except (ValueError, OSError):
             pass
@@ -128,9 +144,11 @@ def validate_mode1_command(
     allowed_commands = set(allowlist_cfg.commands)
 
     # Allowed node types set
-    allowed_node_types = set(SAFE_BASE_NODE_TYPES)
-    if allowlist_cfg.allow_redirects:
-        allowed_node_types.update(SAFE_REDIRECT_NODE_TYPES)
+    allowed_node_types = (
+        _SAFE_WITH_REDIRECTS_FROZEN
+        if allowlist_cfg.allow_redirects
+        else _SAFE_BASE_FROZEN
+    )
 
     # 1. Fail-closed grammar traversal: Walk all nodes
     all_nodes: list[tree_sitter.Node] = []
