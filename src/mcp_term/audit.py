@@ -19,7 +19,7 @@ _ENSURED_AUDIT_FILES: set[str] = set()
 _MAX_ENSURED_CACHE = 256
 _TAIL_CHUNK_BYTES = 65536
 _CANONICAL_UTC_ISO_RE = re.compile(
-    r"^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])T"
+    r"^(?!0000)\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])T"
     r"(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{6})?\+00:00$"
 )
 

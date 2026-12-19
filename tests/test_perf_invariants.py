@@ -288,7 +288,7 @@ async def test_shell_pwd_spoof_falls_back_to_real_pwd(tmp_path: Path) -> None:
         assert res3.exit_code == 0
         assert res3.cwd == str(tmp_path)
 
-        double_slash = str(tmp_path).replace("/", "//", 1) if "/" in str(tmp_path) else str(tmp_path)
+        double_slash = "/" + str(tmp_path).lstrip("/").replace("/", "//", 1)
         res3b = await sm.exec_command(f"PWD={double_slash}")
         assert res3b.exit_code == 0
         assert res3b.cwd == str(tmp_path)
