@@ -770,16 +770,17 @@ def _scan_skill_dir(
         _watch_paths.extend(local_watch_paths)
     if not dir_racy:
         dir_snap = _INOTIFY.snapshot_for_paths([resolved_dir_str, *local_watch_paths])
-        with _CACHE_LOCK:
-            if len(_SKILL_DIR_CACHE) >= _MAX_SKILL_DIR_CACHE:
-                _SKILL_DIR_CACHE.clear()
-            _SKILL_DIR_CACHE[dir_cache_key] = (
-                dir_sig,
-                local_watches,
-                list(entries),
-                local_watch_paths,
-                dir_snap,
-            )
+        if _watch_list_valid(local_watches):
+            with _CACHE_LOCK:
+                if len(_SKILL_DIR_CACHE) >= _MAX_SKILL_DIR_CACHE:
+                    _SKILL_DIR_CACHE.clear()
+                _SKILL_DIR_CACHE[dir_cache_key] = (
+                    dir_sig,
+                    local_watches,
+                    list(entries),
+                    local_watch_paths,
+                    dir_snap,
+                )
     return entries
 
 

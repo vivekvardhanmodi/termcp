@@ -19,7 +19,8 @@ _ENSURED_AUDIT_FILES: set[str] = set()
 _MAX_ENSURED_CACHE = 256
 _TAIL_CHUNK_BYTES = 65536
 _CANONICAL_UTC_ISO_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{6})?\+00:00$"
+    r"^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])T"
+    r"(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{6})?\+00:00$"
 )
 
 
@@ -135,21 +136,29 @@ def _read_tail_lines_bytes(path: Path, tail: int) -> list[bytes]:
         pos = f.tell()
         if pos == 0:
             return []
-        chunks: list[bytes] = []
-        non_empty: list[bytes] = []
+        collected_rev: list[bytes] = []
+        carry = b""
         while pos > 0:
             read_size = min(_TAIL_CHUNK_BYTES, pos)
             pos -= read_size
             f.seek(pos)
             chunk = f.read(read_size)
-            chunks.append(chunk)
-            data = chunks[0] if len(chunks) == 1 else b"".join(reversed(chunks))
-            raw_lines = data.split(b"\n")
-            candidate = raw_lines[1:] if pos > 0 else raw_lines
-            non_empty = [ln for ln in candidate if ln.strip()]
-            if len(non_empty) >= tail:
-                return non_empty[-tail:]
-        return non_empty[-tail:]
+            buf = chunk + carry if carry else chunk
+            lines = buf.split(b"\n")
+            if pos > 0:
+                carry = lines[0]
+                complete = lines[1:]
+            else:
+                carry = b""
+                complete = lines
+            for ln in reversed(complete):
+                if ln.strip():
+                    collected_rev.append(ln)
+                    if len(collected_rev) >= tail:
+                        collected_rev.reverse()
+                        return collected_rev
+        collected_rev.reverse()
+        return collected_rev[-tail:]
 
 
 def read_audit_records(
@@ -343,26 +352,34 @@ def summarize_audit_records(
                     and raw_ts[:19] < cutoff_prefix
                     and canonical_utc_match(raw_ts) is not None
                 ):
-                    fast_old_utc = True
-                    norm_ts = raw_ts if len(raw_ts) == 32 else f"{raw_ts[:19]}.000000+00:00"
-                    prev_epoch = ws_entry["_last_epoch"]
-                    if prev_epoch is None:
-                        prev_norm = ws_entry["_last_utc_norm"]
-                        if prev_norm is None or norm_ts >= prev_norm:
-                            ws_entry["_last_utc_raw"] = raw_ts
-                            ws_entry["_last_utc_norm"] = norm_ts
-                            if cwd_val:
-                                ws_entry["last_cwd"] = cwd_val
-                    elif prev_epoch < cutoff_epoch:
-                        # Prior timestamp was also old (from slow path, e.g. 'Z' or non-UTC offset);
-                        # parse this record to compare exact instants cleanly.
-                        fast_old_utc = False
+                    # Verify calendar validity for days 29-31 (e.g. reject Feb 30 / Apr 31)
+                    valid_cal = True
+                    if raw_ts[8:10] > "28":
                         try:
-                            dt = fromisoformat(raw_ts)
-                            ts_dt = dt
-                            ts_epoch = dt.timestamp()
+                            fromisoformat(raw_ts)
                         except ValueError:
-                            pass
+                            valid_cal = False
+                    if valid_cal:
+                        fast_old_utc = True
+                        norm_ts = raw_ts if len(raw_ts) == 32 else f"{raw_ts[:19]}.000000+00:00"
+                        prev_epoch = ws_entry["_last_epoch"]
+                        if prev_epoch is None:
+                            prev_norm = ws_entry["_last_utc_norm"]
+                            if prev_norm is None or norm_ts >= prev_norm:
+                                ws_entry["_last_utc_raw"] = raw_ts
+                                ws_entry["_last_utc_norm"] = norm_ts
+                                if cwd_val:
+                                    ws_entry["last_cwd"] = cwd_val
+                        elif prev_epoch < cutoff_epoch:
+                            # Prior timestamp was also old (from slow path, e.g. 'Z' or non-UTC offset);
+                            # parse this record to compare exact instants cleanly.
+                            fast_old_utc = False
+                            try:
+                                dt = fromisoformat(raw_ts)
+                                ts_dt = dt
+                                ts_epoch = dt.timestamp()
+                            except ValueError:
+                                pass
                 else:
                     try:
                         dt = fromisoformat(raw_ts.strip())

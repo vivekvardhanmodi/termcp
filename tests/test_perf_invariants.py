@@ -190,6 +190,10 @@ def test_audit_backward_seek_tail_across_multiple_64kb_chunks(tmp_path: Path) ->
             {"tool": "exec_command", "workspace_id": "w1", "timestamp": "2026-12-19T01:00:00Z", "cwd": "/older"},
             {"tool": "exec_command", "workspace_id": "w1", "timestamp": "2026-12-19T09:99:99+00:00", "cwd": "/bad"},
             {"tool": "exec_command", "workspace_id": "w2", "timestamp": "\t2026-12-19T10:00:00+00:00\n", "cwd": "/tab"},
+            # Dedicated workspace with prev_epoch=None (no Z record in between)
+            {"tool": "exec_command", "workspace_id": "w3", "timestamp": "2026-12-19T05:00:00+00:00", "cwd": "/good"},
+            {"tool": "exec_command", "workspace_id": "w3", "timestamp": "2026-12-19T09:99:99+00:00", "cwd": "/bad"},
+            {"tool": "exec_command", "workspace_id": "w3", "timestamp": "2026-02-30T10:00:00+00:00", "cwd": "/feb30"},
         ],
         now=None,
     )
@@ -198,6 +202,8 @@ def test_audit_backward_seek_tail_across_multiple_64kb_chunks(tmp_path: Path) ->
     assert ws_map["w1"]["last_command_at"] == "2026-12-19T05:00:00+00:00"
     assert ws_map["w2"]["last_cwd"] == "/tab"
     assert ws_map["w2"]["last_command_at"] == "2026-12-19T10:00:00+00:00"
+    assert ws_map["w3"]["last_cwd"] == "/good"
+    assert ws_map["w3"]["last_command_at"] == "2026-12-19T05:00:00+00:00"
 
 
 def test_ui_audit_incremental_cache_partial_line_and_truncate_regrow(
@@ -281,6 +287,11 @@ async def test_shell_pwd_spoof_falls_back_to_real_pwd(tmp_path: Path) -> None:
         res3 = await sm.exec_command(f"PWD={tmp_path}/")
         assert res3.exit_code == 0
         assert res3.cwd == str(tmp_path)
+
+        double_slash = str(tmp_path).replace("/", "//", 1) if "/" in str(tmp_path) else str(tmp_path)
+        res3b = await sm.exec_command(f"PWD={double_slash}")
+        assert res3b.exit_code == 0
+        assert res3b.cwd == str(tmp_path)
 
         res4 = await sm.exec_command("[() { return 0; }; PWD=/etc")
         assert res4.exit_code == 0

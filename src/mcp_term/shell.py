@@ -1711,7 +1711,7 @@ class StatefulShellManager:
                 cmd_payload = (
                     f"{{\n{effective_cmd}\n}}; "
                     f"__mcp_rc=$?; "
-                    f"case \"${{PWD-}}\" in /*$'\\n'|/*/|*/.|*/..|*/./*|*/../*|//*) __mcp_pwd=$(builtin pwd) ;; /*) if [[ \"${{PWD-}}\" -ef . ]]; then __mcp_pwd=$PWD; else __mcp_pwd=$(builtin pwd); fi ;; *) __mcp_pwd=$(builtin pwd) ;; esac; "
+                    f"case \"${{PWD-}}\" in *$'\\n'*|/*/|*/.|*/..|*/./*|*/../*|*//*) __mcp_pwd=$(builtin pwd) ;; /*) if [[ \"${{PWD-}}\" -ef . ]]; then __mcp_pwd=$PWD; else __mcp_pwd=$(builtin pwd); fi ;; *) __mcp_pwd=$(builtin pwd) ;; esac; "
                     f"printf '\\n__MCP_DONE_{token}_%d_%s__\\n' \"$__mcp_rc\" \"$__mcp_pwd\"\n"
                 )
 
@@ -2161,7 +2161,7 @@ class StatefulShellManager:
             cmd_payload = (
                 f"{command}\n"
                 f"__mcp_rc=$?; "
-                f"case \"${{PWD-}}\" in /*$'\\n'|/*/|*/.|*/..|*/./*|*/../*|//*) __mcp_pwd=$(builtin pwd) ;; /*) if [[ \"${{PWD-}}\" -ef . ]]; then __mcp_pwd=$PWD; else __mcp_pwd=$(builtin pwd); fi ;; *) __mcp_pwd=$(builtin pwd) ;; esac; "
+                f"case \"${{PWD-}}\" in *$'\\n'*|/*/|*/.|*/..|*/./*|*/../*|*//*) __mcp_pwd=$(builtin pwd) ;; /*) if [[ \"${{PWD-}}\" -ef . ]]; then __mcp_pwd=$PWD; else __mcp_pwd=$(builtin pwd); fi ;; *) __mcp_pwd=$(builtin pwd) ;; esac; "
                 f"printf '\\n__MCP_DONE_{token}_%d_%s__\\n' \"$__mcp_rc\" \"$__mcp_pwd\"\n"
             )
 
