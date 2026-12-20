@@ -312,6 +312,29 @@ async def test_always_allow_updates_workspace_or_rule_allowlist(
         assert "date" in ws_live.effective_config(disk_after_live).allowlist.commands
         assert "date" not in ws_inherited.effective_config(disk_after_live).allowlist.commands
 
+        # Case 2b: always_allow for a command already in global config but missing from narrower live list
+        task1c = asyncio.create_task(
+            am.request_approval(
+                workspace_id=ws_live.workspace_id,
+                cwd=str(dir_live),
+                command="ls -la",
+                reason="not in allowlist",
+                missing_commands=("ls",),
+                timeout_seconds=10,
+            )
+        )
+        await asyncio.sleep(0.05)
+        aid1c = am.list_pending()[0]["approval_id"]
+        resp1c = await send_control_request(
+            "resolve_approval",
+            {"approval_id": aid1c, "decision": "always_allow"},
+            socket_path=sock_path,
+        )
+        assert resp1c["ok"] is True
+        assert resp1c["data"]["added_commands"] == ["ls"]
+        assert await task1c == ("always_allow", False)
+        assert "ls" in ws_live.effective_config(load_config(cfg_path)).allowlist.commands
+
         # Case 3: ModeRule override commands -> always_allow updates that ModeRule in config.toml
         task2 = asyncio.create_task(
             am.request_approval(
@@ -338,6 +361,62 @@ async def test_always_allow_updates_workspace_or_rule_allowlist(
         assert disk_cfg.mode_rules[0].overrides is not None
         assert disk_cfg.mode_rules[0].overrides.allowlist is not None
         assert "whoami" in (disk_cfg.mode_rules[0].overrides.allowlist.commands or [])
+    finally:
+        await ipc.stop()
+        wm.close_all()
+
+
+@pytest.mark.asyncio
+async def test_create_workspace_respects_temporary_mode_and_allowed_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MCP_TERM_DATA_DIR", str(tmp_path / "data"))
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    cfg_path = cfg_dir / "config.toml"
+    sock_path = tmp_path / "control.sock"
+    allowed_dir = tmp_path / "allowed"
+    outside_dir = tmp_path / "outside"
+    allowed_dir.mkdir()
+    outside_dir.mkdir()
+
+    cfg = Config(mode="allowlist")
+    cfg.allowlist.allowed_roots = [str(allowed_dir)]
+    save_config(cfg, cfg_path)
+
+    cm = ConfigManager(cfg_path)
+    wm = WorkspaceManager(cm)
+    am = ApprovalManager()
+    ipc = ControlSocketServer(
+        workspace_manager=wm,
+        config_manager=cm,
+        approval_manager=am,
+        socket_path=sock_path,
+    )
+    await ipc.start()
+    try:
+        # Temporary unrestricted workspace outside global allowed_roots must succeed
+        r_unr = await send_control_request(
+            "create_workspace",
+            {"path": str(outside_dir), "mode": "unrestricted", "save_as_rule": False},
+            socket_path=sock_path,
+        )
+        assert r_unr["ok"] is True
+        assert r_unr["data"]["workspace"]["effective_mode"] == "unrestricted"
+
+        # Temporary allowlist workspace with custom allowed_roots outside global roots must succeed
+        r_al = await send_control_request(
+            "create_workspace",
+            {
+                "path": str(outside_dir),
+                "mode": "allowlist",
+                "policy_override": {"allowlist": {"allowed_roots": [str(outside_dir)]}},
+                "save_as_rule": False,
+            },
+            socket_path=sock_path,
+        )
+        assert r_al["ok"] is True
+        assert r_al["data"]["workspace"]["effective_mode"] == "allowlist"
     finally:
         await ipc.stop()
         wm.close_all()

@@ -23,6 +23,7 @@ import type { CommandTelemetry } from "../utils/telemetry";
 import { ConfirmDialog } from "./ConfirmDialog";
 import {
   WorkspacePolicyEditor,
+  applyPolicyOverrideToConfig,
   compactPolicyOverride,
   hasPolicyOverride,
   mergePolicyOverrides,
@@ -140,9 +141,7 @@ export function WorkspacesView({
       setEditingWsId(null);
       return;
     }
-    const initial = structuredClone(
-      mergePolicyOverrides(ws.rule_overrides, ws.policy_override),
-    );
+    const initial = structuredClone(ws.policy_override ?? {});
     setEditDraft(initial);
     setEditingWsId(ws.workspace_id);
   }
@@ -183,7 +182,9 @@ export function WorkspacesView({
   }
 
   async function handleApplyWorkspacePolicy(ws: WorkspaceInfo, saveAsRule: boolean) {
-    const compacted = compactPolicyOverride(editDraft);
+    const compacted = saveAsRule
+      ? compactPolicyOverride(mergePolicyOverrides(ws.rule_overrides, editDraft))
+      : compactPolicyOverride(editDraft);
     const isSandboxLocked = ws.is_sandbox || ws.config_mode === "sandbox";
     const modePayload = isSandboxLocked ? undefined : ws.mode_override;
     await runOp(`policy:${ws.workspace_id}`, async () => {
@@ -640,7 +641,7 @@ export function WorkspacesView({
 
                     <WorkspacePolicyEditor
                       effectiveMode={ws.effective_mode}
-                      baseConfig={snapshot.config}
+                      baseConfig={applyPolicyOverrideToConfig(snapshot.config, ws.rule_overrides)}
                       escapeBinaries={snapshot.escape_binaries}
                       value={editDraft}
                       onChange={setEditDraft}

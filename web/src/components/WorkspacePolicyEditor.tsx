@@ -59,6 +59,36 @@ export function mergePolicyOverrides(
   };
 }
 
+export function applyPolicyOverrideToConfig(
+  base: McpTermConfig,
+  override: WorkspacePolicyOverride | null | undefined,
+): McpTermConfig {
+  const compacted = compactPolicyOverride(override);
+  if (!compacted) return base;
+  const next = structuredClone(base);
+  if (compacted.allowlist) {
+    for (const [k, v] of Object.entries(compacted.allowlist)) {
+      if (v !== undefined && v !== null) (next.allowlist as unknown as Record<string, unknown>)[k] = v;
+    }
+  }
+  if (compacted.sandbox) {
+    for (const [k, v] of Object.entries(compacted.sandbox)) {
+      if (v !== undefined && v !== null) (next.sandbox as unknown as Record<string, unknown>)[k] = v;
+    }
+  }
+  if (compacted.unrestricted) {
+    for (const [k, v] of Object.entries(compacted.unrestricted)) {
+      if (v !== undefined && v !== null) (next.unrestricted as unknown as Record<string, unknown>)[k] = v;
+    }
+  }
+  if (compacted.shell) {
+    for (const [k, v] of Object.entries(compacted.shell)) {
+      if (v !== undefined && v !== null) (next.shell as unknown as Record<string, unknown>)[k] = v;
+    }
+  }
+  return next;
+}
+
 interface WorkspacePolicyEditorProps {
   effectiveMode: SecurityMode;
   baseConfig: McpTermConfig;

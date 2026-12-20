@@ -278,11 +278,15 @@ class ControlSocketServer:
                             live_cmds = list(target_ws.policy_override.allowlist.commands)
                             live_existing = set(live_cmds)
                             live_changed = False
+                            added_set = set(added_commands)
                             for cmd in claimed.missing_commands:
                                 if cmd not in live_existing:
                                     live_cmds.append(cmd)
                                     live_existing.add(cmd)
                                     live_changed = True
+                                    if cmd not in added_set:
+                                        added_commands.append(cmd)
+                                        added_set.add(cmd)
                             if live_changed:
                                 new_al = target_ws.policy_override.allowlist.model_copy(
                                     update={"commands": live_cmds}
@@ -385,7 +389,20 @@ class ControlSocketServer:
                             "ok": False,
                             "error": "Creating a sandbox workspace when default mode is not sandbox requires 'Save as path rule'.",
                         }
-                    res = resolve_workspace_path(raw_path, cfg)
+                    eval_cfg = cfg
+                    if req_mode is not None or parsed_override is not None:
+                        matched = match_mode_rule(raw_path, cfg)
+                        effective_rule_mode = req_mode or matched.mode
+                        try:
+                            eval_cfg = upsert_mode_rule(
+                                cfg,
+                                raw_path,
+                                effective_rule_mode,
+                                parsed_override,
+                            )
+                        except ValueError:
+                            eval_cfg = cfg
+                    res = resolve_workspace_path(raw_path, eval_cfg)
 
                 if not res.allowed or res.resolved_cwd is None:
                     return {"ok": False, "error": res.error or "Invalid workspace path."}

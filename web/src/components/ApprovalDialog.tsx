@@ -6,6 +6,7 @@ import type { PendingApproval } from "../types";
 interface ApprovalDialogProps {
   pendingApprovals: PendingApproval[];
   escapeBinaries: string[];
+  desktopNotificationsEnabled?: boolean;
   onNotify: (msg: string, isError?: boolean) => void;
   onRefresh: () => Promise<boolean>;
 }
@@ -17,6 +18,7 @@ const DEFAULT_DOC_TITLE = "mcp-term — Control Plane";
 export function ApprovalDialog({
   pendingApprovals,
   escapeBinaries,
+  desktopNotificationsEnabled = true,
   onNotify,
   onRefresh,
 }: ApprovalDialogProps) {
@@ -73,7 +75,11 @@ export function ApprovalDialog({
         notifiedIdsRef.current.delete(id);
       }
     }
-    if (typeof Notification === "undefined" || Notification.permission !== "granted") {
+    if (
+      desktopNotificationsEnabled ||
+      typeof Notification === "undefined" ||
+      Notification.permission !== "granted"
+    ) {
       return;
     }
     for (const item of pendingApprovals) {
@@ -91,7 +97,7 @@ export function ApprovalDialog({
         notice.close();
       };
     }
-  }, [pendingApprovals]);
+  }, [pendingApprovals, desktopNotificationsEnabled]);
 
   const escapeSet = new Set(escapeBinaries);
   const riskyMissing = current

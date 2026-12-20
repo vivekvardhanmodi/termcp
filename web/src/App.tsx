@@ -404,6 +404,7 @@ export function App() {
       <ApprovalDialog
         pendingApprovals={snapshot?.pending_approvals ?? []}
         escapeBinaries={snapshot?.escape_binaries ?? []}
+        desktopNotificationsEnabled={snapshot?.config.allowlist.desktop_notifications ?? true}
         onNotify={notify}
         onRefresh={refresh}
       />

@@ -83,7 +83,11 @@ async def send_desktop_notification(item: PendingApproval) -> None:
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
-        await asyncio.wait_for(proc.wait(), timeout=3.0)
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=3.0)
+        except TimeoutError:
+            proc.kill()
+            await proc.wait()
     except Exception:
         pass
 
