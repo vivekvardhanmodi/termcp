@@ -247,6 +247,20 @@ export interface AuditSummary {
   command_counts: Record<string, number>;
 }
 
+export interface DirectoryEntry {
+  name: string;
+  path: string;
+}
+
+export interface DirectoryListing {
+  path: string;
+  parent: string | null;
+  home: string;
+  entries: DirectoryEntry[];
+  truncated: boolean;
+  show_hidden: boolean;
+}
+
 export interface OverviewSnapshot {
   serve: ServeStatus;
   tunnel: TunnelStatus;

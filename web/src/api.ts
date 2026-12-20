@@ -1,6 +1,7 @@
 import type {
   AuditRecord,
   AuditSummary,
+  DirectoryListing,
   McpTermConfig,
   OverviewSnapshot,
   SecretsStatus,
@@ -134,6 +135,14 @@ export const api = {
       "/api/kill",
       { method: "POST" },
     );
+  },
+
+  listDirectories(path?: string, showHidden = false, signal?: AbortSignal) {
+    const qs = new URLSearchParams();
+    if (path && path.trim()) qs.set("path", path.trim());
+    if (showHidden) qs.set("show_hidden", "1");
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<DirectoryListing>(`/api/fs/dirs${suffix}`, { signal });
   },
 
   createWorkspace(payload: {

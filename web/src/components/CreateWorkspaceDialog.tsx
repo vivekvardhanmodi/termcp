@@ -1,5 +1,5 @@
-import { useEffect, useId, useRef, useState } from "react";
-import { SlidersHorizontal, X } from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { FolderOpen, SlidersHorizontal, X } from "lucide-react";
 import { api } from "../api";
 import type {
   McpTermConfig,
@@ -7,6 +7,7 @@ import type {
   WorkspacePolicyOverride,
 } from "../types";
 import { resolveDraftModeRule } from "../utils/policy";
+import { FolderPickerDialog, type QuickPathOption } from "./FolderPickerDialog";
 import {
   WorkspacePolicyEditor,
   compactPolicyOverride,
@@ -40,6 +41,7 @@ export function CreateWorkspaceDialog({
   const [createSaveRule, setCreateSaveRule] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [overrideDraft, setOverrideDraft] = useState<WorkspacePolicyOverride>({});
+  const [folderPickerOpen, setFolderPickerOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -48,8 +50,11 @@ export function CreateWorkspaceDialog({
     if (open && !el.open) {
       el.showModal();
       window.setTimeout(() => pathInputRef.current?.focus(), 0);
-    } else if (!open && el.open) {
-      el.close();
+    } else if (!open) {
+      setFolderPickerOpen(false);
+      if (el.open) {
+        el.close();
+      }
     }
   }, [open]);
 
@@ -62,6 +67,24 @@ export function CreateWorkspaceDialog({
   const sandboxRequiresRule = createMode === "sandbox" && config.mode !== "sandbox";
   const overrideCount = countPolicyOverrides(overrideDraft);
 
+  const folderPickerQuickPaths = useMemo<QuickPathOption[]>(() => {
+    const items: QuickPathOption[] = [];
+    if (config.sandbox.workspace_dir.trim()) {
+      items.push({ label: "Sandbox", path: config.sandbox.workspace_dir.trim() });
+    }
+    for (const root of config.allowlist.allowed_roots.slice(0, 4)) {
+      const cleaned = root.trim();
+      if (!cleaned) continue;
+      const parts = cleaned.replace(/\/+$/, "").split("/").filter(Boolean);
+      items.push({ label: parts[parts.length - 1] || "/", path: cleaned });
+    }
+    return items;
+  }, [config.allowlist.allowed_roots, config.sandbox.workspace_dir]);
+
+  const folderPickerInitialPath =
+    createPath.trim() ||
+    (effectiveMode === "sandbox" ? config.sandbox.workspace_dir.trim() : "");
+
   function resetForm() {
     setCreatePath("");
     setCreateKey("");
@@ -69,6 +92,7 @@ export function CreateWorkspaceDialog({
     setCreateSaveRule(false);
     setShowSettings(false);
     setOverrideDraft({});
+    setFolderPickerOpen(false);
   }
 
   async function handleSubmit(e: React.FormEvent) {
@@ -108,6 +132,7 @@ export function CreateWorkspaceDialog({
   }
 
   return (
+    <>
     <dialog
       ref={dialogRef}
       aria-labelledby={titleId}
@@ -150,19 +175,30 @@ export function CreateWorkspaceDialog({
               <label htmlFor="create-ws-path" className="block text-xs font-medium">
                 Directory path
               </label>
-              <input
-                ref={pathInputRef}
-                id="create-ws-path"
-                type="text"
-                placeholder="/home/user/Projects/my-app"
-                className="input-ctrl mono text-xs"
-                autoCorrect="off"
-                autoCapitalize="none"
-                spellCheck={false}
-                disabled={submitting}
-                value={createPath}
-                onChange={(e) => setCreatePath(e.target.value)}
-              />
+              <div className="flex items-center gap-2">
+                <input
+                  ref={pathInputRef}
+                  id="create-ws-path"
+                  type="text"
+                  placeholder="/home/user/Projects/my-app"
+                  className="input-ctrl mono text-xs min-w-0 flex-1"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  disabled={submitting}
+                  value={createPath}
+                  onChange={(e) => setCreatePath(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn-secondary text-xs min-h-9 h-9 px-3 shrink-0"
+                  disabled={submitting}
+                  onClick={() => setFolderPickerOpen(true)}
+                >
+                  <FolderOpen className="w-3.5 h-3.5" aria-hidden="true" />
+                  Browse
+                </button>
+              </div>
             </div>
             <div className="space-y-1">
               <label htmlFor="create-ws-key" className="block text-xs font-medium">
@@ -282,5 +318,17 @@ export function CreateWorkspaceDialog({
         </div>
       </form>
     </dialog>
+
+    <FolderPickerDialog
+      open={folderPickerOpen}
+      initialPath={folderPickerInitialPath}
+      quickPaths={folderPickerQuickPaths}
+      onSelect={(selected) => {
+        setCreatePath(selected);
+        window.setTimeout(() => pathInputRef.current?.focus(), 0);
+      }}
+      onClose={() => setFolderPickerOpen(false)}
+    />
+    </>
   );
 }

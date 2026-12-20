@@ -81,7 +81,7 @@ def _safe_resolve(path: Path) -> Path | None:
     return safe_resolve_path(path, follow_symlinks=True)
 
 
-def _is_protected_host_path(candidate: Path) -> bool:
+def is_protected_host_path(candidate: Path) -> bool:
     resolved = _safe_resolve(candidate)
     if resolved is None:
         return False
@@ -123,7 +123,7 @@ def _validate_sandbox_candidate(
             None,
             f"Blocked: path '{cleaned}' escapes sandbox workspace '/workspace'.",
         )
-    if _is_protected_host_path(resolved):
+    if is_protected_host_path(resolved):
         return (
             False,
             None,
@@ -191,7 +191,7 @@ def resolve_workspace_path(
         lexical_root: Path | None = None,
     ) -> WorkspacePathResolution:
         ws_root = _safe_resolve(Path(raw_sb_root).expanduser())
-        if ws_root is None or _is_protected_host_path(ws_root):
+        if ws_root is None or is_protected_host_path(ws_root):
             return WorkspacePathResolution(
                 allowed=False,
                 resolved_cwd=None,
@@ -288,7 +288,7 @@ def resolve_workspace_path(
             effective_mode=lex_match.mode,
         )
 
-    if _is_protected_host_path(resolved):
+    if is_protected_host_path(resolved):
         return WorkspacePathResolution(
             allowed=False,
             resolved_cwd=None,
@@ -389,7 +389,7 @@ def validate_active_workspace_cwd(
         resolved = _safe_resolve(Path(cwd).expanduser())
         if resolved is None:
             return False, f"Invalid workspace cwd '{cwd}'."
-        if _is_protected_host_path(resolved):
+        if is_protected_host_path(resolved):
             return (
                 False,
                 f"Blocked: workspace cwd '{cwd}' is inside a protected mcp-term directory.",

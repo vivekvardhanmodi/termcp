@@ -29,6 +29,7 @@ from mcp_term.config import (
     save_config,
 )
 from mcp_term.control_ipc import send_control_request
+from mcp_term.workspace import is_protected_host_path
 from mcp_term.lifecycle import (
     LOOPBACK_HOSTS,
     SHELL_ESCAPE_BINARIES,
@@ -49,6 +50,74 @@ from mcp_term.lifecycle import (
 )
 
 UI_STATIC_DIR = Path(__file__).resolve().parent / "ui_static"
+MAX_DIR_ENTRIES = 500
+
+
+def _list_subdirectories(
+    raw_path: str | None, *, show_hidden: bool = False
+) -> tuple[int, dict[str, Any]]:
+    home_resolved = safe_resolve_path(Path.home(), follow_symlinks=True)
+    home_str = str(home_resolved) if home_resolved is not None and home_resolved.is_dir() else "/"
+
+    cleaned = (raw_path or "").strip()
+    if not cleaned:
+        target = Path(home_str)
+    else:
+        if "\x00" in cleaned:
+            return 400, {"error": "Invalid directory path: contains null byte."}
+        if not (cleaned.startswith("/") or cleaned == "~" or cleaned.startswith("~/")):
+            return 400, {"error": "Directory path must be absolute (or start with '~/')."}
+        resolved = safe_resolve_path(cleaned, follow_symlinks=True)
+        if resolved is None:
+            return 400, {"error": f"Invalid directory path: '{cleaned}'."}
+        target = resolved
+
+    if is_protected_host_path(target):
+        return 403, {"error": "Access to mcp-term configuration or data directories is blocked."}
+    if not target.exists():
+        return 404, {"error": f"Directory does not exist: '{target}'."}
+    if not target.is_dir():
+        return 400, {"error": f"Path is not a directory: '{target}'."}
+
+    entries: list[dict[str, str]] = []
+    truncated = False
+    try:
+        with os.scandir(target) as it:
+            for entry in it:
+                name = entry.name
+                if not show_hidden and name.startswith("."):
+                    continue
+                try:
+                    if not entry.is_dir(follow_symlinks=True):
+                        continue
+                    entry_path = safe_resolve_path(entry.path, follow_symlinks=True)
+                    if entry_path is None or is_protected_host_path(entry_path):
+                        continue
+                except OSError:
+                    continue
+                entries.append({"name": name, "path": str(entry_path)})
+    except PermissionError:
+        return 403, {"error": f"Permission denied: '{target}'."}
+    except OSError as exc:
+        return 400, {"error": f"Cannot list directory '{target}': {exc}"}
+
+    entries.sort(key=lambda item: (item["name"].lower(), item["name"]))
+    if len(entries) > MAX_DIR_ENTRIES:
+        entries = entries[:MAX_DIR_ENTRIES]
+        truncated = True
+
+    parent = str(target.parent) if target.parent != target else None
+    if parent is not None and is_protected_host_path(Path(parent)):
+        parent = None
+
+    return 200, {
+        "path": str(target),
+        "parent": parent,
+        "home": home_str,
+        "entries": entries,
+        "truncated": truncated,
+        "show_hidden": show_hidden,
+    }
 
 
 def _parse_authority(host_or_origin: str) -> tuple[str, int | None]:
@@ -682,6 +751,21 @@ def create_ui_app(
         tunnel_cache["data"] = res["tunnel"]
         return JSONResponse({**res, "serve": await get_serve_status()})
 
+    async def api_list_dirs(request: Request) -> JSONResponse:
+        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if sec_fetch_site and sec_fetch_site not in {"same-origin", "none"}:
+            return _error_response(f"Forbidden Sec-Fetch-Site '{sec_fetch_site}'.", status_code=403)
+        raw_path = request.query_params.get("path")
+        show_hidden = request.query_params.get("show_hidden", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        status_code, payload = await asyncio.to_thread(
+            _list_subdirectories, raw_path, show_hidden=show_hidden
+        )
+        return JSONResponse(payload, status_code=status_code)
+
     async def api_workspaces(_request: Request) -> JSONResponse:
         connected, workspaces = await _fetch_workspaces_safe()
         return JSONResponse({"connected": connected, "workspaces": workspaces})
@@ -932,6 +1016,7 @@ def create_ui_app(
         Route("/api/tunnel/up", api_tunnel_up, methods=["POST"]),
         Route("/api/tunnel/down", api_tunnel_down, methods=["POST"]),
         Route("/api/kill", api_panic_kill, methods=["POST"]),
+        Route("/api/fs/dirs", api_list_dirs, methods=["GET"]),
         Route("/api/workspaces", api_workspaces, methods=["GET"]),
         Route("/api/workspaces", api_create_workspace, methods=["POST"]),
         Route("/api/workspaces/reset-all", api_workspaces_reset_all, methods=["POST"]),

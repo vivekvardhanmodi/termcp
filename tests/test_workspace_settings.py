@@ -485,3 +485,61 @@ def test_ui_index_no_cache_and_build_id(tmp_path: Path, monkeypatch: pytest.Monk
     body = r_ov.json()
     assert isinstance(body.get("ui_build_id"), str)
     assert body["ui_build_id"] != "none"
+
+
+def test_ui_list_dirs_behavior_and_security(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_dir = tmp_path / "cfg"
+    data_dir = tmp_path / "data"
+    cfg_dir.mkdir()
+    data_dir.mkdir()
+    monkeypatch.setenv("MCP_TERM_CONFIG_PATH", str(cfg_dir / "config.toml"))
+    monkeypatch.setenv("MCP_TERM_DATA_DIR", str(data_dir))
+
+    root = tmp_path / "browse"
+    root.mkdir()
+    (root / "Beta").mkdir()
+    (root / "alpha").mkdir()
+    (root / ".hidden_dir").mkdir()
+    (root / "plain_file.txt").write_text("hi", encoding="utf-8")
+    (root / "link_to_cfg").symlink_to(cfg_dir)
+
+    app = create_ui_app(static_dir=tmp_path / "static")
+    client = TestClient(app, base_url="http://127.0.0.1:8765")
+
+    # Default omitted path returns home listing
+    r_home = client.get("/api/fs/dirs")
+    assert r_home.status_code == 200
+    assert r_home.json()["home"] == r_home.json()["path"]
+
+    # Normal listing: dirs only, sorted case-insensitively, hidden & protected symlink excluded
+    r_list = client.get("/api/fs/dirs", params={"path": str(root)})
+    assert r_list.status_code == 200
+    data = r_list.json()
+    assert [e["name"] for e in data["entries"]] == ["alpha", "Beta"]
+    assert data["parent"] == str(tmp_path.resolve())
+    assert data["truncated"] is False
+
+    # Hidden toggle includes dotfiles
+    r_hidden = client.get("/api/fs/dirs", params={"path": str(root), "show_hidden": "1"})
+    assert r_hidden.status_code == 200
+    assert [e["name"] for e in r_hidden.json()["entries"]] == [".hidden_dir", "alpha", "Beta"]
+
+    # Direct access to protected host dirs (and symlinks to them) is blocked
+    assert client.get("/api/fs/dirs", params={"path": str(cfg_dir)}).status_code == 403
+    assert client.get("/api/fs/dirs", params={"path": str(data_dir)}).status_code == 403
+    assert client.get("/api/fs/dirs", params={"path": str(root / "link_to_cfg")}).status_code == 403
+
+    # Relative path, file path, nonexistent path, and cross-site fetch
+    assert client.get("/api/fs/dirs", params={"path": "relative/dir"}).status_code == 400
+    assert client.get("/api/fs/dirs", params={"path": str(root / "plain_file.txt")}).status_code == 400
+    assert client.get("/api/fs/dirs", params={"path": str(root / "missing")}).status_code == 404
+    assert (
+        client.get(
+            "/api/fs/dirs",
+            params={"path": str(root)},
+            headers={"Sec-Fetch-Site": "cross-site"},
+        ).status_code
+        == 403
+    )
