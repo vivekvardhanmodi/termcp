@@ -25,6 +25,7 @@ _ARCHIVE_NAME_STEM_MAX = 64
 _SAFE_STEM_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _REPEAT_SEP_RE = re.compile(r"[._-]{2,}")
 _TAR_BLOCK_SIZE = 512
+_TAR_STREAM_CHUNK_BYTES = 256 * 1024
 _TAR_EOF_BYTES = b"\x00" * 1024
 _TAR_NAME_MAX_BYTES = 100
 _ARCHIVE_BUNDLE_FILENAME = "images.tar"
@@ -136,7 +137,9 @@ def iter_tar_bytes(items: Sequence[MediaItem]) -> Iterator[bytes]:
         info.gname = ""
         info.mtime = 0
         yield info.tobuf(format=tarfile.USTAR_FORMAT)
-        yield item.data
+        view = memoryview(item.data)
+        for offset in range(0, len(view), _TAR_STREAM_CHUNK_BYTES):
+            yield bytes(view[offset : offset + _TAR_STREAM_CHUNK_BYTES])
         rem = (-len(item.data)) % _TAR_BLOCK_SIZE
         if rem:
             yield b"\x00" * rem

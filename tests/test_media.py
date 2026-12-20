@@ -241,6 +241,22 @@ async def test_read_image_single_batch_dedupe_and_tar_url(
         assert len(res_single.content) == 2
         assert base64.b64decode(res_single.content[1].data) == PNG_BYTES
 
+        res_inline_batch = await client.call_tool(
+            "read_image",
+            {
+                "workspace_id": ws_id,
+                "paths": ["a.png", "./a.png", "b.jpg", "sub/a.png"],
+            },
+        )
+        meta_inline = json.loads(res_inline_batch.content[0].text)
+        assert not res_inline_batch.is_error
+        assert len(res_inline_batch.content) == 4
+        assert meta_inline["results"][0]["content_index"] == 1
+        assert meta_inline["results"][1]["status"] == "duplicate"
+        assert meta_inline["results"][1]["content_index"] == 1
+        assert meta_inline["results"][2]["content_index"] == 2
+        assert meta_inline["results"][3]["content_index"] == 3
+
         res_batch = await client.call_tool(
             "read_image",
             {
@@ -260,13 +276,14 @@ async def test_read_image_single_batch_dedupe_and_tar_url(
             "blocked": 0,
             "total_bytes": len(PNG_BYTES) + len(JPEG_BYTES) + len(GIF_BYTES),
         }
-        assert len(res_batch.content) == 4
+        assert len(res_batch.content) == 1
+        assert meta_batch["results"][0]["content_index"] is None
         assert meta_batch["results"][1]["status"] == "duplicate"
         assert meta_batch["results"][1]["duplicate_of"] == 0
-        assert meta_batch["results"][1]["content_index"] == 1
+        assert meta_batch["results"][1]["content_index"] is None
         assert meta_batch["results"][1]["archive_name"] == "01-a.png"
-        assert meta_batch["results"][2]["content_index"] == 2
-        assert meta_batch["results"][3]["content_index"] == 3
+        assert meta_batch["results"][2]["content_index"] is None
+        assert meta_batch["results"][3]["content_index"] is None
         assert meta_batch["results"][3]["archive_name"] == "04-a.gif"
 
         assert meta_batch["ephemeral_kind"] == "tar"
@@ -403,6 +420,8 @@ async def test_read_image_all_fail_and_validation_and_ephemeral_errors(
         )
         meta_unavail = json.loads(res_unavail.content[0].text)
         assert not res_unavail.is_error
+        assert len(res_unavail.content) == 2
+        assert meta_unavail["results"][0]["content_index"] == 1
         assert "ephemeral_url" not in meta_unavail
         assert "public_base_url" in meta_unavail["ephemeral_error"]
 
@@ -422,6 +441,7 @@ async def test_read_image_all_fail_and_validation_and_ephemeral_errors(
         meta_tiny = json.loads(res_tiny.content[0].text)
         assert not res_tiny.is_error
         assert len(res_tiny.content) == 2
+        assert meta_tiny["results"][0]["content_index"] == 1
         assert "ephemeral_url" not in meta_tiny
         assert "exceeds store limit" in meta_tiny["ephemeral_error"]
 
@@ -859,3 +879,47 @@ def test_read_images_rejects_directory_and_fifo(tmp_path: Path) -> None:
     assert isinstance(fifo_err, ImageReadError)
     assert fifo_err.blocked is True
     assert "FIFO" in fifo_err.error
+
+
+def test_iter_tar_bytes_chunks_large_payloads() -> None:
+    from mcp_term.media import _TAR_STREAM_CHUNK_BYTES
+
+    big_payload = PNG_BYTES + b"\xab" * (600 * 1024)
+    items = [
+        MediaItem(filename="01-big.png", data=big_payload, mime_type="image/png"),
+        MediaItem(filename="02-small.jpg", data=JPEG_BYTES, mime_type="image/jpeg"),
+    ]
+    chunks = list(iter_tar_bytes(items))
+    assert max(len(chunk) for chunk in chunks) <= _TAR_STREAM_CHUNK_BYTES
+    raw = b"".join(chunks)
+    assert len(raw) == compute_tar_content_length(items)
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:
+        assert tf.getnames() == ["01-big.png", "02-small.jpg"]
+        assert tf.extractfile("01-big.png").read() == big_payload
+        assert tf.extractfile("02-small.jpg").read() == JPEG_BYTES
+
+
+@pytest.mark.asyncio
+async def test_read_image_subsecond_ttl_rounds_up_to_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MCP_TERM_AUDIT_PATH", str(tmp_path / "audit.jsonl"))
+    (tmp_path / "a.png").write_bytes(PNG_BYTES)
+    cm = _make_config(tmp_path, 'mode = "unrestricted"\n')
+    fast_store = EphemeralMediaStore(default_ttl_seconds=0.5)
+    mcp = create_mcp_server(
+        config_manager=cm,
+        public_base_url="https://example.ts.net",
+        media_store=fast_store,
+    )
+    async with Client(mcp) as client:
+        ws_res = await client.call_tool("create_workspace", {"path": str(tmp_path)})
+        ws_id = json.loads(ws_res.content[0].text)["workspace_id"]
+        res = await client.call_tool(
+            "read_image",
+            {"workspace_id": ws_id, "paths": ["a.png"], "ephemeral_url": True},
+        )
+        meta = json.loads(res.content[0].text)
+        assert not res.is_error
+        assert len(res.content) == 1
+        assert meta["ephemeral_ttl_seconds"] == 1

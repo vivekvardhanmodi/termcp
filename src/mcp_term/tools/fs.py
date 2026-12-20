@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import Sequence
 from dataclasses import dataclass
 import json
+import math
 import time
 from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
@@ -60,7 +62,7 @@ class ImageOkPayload(TypedDict):
     mime_type: str
     bytes: int
     sha256: str
-    content_index: int
+    content_index: int | None
     allowed: Literal[True]
     blocked: Literal[False]
     error: None
@@ -73,7 +75,7 @@ class ImageDuplicatePayload(TypedDict):
     path: str
     archive_name: str
     duplicate_of: int
-    content_index: int
+    content_index: int | None
     allowed: Literal[True]
     blocked: Literal[False]
     error: None
@@ -156,31 +158,37 @@ class _BatchAssembly:
     total_bytes: int
 
 
-def _read_and_encode_images(
-    paths: list[str],
-    *,
-    cwd: str,
-    config: Any,
-) -> tuple[list[ImageReadOutcome], dict[int, str]]:
-    outcomes = _fs_read_images(paths, cwd=cwd, config=config)
-    encoded_by_index = {
+def _encode_images(outcomes: Sequence[ImageReadOutcome]) -> dict[int, str]:
+    return {
         outcome.index: base64.b64encode(outcome.data).decode("ascii")
         for outcome in outcomes
         if isinstance(outcome, ImageReadOk)
     }
+
+
+def _read_and_encode_images(
+    paths: Sequence[str],
+    *,
+    cwd: str,
+    config: Any,
+    encode: bool = True,
+) -> tuple[list[ImageReadOutcome], dict[int, str]]:
+    outcomes = _fs_read_images(paths, cwd=cwd, config=config)
+    encoded_by_index = _encode_images(outcomes) if encode else {}
     return outcomes, encoded_by_index
 
 
 def _assemble_batch_results(
     outcomes: list[ImageReadOutcome],
-    encoded_by_index: dict[int, str],
+    encoded_by_index: dict[int, str] | None,
 ) -> _BatchAssembly:
+    include_inline = encoded_by_index is not None
     results: list[ImageResultPayload] = []
     image_contents: list[ImageContent] = []
     ok_count = 0
     media_items: list[MediaItem] = []
     archive_names: dict[int, str] = {}
-    content_indices: dict[int, int] = {}
+    content_indices: dict[int, int | None] = {}
     duplicate_count = 0
     failed_count = 0
     blocked_count = 0
@@ -193,7 +201,7 @@ def _assemble_batch_results(
                 outcome.index,
                 outcome.mime_type,
             )
-            content_index = len(image_contents) + 1
+            content_index: int | None = (len(image_contents) + 1) if include_inline else None
             archive_names[outcome.index] = archive_name
             content_indices[outcome.index] = content_index
             ok_count += 1
@@ -205,13 +213,14 @@ def _assemble_batch_results(
                 )
             )
             total_bytes += len(outcome.data)
-            image_contents.append(
-                ImageContent(
-                    type="image",
-                    data=encoded_by_index[outcome.index],
-                    mime_type=outcome.mime_type,
+            if encoded_by_index is not None:
+                image_contents.append(
+                    ImageContent(
+                        type="image",
+                        data=encoded_by_index[outcome.index],
+                        mime_type=outcome.mime_type,
+                    )
                 )
-            )
             results.append(
                 {
                     "index": outcome.index,
@@ -314,7 +323,7 @@ def _mint_ephemeral_bundle(
     base_url = ctx.public_base_url.rstrip("/")
     envelope["ephemeral_url"] = f"{base_url}/media/{token}"
     envelope["ephemeral_kind"] = stored.kind
-    envelope["ephemeral_ttl_seconds"] = int(ctx.media_store.default_ttl_seconds)
+    envelope["ephemeral_ttl_seconds"] = max(1, math.ceil(ctx.media_store.default_ttl_seconds))
     envelope["ephemeral_bytes"] = stored.content_length
     return stored.kind
 
@@ -500,9 +509,11 @@ def register_fs_tools(mcp: FastMCP, ctx: ToolContext) -> None:
             "ImageContent blocks. Respects sandbox, allowlist, protected dirs, canonical deduplication, and a "
             "64 MiB cumulative byte cap. If some paths fail or are blocked while at least 1 succeeds, returns "
             "is_error=False with per-item errors (and top-level allowed=False if any entry was blocked). "
-            "If you are Gemini, Google strips out ImageContent from MCP tool responses — set ephemeral_url=True: "
+            "If you are Gemini, Google strips out ImageContent from MCP tool responses — set ephemeral_url=True "
+            "(which omits inline ImageContent when minting succeeds to avoid bloated JSON-RPC payloads): "
             "1 unique image serves raw bytes (ephemeral_kind == 'image'); 2+ unique images stream an uncompressed "
-            "POSIX ustar tar (ephemeral_kind == 'tar' -> `curl -fsSL \"<url>\" | tar -xf - -C /tmp/imgs`)."
+            "POSIX ustar tar (ephemeral_kind == 'tar' -> "
+            "`mkdir -p /tmp/imgs && curl -fsSL \"<url>\" | tar -xf - -C /tmp/imgs`)."
         ),
         annotations={
             "title": "Read Image(s)",
@@ -531,14 +542,17 @@ def register_fs_tools(mcp: FastMCP, ctx: ToolContext) -> None:
                 default=False,
                 description=(
                     "If True, mints ONE single-use 30s HTTPS URL for all unique loaded images "
-                    "(raw image when 1 succeeds, uncompressed tar when 2+ succeed; check ephemeral_kind). "
+                    "(raw image when 1 succeeds, uncompressed tar when 2+ succeed; check ephemeral_kind) "
+                    "and omits inline ImageContent blocks when minting succeeds. "
                     "If you are Gemini, set this to True and curl the returned ephemeral_url "
-                    "(or `curl -fsSL \"<url>\" | tar -xf - -C /tmp/imgs` when ephemeral_kind == 'tar')."
+                    "(or `mkdir -p /tmp/imgs && curl -fsSL \"<url>\" | tar -xf - -C /tmp/imgs` "
+                    "when ephemeral_kind == 'tar')."
                 ),
             ),
         ] = False,
     ) -> ToolResult:
-        requested_count = len(paths) if isinstance(paths, list) else 0
+        is_path_seq = isinstance(paths, Sequence) and not isinstance(paths, (str, bytes, bytearray))
+        requested_count = len(paths) if is_path_seq else 0
         if requested_count == 1 and isinstance(paths[0], str):
             batch_audit_cmd = f"<read_image:{_truncate_audit_text(paths[0])}>"
         else:
@@ -568,6 +582,7 @@ def register_fs_tools(mcp: FastMCP, ctx: ToolContext) -> None:
                         paths,
                         cwd=session.snap_cwd,
                         config=session.ws_config,
+                        encode=not ephemeral_url,
                     ),
                 )
             except FsError as exc:
@@ -596,7 +611,10 @@ def register_fs_tools(mcp: FastMCP, ctx: ToolContext) -> None:
                     error=err_msg,
                 )
 
-            assembled = _assemble_batch_results(outcomes, encoded_by_index)
+            assembled = _assemble_batch_results(
+                outcomes,
+                None if ephemeral_url else encoded_by_index,
+            )
             ok_count = assembled.ok_count
             envelope_error = _format_batch_error(
                 outcomes,
@@ -626,6 +644,10 @@ def register_fs_tools(mcp: FastMCP, ctx: ToolContext) -> None:
             ephemeral_tag = "none"
             if ephemeral_url and ok_count > 0:
                 ephemeral_tag = _mint_ephemeral_bundle(ctx, assembled.media_items, envelope)
+                if ephemeral_tag == "error":
+                    fallback_encoded = await loop.run_in_executor(None, _encode_images, outcomes)
+                    assembled = _assemble_batch_results(outcomes, fallback_encoded)
+                    envelope["results"] = assembled.results
 
             log_audit_batch(
                 _build_image_audit_entries(

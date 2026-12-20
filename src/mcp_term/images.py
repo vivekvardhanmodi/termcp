@@ -252,7 +252,7 @@ def read_images(
     max_total_bytes: int = MAX_READ_IMAGE_BATCH_BYTES,
 ) -> list[ImageReadOutcome]:
     """Reads 1..N raster images with per-item policy checks, canonical dedupe, and byte budget."""
-    if isinstance(paths, (str, bytes)) or not isinstance(paths, Sequence) or not paths:
+    if isinstance(paths, (str, bytes, bytearray)) or not isinstance(paths, Sequence) or not paths:
         raise FsError("paths must be a non-empty list of image paths.")
     if len(paths) > max_items:
         raise FsError(

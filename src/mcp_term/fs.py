@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import secrets
 import stat
+import sys
 import tempfile
 from typing import Any, Sequence
 
@@ -769,7 +770,10 @@ def open_validated_target_fd(
             raise FsError(f"File not found: '{display_path}'.") from exc
         try:
             yield fd
-        finally:
+        except BaseException:
+            if not cm.__exit__(*sys.exc_info()):
+                raise
+        else:
             cm.__exit__(None, None, None)
         return
 
