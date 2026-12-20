@@ -10,8 +10,9 @@ from pathlib import Path
 import time
 from typing import Any
 
+from mcp_term.approvals import ApprovalDecision, ApprovalManager
 from mcp_term.audit import log_audit
-from mcp_term.config import ConfigManager, get_data_dir
+from mcp_term.config import ConfigManager, get_data_dir, load_config, save_config
 from mcp_term.workspace import CrossWorkspaceError, WorkspaceManager, WorkspaceNotFoundError
 
 logger = logging.getLogger("mcp_term.control_ipc")
@@ -35,6 +36,7 @@ class ControlSocketServer:
         *,
         workspace_manager: WorkspaceManager,
         config_manager: ConfigManager,
+        approval_manager: ApprovalManager | None = None,
         socket_path: Path | None = None,
         host: str = "127.0.0.1",
         port: int = 8000,
@@ -42,12 +44,14 @@ class ControlSocketServer:
     ) -> None:
         self.wm = workspace_manager
         self.cm = config_manager
+        self.approval_manager = approval_manager
         self.socket_path = socket_path or get_control_socket_path()
         self.host = host
         self.port = port
         self.auth_enabled = auth_enabled
         self.started_at = time.time()
         self._server: asyncio.AbstractServer | None = None
+        self._config_lock = asyncio.Lock()
 
     async def start(self) -> None:
         """Binds the Unix domain socket with 0600 permissions."""
@@ -135,6 +139,8 @@ class ControlSocketServer:
             }
 
         if action == "overview":
+            if req.get("ui_client") and self.approval_manager is not None:
+                self.approval_manager.mark_ui_active()
             cfg, _ = self.cm.get_config()
             workspaces = await self.wm.list_workspaces(cfg)
             return {
@@ -150,6 +156,89 @@ class ControlSocketServer:
                         "workspace_count": len(workspaces),
                     },
                     "workspaces": workspaces,
+                    "pending_approvals": (
+                        self.approval_manager.list_pending()
+                        if self.approval_manager is not None
+                        else []
+                    ),
+                },
+            }
+
+        if action == "list_approvals":
+            if req.get("ui_client") and self.approval_manager is not None:
+                self.approval_manager.mark_ui_active()
+            return {
+                "ok": True,
+                "data": {
+                    "pending_approvals": (
+                        self.approval_manager.list_pending()
+                        if self.approval_manager is not None
+                        else []
+                    )
+                },
+            }
+
+        if action == "resolve_approval":
+            if self.approval_manager is None:
+                return {"ok": False, "error": "Approval manager is not enabled."}
+            approval_id = str(req.get("approval_id") or "").strip()
+            raw_decision = str(req.get("decision") or "").strip().lower()
+            if raw_decision not in ("deny", "allow_once", "always_allow"):
+                return {
+                    "ok": False,
+                    "error": "Decision must be 'deny', 'allow_once', or 'always_allow'.",
+                }
+            decision: ApprovalDecision = raw_decision  # type: ignore[assignment]
+            added_commands: list[str] = []
+            async with self._config_lock:
+                try:
+                    claimed = self.approval_manager.claim(approval_id, decision)
+                except ValueError as exc:
+                    return {"ok": False, "error": str(exc)}
+                if claimed is None:
+                    return {
+                        "ok": False,
+                        "error": f"Approval request '{approval_id}' not found or already resolved.",
+                    }
+                try:
+                    if decision == "always_allow":
+                        cfg = load_config(self.cm.config_path)
+                        existing = set(cfg.allowlist.commands)
+                        for cmd in claimed.missing_commands:
+                            if cmd not in existing:
+                                cfg.allowlist.commands.append(cmd)
+                                existing.add(cmd)
+                                added_commands.append(cmd)
+                        if added_commands:
+                            save_config(cfg, self.cm.config_path)
+                            self.cm.get_config(force_reload=True)
+                except Exception:
+                    self.approval_manager.complete(claimed, "deny")
+                    raise
+                self.approval_manager.complete(claimed, decision)
+                resolved = claimed
+            log_audit(
+                command=f"<control:approval:{decision}> {resolved.command}",
+                mode="allowlist",
+                allowed=decision != "deny",
+                session_id="",
+                workspace_id=resolved.workspace_id,
+                output=(
+                    f"added_commands={','.join(added_commands)}"
+                    if added_commands
+                    else decision
+                ),
+                exit_code=0,
+                cwd=resolved.cwd,
+                user="control-plane",
+                tool="control_plane",
+            )
+            return {
+                "ok": True,
+                "data": {
+                    "approval_id": approval_id,
+                    "decision": decision,
+                    "added_commands": added_commands,
                 },
             }
 

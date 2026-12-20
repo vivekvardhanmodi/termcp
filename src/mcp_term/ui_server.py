@@ -22,6 +22,7 @@ from mcp_term.audit import get_audit_path, read_audit_records, summarize_audit_r
 from mcp_term.config import (
     Config,
     get_config_path,
+    get_tool_metadata,
     load_config,
     match_mode_rule,
     safe_resolve_path,
@@ -375,17 +376,28 @@ def create_ui_app(
         # Recompute outside the file cache miss so rolling 1h/1m command rates stay current as time passes.
         return summarize_audit_records(records), recent
 
-    async def _get_serve_and_workspaces() -> tuple[dict[str, Any], bool, list[dict[str, Any]]]:
+    async def _get_serve_and_workspaces(
+        *, ui_client: bool = False
+    ) -> tuple[dict[str, Any], bool, list[dict[str, Any]], list[dict[str, Any]]]:
         serve_status = await get_serve_status()
         if serve_status.get("control_socket_connected"):
             try:
-                resp = await send_control_request("overview", timeout=1.5)
+                resp = await send_control_request(
+                    "overview",
+                    {"ui_client": True} if ui_client else None,
+                    timeout=1.5,
+                )
                 if resp.get("ok"):
                     data = resp.get("data", {})
-                    return serve_status, True, list(data.get("workspaces", []))
+                    return (
+                        serve_status,
+                        True,
+                        list(data.get("workspaces", [])),
+                        list(data.get("pending_approvals", [])),
+                    )
             except Exception:
                 pass
-        return serve_status, False, []
+        return serve_status, False, [], []
 
     def _read_local_overview_files() -> tuple[Config, dict[str, Any], dict[str, Any], list[dict[str, Any]], list[str]]:
         cfg = load_config()
@@ -394,13 +406,15 @@ def create_ui_app(
         logs = read_serve_logs(tail=120)
         return cfg, secrets, summary, recent, logs
 
-    async def _build_overview(*, force_tunnel: bool = False) -> dict[str, Any]:
+    async def _build_overview(
+        *, force_tunnel: bool = False, ui_client: bool = False
+    ) -> dict[str, Any]:
         (
-            (serve_status, ipc_connected, workspaces),
+            (serve_status, ipc_connected, workspaces, pending_approvals),
             tunnel_status,
             (cfg, secrets, summary, recent, logs),
         ) = await asyncio.gather(
-            _get_serve_and_workspaces(),
+            _get_serve_and_workspaces(ui_client=ui_client),
             _get_tunnel_cached(force=force_tunnel),
             asyncio.to_thread(_read_local_overview_files),
         )
@@ -412,8 +426,10 @@ def create_ui_app(
             "config_path": str(get_config_path()),
             "config_warnings": _config_warnings(cfg),
             "escape_binaries": sorted(SHELL_ESCAPE_BINARIES),
+            "tool_metadata": get_tool_metadata(),
             "ipc_connected": ipc_connected,
             "workspaces": workspaces,
+            "pending_approvals": pending_approvals,
             "audit_summary": summary,
             "recent_audit": recent,
             "serve_logs": logs,
@@ -422,7 +438,9 @@ def create_ui_app(
     async def api_overview(request: Request) -> JSONResponse:
         force_tunnel = request.query_params.get("refresh_tunnel") == "1"
         try:
-            return JSONResponse(await _build_overview(force_tunnel=force_tunnel))
+            return JSONResponse(
+                await _build_overview(force_tunnel=force_tunnel, ui_client=True)
+            )
         except Exception as exc:
             return JSONResponse({"error": f"Failed to load overview: {exc}"}, status_code=400)
 
@@ -437,6 +455,7 @@ def create_ui_app(
                 "config_path": str(get_config_path()),
                 "warnings": _config_warnings(cfg),
                 "escape_binaries": sorted(SHELL_ESCAPE_BINARIES),
+                "tool_metadata": get_tool_metadata(),
             }
         )
 
@@ -697,6 +716,23 @@ def create_ui_app(
     async def api_workspaces_reset_all(_request: Request) -> JSONResponse:
         return await _control_ipc_response("reset_all_workspaces")
 
+    async def api_resolve_approval(request: Request) -> JSONResponse:
+        approval_id = request.path_params["approval_id"]
+        try:
+            body = await _read_json_body(request)
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        decision = str(body.get("decision") or "").strip().lower()
+        if decision not in ("deny", "allow_once", "always_allow"):
+            return JSONResponse(
+                {"error": "Decision must be 'deny', 'allow_once', or 'always_allow'."},
+                status_code=400,
+            )
+        return await _control_ipc_response(
+            "resolve_approval",
+            {"approval_id": approval_id, "decision": decision},
+        )
+
     async def api_audit(request: Request) -> JSONResponse:
         qp = request.query_params
         try:
@@ -736,7 +772,7 @@ def create_ui_app(
                 if await request.is_disconnected():
                     break
                 try:
-                    snapshot = await _build_overview()
+                    snapshot = await _build_overview(ui_client=True)
                 except Exception as exc:
                     err_payload = json.dumps({"error": str(exc)}, ensure_ascii=False)
                     yield f"event: error\ndata: {err_payload}\n\n"
@@ -759,6 +795,10 @@ def create_ui_app(
                         }
                         for ws in snapshot.get("workspaces", [])
                     ],
+                    "pending_approvals": [
+                        {**apr, "remaining_seconds": None}
+                        for apr in snapshot.get("pending_approvals", [])
+                    ],
                 }
                 sig = json.dumps(sig_obj, ensure_ascii=False, sort_keys=True)
                 if sig != last_sig:
@@ -767,7 +807,30 @@ def create_ui_app(
                     yield f"event: snapshot\ndata: {encoded}\n\n"
                 else:
                     yield ": keepalive\n\n"
-                await asyncio.sleep(1.5)
+
+                if snapshot.get("ipc_connected"):
+                    last_approval_ids = [
+                        apr.get("approval_id") for apr in snapshot.get("pending_approvals", [])
+                    ]
+                    for _ in range(3):
+                        await asyncio.sleep(0.5)
+                        if await request.is_disconnected():
+                            break
+                        try:
+                            apr_resp = await send_control_request(
+                                "list_approvals", {"ui_client": True}, timeout=1.0
+                            )
+                            if apr_resp.get("ok"):
+                                cur_ids = [
+                                    apr.get("approval_id")
+                                    for apr in apr_resp.get("data", {}).get("pending_approvals", [])
+                                ]
+                                if cur_ids != last_approval_ids:
+                                    break
+                        except Exception:
+                            break
+                else:
+                    await asyncio.sleep(1.5)
 
         return StreamingResponse(
             _stream(),
@@ -824,6 +887,11 @@ def create_ui_app(
         Route(
             "/api/workspaces/{workspace_id}/sessions/{session_id}/kill",
             api_session_kill,
+            methods=["POST"],
+        ),
+        Route(
+            "/api/approvals/{approval_id}/resolve",
+            api_resolve_approval,
             methods=["POST"],
         ),
         Route("/api/audit", api_audit, methods=["GET"]),

@@ -10,7 +10,10 @@ from typing import Awaitable, Callable, Sequence
 
 from fastmcp import FastMCP
 from fastmcp.server.auth import AuthProvider
+from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
+from mcp.types import ToolAnnotations
 
+from mcp_term.approvals import ApprovalManager
 from mcp_term.auth import AllowlistedGoogleProvider, parse_allowed_emails, setup_log_hygiene
 from mcp_term.config import ConfigManager, load_secrets
 from mcp_term.context import ContextHarness
@@ -34,6 +37,38 @@ Operating Contract:
 """.strip()
 
 
+class ToolAnnotationMiddleware(Middleware):
+    """Dynamically applies config.tools.read_only_overrides to tools/list responses."""
+
+    def __init__(self, cm: ConfigManager) -> None:
+        self._cm = cm
+
+    async def on_list_tools(
+        self,
+        context: MiddlewareContext,
+        call_next: CallNext,
+    ):
+        tools = await call_next(context)
+        config, _ = self._cm.get_config()
+        overrides = config.tools.read_only_overrides
+        if not overrides:
+            return tools
+        updated = []
+        for tool in tools:
+            if tool.name in overrides:
+                ro = bool(overrides[tool.name])
+                ann = tool.annotations
+                new_ann = (
+                    ann.model_copy(update={"read_only_hint": ro})
+                    if ann is not None
+                    else ToolAnnotations(read_only_hint=ro)
+                )
+                updated.append(tool.model_copy(update={"annotations": new_ann}))
+            else:
+                updated.append(tool)
+        return updated
+
+
 def create_mcp_server(
     auth_provider: AuthProvider | None = None,
     config_manager: ConfigManager | None = None,
@@ -42,6 +77,7 @@ def create_mcp_server(
     workspace_manager: WorkspaceManager | None = None,
     public_base_url: str | None = None,
     media_store: EphemeralMediaStore | None = None,
+    approval_manager: ApprovalManager | None = None,
 ) -> FastMCP:
     """Factory function creating the FastMCP server instance and registering the MCP tools."""
     cm = config_manager or ConfigManager()
@@ -51,12 +87,14 @@ def create_mcp_server(
     )
     normalized_base_url = public_base_url.strip().rstrip("/") if public_base_url else None
     store = media_store or (EphemeralMediaStore() if normalized_base_url else None)
+    am = approval_manager or ApprovalManager()
 
     @asynccontextmanager
     async def _lifespan(_server: FastMCP):
         try:
             yield
         finally:
+            am.cancel_all()
             if store is not None:
                 store.clear()
             wm.close_all()
@@ -67,6 +105,7 @@ def create_mcp_server(
         auth=auth_provider,
         lifespan=_lifespan,
     )
+    mcp.add_middleware(ToolAnnotationMiddleware(cm))
 
     ctx = ToolContext(
         cm=cm,
@@ -75,9 +114,11 @@ def create_mcp_server(
         auth_required=auth_provider is not None,
         media_store=store,
         public_base_url=normalized_base_url,
+        approval_manager=am,
     )
     register_all_tools(mcp, ctx)
     setattr(mcp, "_mcp_term_media_store", store)
+    setattr(mcp, "_mcp_term_approval_manager", am)
     return mcp
 
 
@@ -201,18 +242,21 @@ def run_server(host: str = "127.0.0.1", port: int = 8000) -> None:
         )
 
     wm = WorkspaceManager(config_manager=cm)
+    am = ApprovalManager()
     mcp = create_mcp_server(
         auth_provider=auth_provider,
         config_manager=cm,
         allowed_email=allowed_emails,
         workspace_manager=wm,
         public_base_url=base_url or None,
+        approval_manager=am,
     )
     app = create_http_app(mcp, path="/mcp")
 
     control_server = ControlSocketServer(
         workspace_manager=wm,
         config_manager=cm,
+        approval_manager=am,
         host=host,
         port=port,
         auth_enabled=auth_provider is not None,
@@ -253,6 +297,7 @@ def run_server(host: str = "127.0.0.1", port: int = 8000) -> None:
         try:
             await server.serve()
         finally:
+            am.cancel_all()
             await control_server.stop()
             clear_serve_pid_file()
             if auth_provider is not None:

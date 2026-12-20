@@ -1,7 +1,7 @@
 import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 import { AlertTriangle, ChevronRight, Plus, Save, SearchCheck, Trash2, X } from "lucide-react";
 import { api } from "../api";
-import type { McpTermConfig, OverviewSnapshot, SecurityMode } from "../types";
+import type { McpTermConfig, OverviewSnapshot, SecurityMode, ToolMetadata } from "../types";
 import { formatDuration } from "../utils/duration";
 import { formatBytes, resolveDraftModeRule } from "../utils/policy";
 
@@ -20,6 +20,18 @@ const MODE_DESCRIPTIONS: Record<SecurityMode, string> = {
   unrestricted:
     "Direct host bash execution (with optional sudo block). Use only for trusted repositories.",
 };
+
+const FALLBACK_TOOL_METADATA: ToolMetadata[] = [
+  { name: "create_workspace", default_read_only: false, category: "workspace" },
+  { name: "exec_command", default_read_only: false, category: "shell" },
+  { name: "write_stdin", default_read_only: false, category: "shell" },
+  { name: "kill_session", default_read_only: false, category: "shell" },
+  { name: "write_file", default_read_only: false, category: "filesystem" },
+  { name: "apply_patch", default_read_only: false, category: "filesystem" },
+  { name: "read_file", default_read_only: true, category: "filesystem" },
+  { name: "read_image", default_read_only: true, category: "filesystem" },
+  { name: "load_skill", default_read_only: true, category: "context" },
+];
 
 function LimitNumberInput({
   id,
@@ -123,6 +135,7 @@ export function PolicyView({
   const [openSections, setOpenSections] = useState(() => ({
     allowlist: snapshot.config.mode === "allowlist",
     sandbox: snapshot.config.mode !== "allowlist",
+    tools: false,
     limits: false,
     emails: false,
   }));
@@ -171,6 +184,18 @@ export function PolicyView({
   const escapeSet = new Set(snapshot.escape_binaries);
   const riskyAllowed = draft.allowlist.commands.filter((c) => escapeSet.has(c));
 
+  const toolMetadata =
+    snapshot.tool_metadata && snapshot.tool_metadata.length > 0
+      ? snapshot.tool_metadata
+      : FALLBACK_TOOL_METADATA;
+  const toolOverrides = draft.tools?.read_only_overrides ?? {};
+  const effectiveReadOnly = (tool: ToolMetadata): boolean =>
+    Object.prototype.hasOwnProperty.call(toolOverrides, tool.name)
+      ? Boolean(toolOverrides[tool.name])
+      : tool.default_read_only;
+  const readOnlyCount = toolMetadata.filter(effectiveReadOnly).length;
+  const overrideCount = Object.keys(toolOverrides).length;
+
   const timeoutOrderInvalid =
     draft.shell.default_timeout_seconds > draft.shell.max_timeout_seconds;
   const defaultTimeoutError =
@@ -187,12 +212,18 @@ export function PolicyView({
     draft.workspace.max_workspaces < 1 ? "Must be at least 1." : null;
   const idleTtlError =
     draft.workspace.idle_ttl_seconds < 0 ? "Must be 0s or greater." : null;
+  const approvalTimeoutError =
+    draft.allowlist.approval_timeout_seconds < 5 ||
+    draft.allowlist.approval_timeout_seconds > 300
+      ? "Must be between 5s and 300s."
+      : null;
   const hasLimitErrors = Boolean(
     defaultTimeoutError ||
       maxTimeoutError ||
       maxOutputBytesError ||
       maxWorkspacesError ||
-      idleTtlError,
+      idleTtlError ||
+      approvalTimeoutError,
   );
 
   function updateDraft(updater: (prev: McpTermConfig) => McpTermConfig) {
@@ -204,13 +235,18 @@ export function PolicyView({
     e.preventDefault();
     if (!dirty) return;
     if (hasLimitErrors) {
-      setOpenSections((prev) => ({ ...prev, limits: true }));
+      setOpenSections((prev) => ({
+        ...prev,
+        allowlist: approvalTimeoutError ? true : prev.allowlist,
+        limits: approvalTimeoutError ? prev.limits : true,
+      }));
       onNotify(
         defaultTimeoutError ||
           maxTimeoutError ||
           maxOutputBytesError ||
           maxWorkspacesError ||
           idleTtlError ||
+          approvalTimeoutError ||
           "Fix validation errors before saving.",
         true,
       );
@@ -295,6 +331,39 @@ export function PolicyView({
       return c;
     });
     setNewEmail("");
+  }
+
+  function setToolReadOnly(tool: ToolMetadata, checked: boolean) {
+    updateDraft((c) => {
+      const next = { ...(c.tools?.read_only_overrides ?? {}) };
+      if (checked === tool.default_read_only) {
+        delete next[tool.name];
+      } else {
+        next[tool.name] = checked;
+      }
+      c.tools = { read_only_overrides: next };
+      return c;
+    });
+  }
+
+  function setAllToolsReadOnly(checked: boolean) {
+    updateDraft((c) => {
+      const next: Record<string, boolean> = {};
+      for (const tool of toolMetadata) {
+        if (checked !== tool.default_read_only) {
+          next[tool.name] = checked;
+        }
+      }
+      c.tools = { read_only_overrides: next };
+      return c;
+    });
+  }
+
+  function resetToolReadOnlyDefaults() {
+    updateDraft((c) => {
+      c.tools = { read_only_overrides: {} };
+      return c;
+    });
   }
 
   async function runPathTest() {
@@ -765,6 +834,57 @@ export function PolicyView({
               <span>Block <code>sudo</code></span>
             </label>
           </div>
+
+          <div
+            className="pt-3 border-t flex flex-wrap items-center justify-between gap-4 text-sm"
+            style={{ borderColor: "var(--border)" }}
+          >
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={draft.allowlist.prompt_on_deny}
+                onChange={(e) =>
+                  updateDraft((c) => {
+                    c.allowlist.prompt_on_deny = e.target.checked;
+                    return c;
+                  })
+                }
+              />
+              <span>Prompt in UI when a command is outside the allowlist</span>
+            </label>
+
+            {draft.allowlist.prompt_on_deny && (
+              <div className="flex items-center gap-2 text-xs">
+                <label
+                  htmlFor="allowlist-approval-to"
+                  className="font-medium shrink-0"
+                  style={{ color: "var(--muted)" }}
+                >
+                  Approval Timeout (s)
+                </label>
+                <div className="w-24">
+                  <LimitNumberInput
+                    id="allowlist-approval-to"
+                    min={5}
+                    invalid={Boolean(approvalTimeoutError)}
+                    describedBy={approvalTimeoutError ? "allowlist-approval-to-err" : undefined}
+                    value={draft.allowlist.approval_timeout_seconds}
+                    onCommit={(v) =>
+                      updateDraft((c) => {
+                        c.allowlist.approval_timeout_seconds = Math.round(v);
+                        return c;
+                      })
+                    }
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+          {approvalTimeoutError && (
+            <p id="allowlist-approval-to-err" className="text-danger text-xs">
+              {approvalTimeoutError}
+            </p>
+          )}
         </div>
       </details>
 
@@ -853,6 +973,97 @@ export function PolicyView({
               />
               <span>Block <code>sudo</code> in Unrestricted</span>
             </label>
+          </div>
+        </div>
+      </details>
+
+      {/* MCP Tool Read-Only Hints */}
+      <details
+        className="card p-5 group scroll-mt-24"
+        open={openSections.tools}
+        onToggle={(e) => {
+          const next = e.currentTarget.open;
+          setOpenSections((prev) => (prev.tools === next ? prev : { ...prev, tools: next }));
+        }}
+      >
+        <summary className="flex flex-wrap items-center justify-between gap-2 cursor-pointer select-none list-none [&::-webkit-details-marker]:hidden">
+          <span className="inline-flex items-center gap-2 font-semibold text-base tracking-tight">
+            <ChevronRight
+              className="w-4 h-4 shrink-0 transition-transform group-open:rotate-90"
+              style={{ color: "var(--muted)" }}
+              aria-hidden="true"
+            />
+            <span>MCP Tool Read-Only Hints</span>
+          </span>
+          <span className="text-xs tabular-nums" style={{ color: "var(--muted)" }}>
+            {readOnlyCount} / {toolMetadata.length} read-only
+            {overrideCount > 0 ? ` · ${overrideCount} custom` : ""}
+          </span>
+        </summary>
+
+        <div className="space-y-4 pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="text-xs max-w-2xl" style={{ color: "var(--muted)" }}>
+              Controls each tool&apos;s <code>readOnlyHint</code> annotation in{" "}
+              <code>tools/list</code> (used by clients like Gemini to expose tools to subagents).
+              Hot-reloaded on the server; refresh or reconnect your MCP client if it caches tool
+              manifests.
+            </p>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                className="btn-secondary min-h-8 px-2.5 py-1 text-xs"
+                onClick={() => setAllToolsReadOnly(true)}
+              >
+                Select All
+              </button>
+              <button
+                type="button"
+                className="btn-secondary min-h-8 px-2.5 py-1 text-xs"
+                onClick={resetToolReadOnlyDefaults}
+              >
+                Defaults
+              </button>
+              <button
+                type="button"
+                className="btn-secondary min-h-8 px-2.5 py-1 text-xs"
+                onClick={() => setAllToolsReadOnly(false)}
+              >
+                Clear All
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            {toolMetadata.map((tool) => {
+              const checked = effectiveReadOnly(tool);
+              const isOverridden = checked !== tool.default_read_only;
+              return (
+                <label
+                  key={tool.name}
+                  className="p-3 rounded-lg border flex items-start gap-2.5 cursor-pointer transition-colors"
+                  style={{
+                    backgroundColor: "var(--surface-2)",
+                    borderColor: isOverridden ? "var(--accent)" : "var(--border)",
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={(e) => setToolReadOnly(tool, e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <div className="min-w-0">
+                    <div className="mono text-sm font-medium leading-tight break-all">
+                      {tool.name}
+                    </div>
+                    <div className="text-xs mt-0.5" style={{ color: "var(--muted)" }}>
+                      {tool.category} · default {tool.default_read_only ? "read-only" : "read-write"}
+                    </div>
+                  </div>
+                </label>
+              );
+            })}
           </div>
         </div>
       </details>

@@ -11,7 +11,7 @@ from fastmcp import FastMCP
 from pydantic import Field
 
 from mcp_term.audit import log_audit
-from mcp_term.policy import check_sudo_blocked, validate_mode1_command
+from mcp_term.policy import check_sudo_blocked, inspect_mode1_command, validate_mode1_command
 from mcp_term.shell import ModeChangedError, ModeSwitchError
 from mcp_term.tools.common import ToolContext, shell_error_response
 from mcp_term.workspace import (
@@ -115,6 +115,7 @@ def register_shell_tools(mcp: FastMCP, ctx: ToolContext) -> None:
                 sm = ws.shell_manager
                 ch = ws.context_harness
 
+                approved_for_call = False
                 for _attempt in range(3):
                     config, _ = ctx.cm.get_config()
                     ws_config = ws.effective_config(config)
@@ -265,22 +266,60 @@ def register_shell_tools(mcp: FastMCP, ctx: ToolContext) -> None:
                                 wd_path = Path(base_cwd) / wd_path
                             validation_cwd = str(wd_path.resolve())
 
-                        allowed, error_reason = validate_mode1_command(
+                        inspection = inspect_mode1_command(
                             command, ws_config, cwd=validation_cwd
                         )
-                        if not allowed:
-                            return shell_error_response(
-                                start_time=start_time,
-                                command=command,
-                                mode=ws_mode,
-                                allowed=False,
-                                workspace_id=ws.workspace_id,
-                                session_id=sm.session_id,
-                                cwd=sm.cwd,
-                                error=error_reason,
-                                user=user_email,
-                                tool="exec_command",
+                        if not inspection.allowed and (not approved_for_call or not inspection.promptable):
+                            can_prompt = (
+                                inspection.promptable
+                                and ws_config.allowlist.prompt_on_deny
+                                and ctx.approval_manager is not None
+                                and ctx.approval_manager.is_ui_active()
                             )
+                            if can_prompt and ctx.approval_manager is not None:
+                                timeout_s = ws_config.allowlist.approval_timeout_seconds
+                                decision, timed_out = await ctx.approval_manager.request_approval(
+                                    workspace_id=ws.workspace_id,
+                                    cwd=validation_cwd,
+                                    command=command,
+                                    reason=inspection.error or "Blocked by allowlist policy",
+                                    missing_commands=inspection.missing_commands,
+                                    timeout_seconds=timeout_s,
+                                    user=user_email,
+                                )
+                                if decision in ("allow_once", "always_allow"):
+                                    approved_for_call = True
+                                else:
+                                    deny_err = (
+                                        f"Allowlist approval timed out after {timeout_s}s: {inspection.error}"
+                                        if timed_out
+                                        else f"Denied by user in Control Plane UI: {inspection.error}"
+                                    )
+                                    return shell_error_response(
+                                        start_time=start_time,
+                                        command=command,
+                                        mode=ws_mode,
+                                        allowed=False,
+                                        workspace_id=ws.workspace_id,
+                                        session_id=sm.session_id,
+                                        cwd=sm.cwd,
+                                        error=deny_err,
+                                        user=user_email,
+                                        tool="exec_command",
+                                    )
+                            else:
+                                return shell_error_response(
+                                    start_time=start_time,
+                                    command=command,
+                                    mode=ws_mode,
+                                    allowed=False,
+                                    workspace_id=ws.workspace_id,
+                                    session_id=sm.session_id,
+                                    cwd=sm.cwd,
+                                    error=inspection.error,
+                                    user=user_email,
+                                    tool="exec_command",
+                                )
 
                     # AST-based block_sudo check for sandbox and unrestricted modes
                     block_sudo = (
@@ -317,6 +356,7 @@ def register_shell_tools(mcp: FastMCP, ctx: ToolContext) -> None:
                         )
                         break
                     except ModeChangedError:
+                        approved_for_call = False
                         continue
                     except RuntimeError as exc:
                         return shell_error_response(

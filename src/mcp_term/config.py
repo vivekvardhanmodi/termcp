@@ -43,6 +43,36 @@ def get_data_dir() -> Path:
 ModeName = Literal["allowlist", "sandbox", "unrestricted"]
 
 
+MCP_TOOL_DEFINITIONS: tuple[dict[str, object], ...] = (
+    {"name": "create_workspace", "default_read_only": False, "category": "workspace"},
+    {"name": "exec_command", "default_read_only": False, "category": "shell"},
+    {"name": "write_stdin", "default_read_only": False, "category": "shell"},
+    {"name": "kill_session", "default_read_only": False, "category": "shell"},
+    {"name": "write_file", "default_read_only": False, "category": "filesystem"},
+    {"name": "apply_patch", "default_read_only": False, "category": "filesystem"},
+    {"name": "read_file", "default_read_only": True, "category": "filesystem"},
+    {"name": "read_image", "default_read_only": True, "category": "filesystem"},
+    {"name": "load_skill", "default_read_only": True, "category": "context"},
+)
+
+MCP_TOOL_NAMES: tuple[str, ...] = tuple(str(d["name"]) for d in MCP_TOOL_DEFINITIONS)
+DEFAULT_READ_ONLY_TOOLS: frozenset[str] = frozenset(
+    str(d["name"]) for d in MCP_TOOL_DEFINITIONS if d["default_read_only"]
+)
+
+
+def get_tool_metadata() -> list[dict[str, object]]:
+    """Returns canonical metadata for all MCP tools exposed by mcp-term."""
+    return [dict(item) for item in MCP_TOOL_DEFINITIONS]
+
+
+def effective_tool_read_only(tool_name: str, overrides: dict[str, bool]) -> bool:
+    """Returns the effective readOnlyHint for a tool given config overrides."""
+    if tool_name in overrides:
+        return bool(overrides[tool_name])
+    return tool_name in DEFAULT_READ_ONLY_TOOLS
+
+
 class ModeRule(BaseModel):
     path: str
     mode: ModeName
@@ -78,6 +108,8 @@ class AllowlistConfig(BaseModel):
     allow_redirects: bool = False
     allowed_roots: list[str] = Field(default_factory=list)
     block_sudo: bool = True
+    prompt_on_deny: bool = True
+    approval_timeout_seconds: int = Field(default=60, ge=5, le=300)
 
 
 class SandboxConfig(BaseModel):
@@ -109,6 +141,22 @@ class WorkspaceConfig(BaseModel):
     idle_ttl_seconds: float = Field(default=3600.0, ge=0.0, allow_inf_nan=False)
 
 
+class ToolsConfig(BaseModel):
+    read_only_overrides: dict[str, bool] = Field(default_factory=dict)
+
+    @field_validator("read_only_overrides")
+    @classmethod
+    def _validate_overrides(cls, value: dict[str, bool]) -> dict[str, bool]:
+        valid = set(MCP_TOOL_NAMES)
+        cleaned: dict[str, bool] = {}
+        for key, flag in value.items():
+            name = str(key).strip()
+            if name not in valid:
+                raise ValueError(f"Unknown MCP tool name '{name}' in tools.read_only_overrides.")
+            cleaned[name] = bool(flag)
+        return cleaned
+
+
 class Config(BaseModel):
     mode: ModeName = "allowlist"
     mode_rules: list[ModeRule] = Field(default_factory=list)
@@ -118,6 +166,7 @@ class Config(BaseModel):
     unrestricted: UnrestrictedConfig = Field(default_factory=UnrestrictedConfig)
     shell: ShellConfig = Field(default_factory=ShellConfig)
     workspace: WorkspaceConfig = Field(default_factory=WorkspaceConfig)
+    tools: ToolsConfig = Field(default_factory=ToolsConfig)
 
 
 class ModeRuleMatch(NamedTuple):

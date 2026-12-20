@@ -8,6 +8,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "./api";
+import { ApprovalDialog } from "./components/ApprovalDialog";
 import { AuditView } from "./components/AuditView";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { OverviewView } from "./components/OverviewView";
@@ -348,6 +349,13 @@ export function App() {
           </>
         )}
       </main>
+
+      <ApprovalDialog
+        pendingApprovals={snapshot?.pending_approvals ?? []}
+        escapeBinaries={snapshot?.escape_binaries ?? []}
+        onNotify={notify}
+        onRefresh={refresh}
+      />
 
       <ConfirmDialog
         open={pendingTab !== null}

@@ -11,6 +11,8 @@ export interface AllowlistConfig {
   allow_redirects: boolean;
   allowed_roots: string[];
   block_sudo: boolean;
+  prompt_on_deny: boolean;
+  approval_timeout_seconds: number;
 }
 
 export interface SandboxConfig {
@@ -34,6 +36,30 @@ export interface WorkspaceConfig {
   idle_ttl_seconds: number;
 }
 
+export interface ToolsConfig {
+  read_only_overrides: Record<string, boolean>;
+}
+
+export interface ToolMetadata {
+  name: string;
+  default_read_only: boolean;
+  category: string;
+}
+
+export interface PendingApproval {
+  approval_id: string;
+  workspace_id: string;
+  cwd: string;
+  command: string;
+  reason: string;
+  missing_commands: string[];
+  can_always_allow: boolean;
+  created_at: number;
+  expires_at: number;
+  remaining_seconds: number;
+  user: string | null;
+}
+
 export interface McpTermConfig {
   mode: SecurityMode;
   mode_rules: ModeRule[];
@@ -43,6 +69,7 @@ export interface McpTermConfig {
   unrestricted: UnrestrictedConfig;
   shell: ShellConfig;
   workspace: WorkspaceConfig;
+  tools: ToolsConfig;
 }
 
 export interface ServeStatus {
@@ -183,8 +210,10 @@ export interface OverviewSnapshot {
   config_path: string;
   config_warnings: string[];
   escape_binaries: string[];
+  tool_metadata: ToolMetadata[];
   ipc_connected: boolean;
   workspaces: WorkspaceInfo[];
+  pending_approvals: PendingApproval[];
   audit_summary: AuditSummary;
   recent_audit: AuditRecord[];
   serve_logs: string[];

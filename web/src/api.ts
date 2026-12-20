@@ -158,6 +158,20 @@ export const api = {
     });
   },
 
+  resolveApproval(approvalId: string, decision: "deny" | "allow_once" | "always_allow") {
+    return requestJson<{
+      approval_id: string;
+      decision: "deny" | "allow_once" | "always_allow";
+      added_commands: string[];
+    }>(
+      `/api/approvals/${encodeURIComponent(approvalId)}/resolve`,
+      {
+        method: "POST",
+        body: JSON.stringify({ decision }),
+      },
+    );
+  },
+
   getAudit(
     params: {
       tail?: number;

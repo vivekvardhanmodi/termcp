@@ -9,6 +9,7 @@ from typing import Any, Callable
 
 from fastmcp.server.dependencies import get_access_token
 
+from mcp_term.approvals import ApprovalManager
 from mcp_term.audit import log_audit
 from mcp_term.auth import parse_allowed_emails
 from mcp_term.config import Config, ConfigManager
@@ -31,6 +32,7 @@ class ToolContext:
     auth_required: bool
     media_store: EphemeralMediaStore | None = None
     public_base_url: str | None = None
+    approval_manager: ApprovalManager | None = None
 
     def authenticate(self) -> tuple[Config, str, str | None]:
         """Reads current config and verifies the caller's OAuth token when required."""

@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import shlex
 from pathlib import Path
-from typing import Tuple
+from typing import NamedTuple, Tuple
 
 import tree_sitter
 import tree_sitter_bash
@@ -110,26 +110,38 @@ def _is_path_forbidden(path_str: str, cwd: str) -> bool:
     return False
 
 
-def validate_mode1_command(
+class Mode1Inspection(NamedTuple):
+    """Structured result of Mode 1 AST policy validation."""
+
+    allowed: bool
+    error: str | None
+    promptable: bool
+    missing_commands: tuple[str, ...]
+
+
+def inspect_mode1_command(
     command_str: str,
     config: Config,
     cwd: str | None = None,
-) -> Tuple[bool, str | None]:
+) -> Mode1Inspection:
     """Validates a shell command against Mode 1 AST and semantic policy rules.
 
-    Returns:
-        (True, None) if the command is allowed.
-        (False, error_reason) if the command is rejected.
+    Hard security invariants (syntax errors, protected config/secret paths,
+    blocked privilege escalation, and allowed_roots directory escapes) are
+    marked ``promptable=False``. Unlisted commands and disallowed shell syntax
+    are marked ``promptable=True``; ``missing_commands`` is populated only when
+    adding those binary names to ``allowlist.commands`` would alone satisfy the
+    policy.
     """
     cmd_bytes = command_str.encode("utf-8")
     if not command_str.strip():
-        return False, "Empty command string"
+        return Mode1Inspection(False, "Empty command string", False, ())
 
     tree = _PARSER.parse(cmd_bytes)
     root = tree.root_node
 
     if root.has_error:
-        return False, "Syntax error in command"
+        return Mode1Inspection(False, "Syntax error in command", False, ())
 
     effective_cwd = cwd or os.getcwd()
     allowlist_cfg = config.allowlist
@@ -142,39 +154,65 @@ def validate_mode1_command(
         else _SAFE_BASE_FROZEN
     )
 
-    # 1. Fail-closed grammar traversal: Walk all nodes
+    # Collect all AST nodes in document order
     all_nodes: list[tree_sitter.Node] = []
     stack = [root]
     while stack:
         curr = stack.pop()
         all_nodes.append(curr)
-        for child in curr.children:
-            stack.append(child)
+        stack.extend(reversed(curr.children))
 
     for node in all_nodes:
         if node.is_error or node.type == "ERROR":
-            return False, "Syntax error in command"
+            return Mode1Inspection(False, "Syntax error in command", False, ())
 
+    # Hard-block 1: Path & Secret Guards across all words and strings
+    for node in all_nodes:
+        if node.type in ("word", "string", "raw_string", "string_content", "concatenation"):
+            text = node.text.decode("utf-8")
+            if _is_path_forbidden(text, effective_cwd):
+                return Mode1Inspection(
+                    False,
+                    f"Access referencing mcp-term configuration or secrets is forbidden: '{text}'",
+                    False,
+                    (),
+                )
+
+    # Hard-block 2: Privilege escalation (direct or wrapped) when block_sudo is enabled
+    if allowlist_cfg.block_sudo:
+        sudo_blocked, sudo_reason = check_sudo_blocked(command_str)
+        if sudo_blocked:
+            return Mode1Inspection(False, sudo_reason, False, ())
+
+    # 1. Fail-closed grammar traversal (promptable for Allow Once, not Always Allow)
+    grammar_error: str | None = None
+    for node in all_nodes:
         if node.type not in allowed_node_types:
             # Map specific dangerous constructs to descriptive error messages
             if "substitution" in node.type or node.type in ("$(", "`", "<(", ">("):
-                return False, f"Command or process substitution is forbidden: '{node.type}'"
-            if node.type in ("subshell", "compound_statement", "(", "{"):
-                return False, f"Subshells and command groups are forbidden: '{node.type}'"
-            if "expansion" in node.type or node.type in ("variable_name", "$", "${"):
-                return False, f"Parameter and variable expansion is forbidden: '{node.type}'"
-            if "assignment" in node.type:
-                return False, f"Variable assignment is forbidden: '{node.type}'"
-            if node.type == "&":
-                return False, "Background execution is forbidden"
-            if "redirect" in node.type or node.type in (">", ">>", "<", "<<", "<<<", "&>"):
-                return False, "Redirection is forbidden by policy"
-            return False, f"Disallowed syntax construct: '{node.type}'"
+                grammar_error = f"Command or process substitution is forbidden: '{node.type}'"
+            elif node.type in ("subshell", "compound_statement", "(", "{"):
+                grammar_error = f"Subshells and command groups are forbidden: '{node.type}'"
+            elif "expansion" in node.type or node.type in ("variable_name", "$", "${"):
+                grammar_error = f"Parameter and variable expansion is forbidden: '{node.type}'"
+            elif "assignment" in node.type:
+                grammar_error = f"Variable assignment is forbidden: '{node.type}'"
+            elif node.type == "&":
+                grammar_error = "Background execution is forbidden"
+            elif "redirect" in node.type or node.type in (">", ">>", "<", "<<", "<<<", "&>"):
+                grammar_error = "Redirection is forbidden by policy"
+            else:
+                grammar_error = f"Disallowed syntax construct: '{node.type}'"
+            break
 
     # 2. Check every command node in the AST
     command_nodes = [n for n in all_nodes if n.type == "command"]
-    if not command_nodes:
-        return False, "No executable command found"
+    if not command_nodes and grammar_error is None:
+        return Mode1Inspection(False, "No executable command found", False, ())
+
+    non_addable_error: str | None = None
+    missing_commands: list[str] = []
+    seen_missing: set[str] = set()
 
     for cmd_node in command_nodes:
         # Extract command name
@@ -186,42 +224,41 @@ def validate_mode1_command(
                     break
 
         if not cmd_name_node:
-            return False, "Malformed command structure (missing command name)"
+            if grammar_error is None:
+                return Mode1Inspection(
+                    False, "Malformed command structure (missing command name)", False, ()
+                )
+            continue
 
         cmd_name = cmd_name_node.text.decode("utf-8").strip()
+        clean_cmd_name = _unquote_shell_token(cmd_name)
 
         # Reject path invocations in command_name (any slash like /bin/rm or ./script)
-        if "/" in cmd_name:
-            return (
-                False,
-                f"Explicit path invocation in command name is forbidden: '{cmd_name}'",
-            )
-
-        # Check block_sudo
-        if allowlist_cfg.block_sudo and cmd_name in FORBIDDEN_COMMAND_NAMES:
-            return False, f"Privilege escalation command is forbidden: '{cmd_name}'"
+        if "/" in cmd_name or "/" in clean_cmd_name:
+            if non_addable_error is None:
+                non_addable_error = (
+                    f"Explicit path invocation in command name is forbidden: '{cmd_name}'"
+                )
+            continue
 
         # Check allow_cd
-        if cmd_name == "cd":
+        if clean_cmd_name == "cd":
             if not allowlist_cfg.allow_cd:
-                return False, "Command 'cd' is disabled by policy"
-        else:
-            if cmd_name not in allowed_commands:
-                return False, f"Command '{cmd_name}' is not in the allowlist"
+                if non_addable_error is None:
+                    non_addable_error = "Command 'cd' is disabled by policy"
+                continue
 
-        # Check arguments for this command
-        args: list[str] = []
-        for child in cmd_node.children:
-            if child != cmd_name_node and child.type in (
-                "word",
-                "string",
-                "raw_string",
-                "concatenation",
-            ):
-                args.append(child.text.decode("utf-8"))
+            # Verify cd targets against allowed_roots (hard-block directory escape)
+            args: list[str] = []
+            for child in cmd_node.children:
+                if child != cmd_name_node and child.type in (
+                    "word",
+                    "string",
+                    "raw_string",
+                    "concatenation",
+                ):
+                    args.append(child.text.decode("utf-8"))
 
-        # Verify cd targets against allowed_roots
-        if cmd_name == "cd":
             # cd takes at most one directory target (ignoring options like -L, -P if any)
             target_arg = None
             after_double_dash = False
@@ -232,9 +269,11 @@ def validate_mode1_command(
                     continue
                 if cleaned_arg == "-":
                     if allowlist_cfg.allowed_roots:
-                        return (
+                        return Mode1Inspection(
                             False,
                             "Directory boundary violation: 'cd -' is forbidden when allowed_roots is configured",
+                            False,
+                            (),
                         )
                     target_arg = "-"
                     break
@@ -262,22 +301,55 @@ def validate_mode1_command(
                     for root in canonical_roots
                 )
                 if not in_root:
-                    return (
+                    return Mode1Inspection(
                         False,
                         f"Directory boundary violation: 'cd {target_dir}' escapes allowed roots",
+                        False,
+                        (),
                     )
+            if cmd_name != clean_cmd_name and non_addable_error is None:
+                non_addable_error = f"Quoted or escaped command name is forbidden: '{cmd_name}'"
+        else:
+            if cmd_name != clean_cmd_name:
+                if non_addable_error is None:
+                    non_addable_error = (
+                        f"Quoted or escaped command name is forbidden: '{cmd_name}'"
+                    )
+            elif clean_cmd_name not in allowed_commands:
+                if clean_cmd_name not in seen_missing:
+                    seen_missing.add(clean_cmd_name)
+                    missing_commands.append(clean_cmd_name)
 
-    # 3. Path & Secret Guards across all words and strings in the entire command
-    for node in all_nodes:
-        if node.type in ("word", "string", "raw_string", "string_content", "concatenation"):
-            text = node.text.decode("utf-8")
-            if _is_path_forbidden(text, effective_cwd):
-                return (
-                    False,
-                    f"Access referencing mcp-term configuration or secrets is forbidden: '{text}'",
-                )
+    if grammar_error is not None:
+        return Mode1Inspection(False, grammar_error, True, ())
 
-    return True, None
+    if non_addable_error is not None:
+        return Mode1Inspection(False, non_addable_error, True, ())
+
+    if missing_commands:
+        if len(missing_commands) == 1:
+            err = f"Command '{missing_commands[0]}' is not in the allowlist"
+        else:
+            joined = ", ".join(f"'{c}'" for c in missing_commands)
+            err = f"Commands {joined} are not in the allowlist"
+        return Mode1Inspection(False, err, True, tuple(missing_commands))
+
+    return Mode1Inspection(True, None, False, ())
+
+
+def validate_mode1_command(
+    command_str: str,
+    config: Config,
+    cwd: str | None = None,
+) -> Tuple[bool, str | None]:
+    """Validates a shell command against Mode 1 AST and semantic policy rules.
+
+    Returns:
+        (True, None) if the command is allowed.
+        (False, error_reason) if the command is rejected.
+    """
+    result = inspect_mode1_command(command_str, config, cwd=cwd)
+    return result.allowed, result.error
 
 
 SUDO_WRAPPER_COMMANDS = {
