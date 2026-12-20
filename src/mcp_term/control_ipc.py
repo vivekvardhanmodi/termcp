@@ -319,14 +319,26 @@ class ControlSocketServer:
             async with self._config_lock:
                 cfg, _ = self.cm.get_config()
                 if save_as_rule:
+                    if not (
+                        raw_path.startswith("/")
+                        or raw_path == "~"
+                        or raw_path.startswith("~/")
+                    ):
+                        return {
+                            "ok": False,
+                            "error": "Path must be an absolute path or start with '~/'.",
+                        }
                     rule_mode = req_mode or cfg.mode
-                    dry_cfg = upsert_mode_rule(cfg, raw_path, rule_mode, parsed_override)
-                    dry_res = resolve_workspace_path(raw_path, dry_cfg)
-                    if not dry_res.allowed or dry_res.resolved_cwd is None:
-                        return {"ok": False, "error": dry_res.error or "Invalid workspace path."}
-                    rule_path = dry_res.host_root_path or raw_path
-                    disk_cfg = load_config(self.cm.config_path)
-                    updated_cfg = upsert_mode_rule(disk_cfg, rule_path, rule_mode, parsed_override)
+                    try:
+                        dry_cfg = upsert_mode_rule(cfg, raw_path, rule_mode, parsed_override)
+                        dry_res = resolve_workspace_path(raw_path, dry_cfg)
+                        if not dry_res.allowed or dry_res.resolved_cwd is None:
+                            return {"ok": False, "error": dry_res.error or "Invalid workspace path."}
+                        rule_path = dry_res.host_root_path or raw_path
+                        disk_cfg = load_config(self.cm.config_path)
+                        updated_cfg = upsert_mode_rule(disk_cfg, rule_path, rule_mode, parsed_override)
+                    except ValueError as exc:
+                        return {"ok": False, "error": str(exc)}
                     save_config(updated_cfg, self.cm.config_path)
                     cfg, _ = self.cm.get_config(force_reload=True)
                     res = resolve_workspace_path(raw_path, cfg)

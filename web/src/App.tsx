@@ -88,7 +88,18 @@ export function App() {
     if (initialBuildIdRef.current === null) {
       initialBuildIdRef.current = bid;
     } else if (initialBuildIdRef.current !== bid) {
-      if (!policyDirtyRef.current) {
+      let alreadyReloaded = false;
+      try {
+        alreadyReloaded = sessionStorage.getItem("mcp_term_reloaded_build_id") === bid;
+      } catch {
+        alreadyReloaded = true;
+      }
+      if (!policyDirtyRef.current && !alreadyReloaded) {
+        try {
+          sessionStorage.setItem("mcp_term_reloaded_build_id", bid);
+        } catch {
+          // ignore storage quota errors
+        }
         window.location.reload();
       } else {
         setStaleBundle(true);

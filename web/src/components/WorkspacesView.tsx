@@ -18,12 +18,14 @@ import type {
   WorkspacePolicyOverride,
 } from "../types";
 import { formatDuration } from "../utils/duration";
+import { resolveDraftModeRule } from "../utils/policy";
 import type { CommandTelemetry } from "../utils/telemetry";
 import { ConfirmDialog } from "./ConfirmDialog";
 import {
   WorkspacePolicyEditor,
   compactPolicyOverride,
   hasPolicyOverride,
+  mergePolicyOverrides,
 } from "./WorkspacePolicyEditor";
 
 interface WorkspacesViewProps {
@@ -66,7 +68,6 @@ export function WorkspacesView({
 
   const [editingWsId, setEditingWsId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState<WorkspacePolicyOverride>({});
-  const [editModeDraft, setEditModeDraft] = useState<"allowlist" | "unrestricted" | "rule">("rule");
 
   const online = snapshot.serve.running && snapshot.ipc_connected;
   const serveHost = snapshot.serve.host || "127.0.0.1";
@@ -128,9 +129,6 @@ export function WorkspacesView({
     const modePayload = next === "rule" ? null : next;
     await runOp(`mode:${ws.workspace_id}`, async () => {
       await api.setWorkspaceMode(ws.workspace_id, modePayload);
-      if (editingWsId === ws.workspace_id) {
-        setEditModeDraft(next);
-      }
       return modePayload
         ? `Workspace ${ws.workspace_id} overridden to ${modePayload}.`
         : `Workspace ${ws.workspace_id} reverted to config rule (${ws.config_mode}).`;
@@ -142,11 +140,10 @@ export function WorkspacesView({
       setEditingWsId(null);
       return;
     }
-    const initial: WorkspacePolicyOverride = structuredClone(
-      ws.policy_override ?? ws.rule_overrides ?? {},
+    const initial = structuredClone(
+      mergePolicyOverrides(ws.rule_overrides, ws.policy_override),
     );
     setEditDraft(initial);
-    setEditModeDraft(ws.mode_override ?? "rule");
     setEditingWsId(ws.workspace_id);
   }
 
@@ -188,11 +185,7 @@ export function WorkspacesView({
   async function handleApplyWorkspacePolicy(ws: WorkspaceInfo, saveAsRule: boolean) {
     const compacted = compactPolicyOverride(editDraft);
     const isSandboxLocked = ws.is_sandbox || ws.config_mode === "sandbox";
-    const modePayload = isSandboxLocked
-      ? undefined
-      : editModeDraft === "rule"
-        ? null
-        : editModeDraft;
+    const modePayload = isSandboxLocked ? undefined : ws.mode_override;
     await runOp(`policy:${ws.workspace_id}`, async () => {
       await api.setWorkspacePolicy(ws.workspace_id, {
         ...(modePayload !== undefined ? { mode: modePayload } : {}),
@@ -219,8 +212,12 @@ export function WorkspacesView({
     });
   }
 
+  const createResolvedRule =
+    createMode === "auto" && createPath.trim()
+      ? resolveDraftModeRule(createPath, snapshot.config)
+      : null;
   const createEffectiveMode: SecurityMode =
-    createMode === "auto" ? snapshot.config.mode : createMode;
+    createMode === "auto" ? (createResolvedRule?.effective_mode ?? snapshot.config.mode) : createMode;
   const createSandboxRequiresRule =
     createMode === "sandbox" && snapshot.config.mode !== "sandbox";
 
@@ -642,13 +639,7 @@ export function WorkspacesView({
                     </div>
 
                     <WorkspacePolicyEditor
-                      effectiveMode={
-                        ws.is_sandbox || ws.config_mode === "sandbox"
-                          ? "sandbox"
-                          : editModeDraft === "rule"
-                            ? ws.config_mode
-                            : editModeDraft
-                      }
+                      effectiveMode={ws.effective_mode}
                       baseConfig={snapshot.config}
                       escapeBinaries={snapshot.escape_binaries}
                       value={editDraft}

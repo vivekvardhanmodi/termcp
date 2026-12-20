@@ -37,6 +37,28 @@ export function hasPolicyOverride(raw: WorkspacePolicyOverride | null | undefine
   return compactPolicyOverride(raw) !== null;
 }
 
+export function mergePolicyOverrides(
+  base: WorkspacePolicyOverride | null | undefined,
+  overlay: WorkspacePolicyOverride | null | undefined,
+): WorkspacePolicyOverride {
+  const mergeSection = <T extends object>(
+    a: T | null | undefined,
+    b: T | null | undefined,
+  ): T | undefined => {
+    const out: Record<string, unknown> = { ...(a ?? {}) };
+    for (const [k, v] of Object.entries(b ?? {})) {
+      if (v !== undefined && v !== null) out[k] = v;
+    }
+    return Object.keys(out).length > 0 ? (out as T) : undefined;
+  };
+  return {
+    allowlist: mergeSection(base?.allowlist, overlay?.allowlist),
+    sandbox: mergeSection(base?.sandbox, overlay?.sandbox),
+    unrestricted: mergeSection(base?.unrestricted, overlay?.unrestricted),
+    shell: mergeSection(base?.shell, overlay?.shell),
+  };
+}
+
 interface WorkspacePolicyEditorProps {
   effectiveMode: SecurityMode;
   baseConfig: McpTermConfig;
