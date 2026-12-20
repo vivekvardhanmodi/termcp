@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import re
 import threading
-from typing import Any
+from typing import Any, NotRequired, Sequence, TypedDict
 
 from mcp_term.config import get_data_dir
 
@@ -31,7 +31,7 @@ def get_audit_path() -> Path:
     return get_data_dir() / "audit.jsonl"
 
 
-def log_audit(
+def _build_audit_record(
     *,
     command: str,
     mode: str,
@@ -46,25 +46,22 @@ def log_audit(
     session_reset: bool = False,
     error: str | None = None,
     user: str | None = None,
-    audit_file: Path | None = None,
     tool: str | None = None,
     total_bytes: int | None = None,
     truncated: bool = False,
     spillover_id: str | None = None,
     running: bool = False,
 ) -> dict[str, Any]:
-    """Appends a structured JSONL audit record to audit.jsonl with 0600 permissions."""
-    path = audit_file or get_audit_path()
-    parent = path.parent
-    parent_key = os.path.abspath(parent)
-    file_key = os.path.abspath(path)
-
     # Cap audit output string to 16 KB max to prevent log bloating
     audit_output = output
     if len(audit_output) > 16384:
-        audit_output = audit_output[:8192] + f"\n[... audit truncated {len(audit_output) - 16384} chars ...]\n" + audit_output[-8192:]
+        audit_output = (
+            audit_output[:8192]
+            + f"\n[... audit truncated {len(audit_output) - 16384} chars ...]\n"
+            + audit_output[-8192:]
+        )
 
-    record: dict[str, Any] = {
+    return {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "workspace_id": workspace_id,
         "session_id": session_id,
@@ -86,7 +83,21 @@ def log_audit(
         "user": user,
     }
 
-    line_bytes = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+
+def _append_audit_records(
+    records: Sequence[dict[str, Any]],
+    *,
+    audit_file: Path | None = None,
+) -> None:
+    if not records:
+        return
+    path = audit_file or get_audit_path()
+    parent = path.parent
+    parent_key = os.path.abspath(parent)
+    file_key = os.path.abspath(path)
+    payload = "".join(
+        json.dumps(record, ensure_ascii=False) + "\n" for record in records
+    ).encode("utf-8")
 
     with _AUDIT_LOCK:
         if parent_key not in _ENSURED_AUDIT_DIRS:
@@ -118,15 +129,94 @@ def log_audit(
                 if len(_ENSURED_AUDIT_FILES) >= _MAX_ENSURED_CACHE:
                     _ENSURED_AUDIT_FILES.clear()
                 _ENSURED_AUDIT_FILES.add(file_key)
-            view = memoryview(line_bytes)
+            view = memoryview(payload)
             written = 0
-            while written < len(line_bytes):
+            while written < len(payload):
                 written += os.write(fd, view[written:])
             os.fsync(fd)
         finally:
             os.close(fd)
 
+
+def log_audit(
+    *,
+    command: str,
+    mode: str,
+    allowed: bool,
+    session_id: str = "sess_unknown",
+    workspace_id: str | None = None,
+    duration_ms: float | None = None,
+    output: str = "",
+    exit_code: int | None = None,
+    cwd: str = "",
+    timed_out: bool = False,
+    session_reset: bool = False,
+    error: str | None = None,
+    user: str | None = None,
+    audit_file: Path | None = None,
+    tool: str | None = None,
+    total_bytes: int | None = None,
+    truncated: bool = False,
+    spillover_id: str | None = None,
+    running: bool = False,
+) -> dict[str, Any]:
+    """Appends a structured JSONL audit record to audit.jsonl with 0600 permissions."""
+    record = _build_audit_record(
+        command=command,
+        mode=mode,
+        allowed=allowed,
+        session_id=session_id,
+        workspace_id=workspace_id,
+        duration_ms=duration_ms,
+        output=output,
+        exit_code=exit_code,
+        cwd=cwd,
+        timed_out=timed_out,
+        session_reset=session_reset,
+        error=error,
+        user=user,
+        tool=tool,
+        total_bytes=total_bytes,
+        truncated=truncated,
+        spillover_id=spillover_id,
+        running=running,
+    )
+    _append_audit_records([record], audit_file=audit_file)
     return record
+
+
+class AuditRecordInput(TypedDict):
+    command: str
+    mode: str
+    allowed: bool
+    session_id: NotRequired[str]
+    workspace_id: NotRequired[str | None]
+    duration_ms: NotRequired[float | None]
+    output: NotRequired[str]
+    exit_code: NotRequired[int | None]
+    cwd: NotRequired[str]
+    timed_out: NotRequired[bool]
+    session_reset: NotRequired[bool]
+    error: NotRequired[str | None]
+    user: NotRequired[str | None]
+    tool: NotRequired[str | None]
+    total_bytes: NotRequired[int | None]
+    truncated: NotRequired[bool]
+    spillover_id: NotRequired[str | None]
+    running: NotRequired[bool]
+
+
+def log_audit_batch(
+    records: Sequence[AuditRecordInput],
+    *,
+    audit_file: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Appends multiple structured JSONL audit records under a single lock and fsync."""
+    if not records:
+        return []
+    built = [_build_audit_record(**entry) for entry in records]
+    _append_audit_records(built, audit_file=audit_file)
+    return built
 
 
 def _read_tail_lines_bytes(path: Path, tail: int) -> list[bytes]:

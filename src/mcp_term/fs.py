@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import errno
 import hashlib
 import os
@@ -28,6 +30,21 @@ _SPILLOVER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 
 class FsError(ValueError):
     """Raised when file validation, policy checks, or safe I/O fails."""
+
+
+class FileSizeLimitError(FsError):
+    """Raised when a regular file exceeds the active byte cap."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        limit_bytes: int,
+        actual_size: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.limit_bytes = limit_bytes
+        self.actual_size = actual_size
 
 
 def _protected_dirs() -> list[Path]:
@@ -248,7 +265,7 @@ def _check_binary_sample(
     )
 
 
-def _read_regular_fd_bytes(
+def read_fd_bytes(
     fd: int,
     display_path: str,
     *,
@@ -266,8 +283,10 @@ def _read_regular_fd_bytes(
     if not stat.S_ISREG(st.st_mode):
         raise FsError(f"Target '{display_path}' is not a regular file.")
     if max_read_bytes is not None and st.st_size > max_read_bytes:
-        raise FsError(
-            f"File '{display_path}' exceeds maximum readable size ({max_read_bytes} bytes)."
+        raise FileSizeLimitError(
+            f"File '{display_path}' exceeds maximum readable size ({max_read_bytes} bytes).",
+            limit_bytes=max_read_bytes,
+            actual_size=st.st_size,
         )
 
     chunks: list[bytes] = []
@@ -281,8 +300,10 @@ def _read_regular_fd_bytes(
         checked_sample = True
         total = len(sample)
         if max_read_bytes is not None and total > max_read_bytes:
-            raise FsError(
-                f"File '{display_path}' exceeds maximum readable size ({max_read_bytes} bytes)."
+            raise FileSizeLimitError(
+                f"File '{display_path}' exceeds maximum readable size ({max_read_bytes} bytes).",
+                limit_bytes=max_read_bytes,
+                actual_size=total,
             )
         chunks.append(sample)
     if st.st_size > 0:
@@ -304,8 +325,10 @@ def _read_regular_fd_bytes(
             checked_sample = True
         total += len(chunk)
         if max_read_bytes is not None and total > max_read_bytes:
-            raise FsError(
-                f"File '{display_path}' exceeds maximum readable size ({max_read_bytes} bytes)."
+            raise FileSizeLimitError(
+                f"File '{display_path}' exceeds maximum readable size ({max_read_bytes} bytes).",
+                limit_bytes=max_read_bytes,
+                actual_size=total,
             )
         chunks.append(chunk)
         if st.st_size > 0 and total >= st.st_size:
@@ -315,13 +338,8 @@ def _read_regular_fd_bytes(
     return data, st.st_mode & 0o777
 
 
-def _sandbox_read_bytes(
-    ws_root: Path,
-    target: Path,
-    *,
-    max_read_bytes: int | None = None,
-    check_binary: bool = False,
-) -> tuple[bytes, int | None]:
+@contextmanager
+def _open_sandbox_fd(ws_root: Path, target: Path) -> Iterator[tuple[int, Path]]:
     rel = target.relative_to(ws_root)
     parent_fd, leaf = _open_sandbox_parent_fd(ws_root, rel, create_dirs=False)
     try:
@@ -336,16 +354,21 @@ def _sandbox_read_bytes(
                 ) from exc
             raise
         try:
-            return _read_regular_fd_bytes(
-                fd,
-                str(rel),
-                max_read_bytes=max_read_bytes,
-                check_binary=check_binary,
-            )
+            yield fd, rel
         finally:
             os.close(fd)
     finally:
         os.close(parent_fd)
+
+
+def _sandbox_read_bytes(
+    ws_root: Path,
+    target: Path,
+    *,
+    check_binary: bool = False,
+) -> tuple[bytes, int | None]:
+    with _open_sandbox_fd(ws_root, target) as (fd, rel):
+        return read_fd_bytes(fd, str(rel), check_binary=check_binary)
 
 
 def _sandbox_read_file(ws_root: Path, target: Path) -> tuple[str, int | None]:
@@ -550,7 +573,7 @@ def _read_spillover_bytes(spillover_dir: Path | str | None, spillover_id: str) -
                 ) from exc
             raise
         try:
-            data, _ = _read_regular_fd_bytes(
+            data, _ = read_fd_bytes(
                 fd,
                 f"spillover:{spillover_id}",
                 max_read_bytes=MAX_READ_FILE_BYTES,
@@ -722,7 +745,57 @@ def read_file(
     }
 
 
-def read_bytes(path, cwd, config, tool_label, check_binary=True):
+def canonical_display_path(target: Path, config: Config) -> tuple[str, Path | None]:
+    if config.mode == "sandbox":
+        ws_root = Path(config.sandbox.workspace_dir).expanduser().resolve()
+        if target == ws_root:
+            raise FsError("Path '/workspace' is a directory, not a regular file.")
+        return _to_sandbox_virtual_path(target, ws_root), ws_root
+    return str(target), None
+
+
+@contextmanager
+def open_validated_target_fd(
+    target: Path,
+    display_path: str,
+    ws_root: Path | None,
+) -> Iterator[int]:
+    """Opens a validated target path with O_NOFOLLOW | O_NONBLOCK across sandbox and host modes."""
+    if ws_root is not None:
+        cm = _open_sandbox_fd(ws_root, target)
+        try:
+            fd, _ = cm.__enter__()
+        except FileNotFoundError as exc:
+            raise FsError(f"File not found: '{display_path}'.") from exc
+        try:
+            yield fd
+        finally:
+            cm.__exit__(None, None, None)
+        return
+
+    try:
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError as exc:
+        raise FsError(f"File not found: '{display_path}'.") from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise FsError(
+                f"Blocked: symlink target '{display_path}' changed during open."
+            ) from exc
+        raise
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def read_bytes(
+    path: str,
+    cwd: str,
+    config: Config,
+    tool_label: str,
+    check_binary: bool = True,
+) -> tuple[str, bytes]:
     target = resolve_and_validate_path(
         path,
         cwd=cwd,
@@ -731,84 +804,15 @@ def read_bytes(path, cwd, config, tool_label, check_binary=True):
         required_allowlist_commands=None,
         tool_label=tool_label,
     )
-    if config.mode == "sandbox":
-        ws_root = Path(config.sandbox.workspace_dir).expanduser().resolve()
-        if target == ws_root:
-            raise FsError("Path '/workspace' is a directory, not a regular file.")
-        display_path = _to_sandbox_virtual_path(target, ws_root)
-        try:
-            raw_bytes, _ = _sandbox_read_bytes(
-                ws_root,
-                target,
-                max_read_bytes=MAX_READ_FILE_BYTES,
-                check_binary=check_binary,
-            )
-        except FileNotFoundError as exc:
-            raise FsError(f"File not found: '{display_path}'.") from exc
-    else:
-        display_path = str(target)
-        try:
-            fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except FileNotFoundError as exc:
-            raise FsError(f"File not found: '{display_path}'.") from exc
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                raise FsError(
-                    f"Blocked: symlink target '{display_path}' changed during open."
-                ) from exc
-            raise
-        try:
-            raw_bytes, _ = _read_regular_fd_bytes(
-                fd,
-                display_path,
-                max_read_bytes=MAX_READ_FILE_BYTES,
-                check_binary=check_binary,
-            )
-        finally:
-            os.close(fd)
+    display_path, ws_root = canonical_display_path(target, config)
+    with open_validated_target_fd(target, display_path, ws_root) as fd:
+        raw_bytes, _ = read_fd_bytes(
+            fd,
+            display_path,
+            max_read_bytes=MAX_READ_FILE_BYTES,
+            check_binary=check_binary,
+        )
     return display_path, raw_bytes
-
-
-def determine_mime_type(data: bytes) -> str:
-    """Detects a supported raster image MIME type from magic bytes."""
-    if not data:
-        raise FsError("The file is empty.")
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png"
-    if data.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg"
-    if data.startswith((b"GIF89a", b"GIF87a")):
-        return "image/gif"
-    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return "image/webp"
-    raise FsError(
-        "Unsupported or invalid image file (expected PNG, JPEG, GIF, or WebP)."
-    )
-
-
-def read_image(
-    path: str,
-    *,
-    cwd: str,
-    config: Config,
-) -> dict[str, Any]:
-    """Reads and validates an image file safely across all security modes."""
-    has_path = isinstance(path, str) and bool(path.strip())
-    if not has_path:
-        raise FsError("Must provide 'path'")
-
-    assert path is not None
-    display_path, raw_bytes = read_bytes(
-        path, cwd, config, "read_image", check_binary=False
-    )
-    mime_type = determine_mime_type(raw_bytes)
-    sha256 = hashlib.sha256(raw_bytes).hexdigest()
-    return {
-        "path": display_path,
-        "content": raw_bytes,
-        "mime_type": mime_type,
-        "sha256": sha256,
-    }
 
 
 def write_file(

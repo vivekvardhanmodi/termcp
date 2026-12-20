@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import time
 from typing import Any, Callable
@@ -138,18 +140,41 @@ def shell_error_response(
     }
 
 
-async def run_workspace_fs_tool(
+@dataclass(frozen=True)
+class WorkspaceFsSession:
+    """Validated workspace snapshot held open for the duration of an fs tool call."""
+
+    ws: Any
+    ws_config: Config
+    effective_mode: str
+    snap_cwd: str
+    snap_session_id: str
+    user_email: str | None
+    start_time: float
+
+
+@dataclass(frozen=True)
+class WorkspaceFsFailure:
+    """Workspace lookup or active-cwd validation failure, already audited."""
+
+    mode: str
+    workspace_id: str | None
+    cwd: str | None
+    error: str
+    start_time: float
+    user_email: str | None
+
+
+@asynccontextmanager
+async def open_validated_workspace_fs(
     ctx: ToolContext,
     *,
     tool_name: str,
     audit_command: str,
     workspace_id: str,
-    error_defaults: dict[str, Any],
-    op: Callable[[Any, str, Config], dict[str, Any]],
-    audit_fields: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     spillover_id: str | None = None,
-) -> dict[str, Any]:
-    """Executes a synchronous fs helper in a threadpool with snapshotted cwd and audit logging."""
+) -> AsyncIterator[WorkspaceFsSession | WorkspaceFsFailure]:
+    """Authenticates, locks/snapshots workspace cwd, validates active cwd, and audits setup failures."""
     start_time = time.perf_counter()
     config, current_mode, user_email = ctx.authenticate()
 
@@ -186,76 +211,25 @@ async def run_workspace_fs_tool(
                     tool=tool_name,
                     spillover_id=spillover_id,
                 )
-                return {
-                    "mode": effective_mode,
-                    "allowed": False,
-                    "workspace_id": ws.workspace_id,
-                    "cwd": snap_cwd,
-                    **error_defaults,
-                    "error": cwd_err,
-                }
-
-            loop = asyncio.get_running_loop()
-            try:
-                result = await loop.run_in_executor(
-                    None,
-                    lambda: op(ws, snap_cwd, ws_config),
-                )
-            except (FsError, OSError) as exc:
-                err_msg = str(exc)
-                blocked = err_msg.startswith("Blocked:")
-                duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
-                log_audit(
-                    command=audit_command,
+                yield WorkspaceFsFailure(
                     mode=effective_mode,
-                    allowed=not blocked,
-                    session_id=snap_session_id,
                     workspace_id=ws.workspace_id,
-                    duration_ms=duration_ms,
-                    output="",
-                    exit_code=None if blocked else 1,
                     cwd=snap_cwd,
-                    error=err_msg,
-                    user=user_email,
-                    tool=tool_name,
-                    spillover_id=spillover_id,
+                    error=cwd_err or "Invalid workspace cwd.",
+                    start_time=start_time,
+                    user_email=user_email,
                 )
-                return {
-                    "mode": effective_mode,
-                    "allowed": not blocked,
-                    "workspace_id": ws.workspace_id,
-                    "cwd": snap_cwd,
-                    **error_defaults,
-                    "error": err_msg,
-                }
+                return
 
-            duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
-            extra_audit = audit_fields(result) if audit_fields is not None else {}
-            log_audit(
-                command=audit_command,
-                mode=effective_mode,
-                allowed=True,
-                session_id=snap_session_id,
-                workspace_id=ws.workspace_id,
-                duration_ms=duration_ms,
-                output=extra_audit.get("output", ""),
-                exit_code=0,
-                cwd=snap_cwd,
-                error=None,
-                user=user_email,
-                tool=tool_name,
-                total_bytes=extra_audit.get("total_bytes"),
-                truncated=bool(extra_audit.get("truncated", False)),
-                spillover_id=spillover_id,
+            yield WorkspaceFsSession(
+                ws=ws,
+                ws_config=ws_config,
+                effective_mode=effective_mode,
+                snap_cwd=snap_cwd,
+                snap_session_id=snap_session_id,
+                user_email=user_email,
+                start_time=start_time,
             )
-            return {
-                "mode": effective_mode,
-                "allowed": True,
-                "workspace_id": ws.workspace_id,
-                "cwd": snap_cwd,
-                **result,
-                "error": None,
-            }
     except WorkspaceNotFoundError as exc:
         duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
         log_audit(
@@ -273,11 +247,103 @@ async def run_workspace_fs_tool(
             tool=tool_name,
             spillover_id=spillover_id,
         )
+        yield WorkspaceFsFailure(
+            mode=current_mode,
+            workspace_id=None,
+            cwd=None,
+            error=str(exc),
+            start_time=start_time,
+            user_email=user_email,
+        )
+
+
+async def run_workspace_fs_tool(
+    ctx: ToolContext,
+    *,
+    tool_name: str,
+    audit_command: str,
+    workspace_id: str,
+    error_defaults: dict[str, Any],
+    op: Callable[[Any, str, Config], dict[str, Any]],
+    audit_fields: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    spillover_id: str | None = None,
+) -> dict[str, Any]:
+    """Executes a synchronous fs helper in a threadpool with snapshotted cwd and audit logging."""
+    async with open_validated_workspace_fs(
+        ctx,
+        tool_name=tool_name,
+        audit_command=audit_command,
+        workspace_id=workspace_id,
+        spillover_id=spillover_id,
+    ) as state:
+        if isinstance(state, WorkspaceFsFailure):
+            return {
+                "mode": state.mode,
+                "allowed": False,
+                "workspace_id": state.workspace_id,
+                "cwd": state.cwd,
+                **error_defaults,
+                "error": state.error,
+            }
+
+        loop = asyncio.get_running_loop()
+        try:
+            result = await loop.run_in_executor(
+                None,
+                lambda: op(state.ws, state.snap_cwd, state.ws_config),
+            )
+        except (FsError, OSError) as exc:
+            err_msg = str(exc)
+            blocked = err_msg.startswith("Blocked:")
+            duration_ms = round((time.perf_counter() - state.start_time) * 1000, 2)
+            log_audit(
+                command=audit_command,
+                mode=state.effective_mode,
+                allowed=not blocked,
+                session_id=state.snap_session_id,
+                workspace_id=state.ws.workspace_id,
+                duration_ms=duration_ms,
+                output="",
+                exit_code=None if blocked else 1,
+                cwd=state.snap_cwd,
+                error=err_msg,
+                user=state.user_email,
+                tool=tool_name,
+                spillover_id=spillover_id,
+            )
+            return {
+                "mode": state.effective_mode,
+                "allowed": not blocked,
+                "workspace_id": state.ws.workspace_id,
+                "cwd": state.snap_cwd,
+                **error_defaults,
+                "error": err_msg,
+            }
+
+        duration_ms = round((time.perf_counter() - state.start_time) * 1000, 2)
+        extra_audit = audit_fields(result) if audit_fields is not None else {}
+        log_audit(
+            command=audit_command,
+            mode=state.effective_mode,
+            allowed=True,
+            session_id=state.snap_session_id,
+            workspace_id=state.ws.workspace_id,
+            duration_ms=duration_ms,
+            output=extra_audit.get("output", ""),
+            exit_code=0,
+            cwd=state.snap_cwd,
+            error=None,
+            user=state.user_email,
+            tool=tool_name,
+            total_bytes=extra_audit.get("total_bytes"),
+            truncated=bool(extra_audit.get("truncated", False)),
+            spillover_id=spillover_id,
+        )
         return {
-            "mode": current_mode,
-            "allowed": False,
-            "workspace_id": None,
-            "cwd": None,
-            **error_defaults,
-            "error": str(exc),
+            "mode": state.effective_mode,
+            "allowed": True,
+            "workspace_id": state.ws.workspace_id,
+            "cwd": state.snap_cwd,
+            **result,
+            "error": None,
         }

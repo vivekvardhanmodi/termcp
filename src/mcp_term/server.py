@@ -19,7 +19,7 @@ from mcp_term.config import ConfigManager, load_secrets
 from mcp_term.context import ContextHarness
 from mcp_term.control_ipc import ControlSocketServer
 from mcp_term.lifecycle import LOOPBACK_HOSTS, clear_serve_pid_file, write_serve_pid_file
-from mcp_term.media import EphemeralMediaStore
+from mcp_term.media import EphemeralMediaStore, iter_tar_bytes
 from mcp_term.tools import ToolContext, register_all_tools
 from mcp_term.workspace import WorkspaceManager, cleanup_orphaned_spillover_dirs
 
@@ -33,7 +33,7 @@ Operating Contract:
 2. Context & Rules: `project_rules` and `available_skills` are injected only on dir/repo entry or change; follow `project_rules` strictly before editing. Skills with `disable-model-invocation: true` or disabled plugins are omitted from `available_skills`.
 3. Skills: Call `load_skill(name, workspace_id=...)` when a task matches `available_skills` OR whenever the user explicitly names any skill (even if omitted from `available_skills`). Deduplicated by SHA-256 (`force=True` to re-read).
 4. Shell: `exec_command` runs persistent PTY commands (`cd`/env persist; `rg` for search). Yielded commands return `session_id` (`sess_...`); use `write_stdin` to poll/interact, `kill_session` to stop, `read_file(spillover_id=...)` for truncated output, or `reset=True` to reset.
-5. Files: Use `read_file`, `read_image`, `write_file`, and `apply_patch` instead of heredocs/sed.
+5. Files: Use `read_file`, `read_image` (accepts `paths=[...]` and bundles 2+ images into one downloadable tar when `ephemeral_url=True`), `write_file`, and `apply_patch` instead of heredocs/sed.
 """.strip()
 
 
@@ -132,7 +132,7 @@ def create_http_app(
 ):
     """Creates the Starlette HTTP app and ensures root /.well-known/oauth-protected-resource alias is mounted."""
     from starlette.requests import Request
-    from starlette.responses import Response
+    from starlette.responses import Response, StreamingResponse
     from starlette.routing import Route
 
     app = mcp.http_app(
@@ -167,21 +167,29 @@ def create_http_app(
                     headers={"Allow": "GET", "Cache-Control": "no-store"},
                 )
             token = request.path_params.get("token", "")
-            item = store.pop(token)
-            if item is None:
+            stored = store.pop(token)
+            if stored is None:
                 return Response(
                     status_code=404,
                     headers={"Cache-Control": "no-store"},
                 )
-            data, mime_type = item
-            return Response(
-                content=data,
-                media_type=mime_type,
-                headers={
-                    "Cache-Control": "no-store",
-                    "X-Content-Type-Options": "nosniff",
-                    "Referrer-Policy": "no-referrer",
-                },
+            headers = {
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+                "Content-Disposition": f'{stored.disposition}; filename="{stored.filename}"',
+                "Content-Length": str(stored.content_length),
+            }
+            if not stored.is_archive:
+                return Response(
+                    content=stored.items[0].data,
+                    media_type=stored.content_type,
+                    headers=headers,
+                )
+            return StreamingResponse(
+                iter_tar_bytes(stored.items),
+                media_type=stored.content_type,
+                headers=headers,
             )
 
         app.routes.append(
