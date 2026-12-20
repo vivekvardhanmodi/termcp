@@ -29,6 +29,7 @@ export function App() {
   const [toast, setToast] = useState<{ msg: string; isError: boolean } | null>(null);
   const [toastPaused, setToastPaused] = useState(false);
   const [policyDirty, setPolicyDirty] = useState(false);
+  const [staleBundle, setStaleBundle] = useState(false);
   const [pendingTab, setPendingTab] = useState<TabId | null>(null);
   const [auditFilterPreset, setAuditFilterPreset] = useState<{
     allowed: "all" | "true" | "false";
@@ -41,6 +42,8 @@ export function App() {
 
   const refreshReqIdRef = useRef(0);
   const refreshInFlightRef = useRef(0);
+  const initialBuildIdRef = useRef<string | null>(null);
+  const policyDirtyRef = useRef(false);
   const commandTelemetry = useCommandTelemetry(snapshot);
 
   useEffect(() => {
@@ -53,6 +56,10 @@ export function App() {
       localStorage.setItem("mcp_term_theme", theme);
     }
   }, [theme]);
+
+  useEffect(() => {
+    policyDirtyRef.current = policyDirty;
+  }, [policyDirty]);
 
   useEffect(() => {
     if (!policyDirty) return;
@@ -75,12 +82,27 @@ export function App() {
     return () => window.clearTimeout(id);
   }, [toast, toastPaused]);
 
+  const checkBuildId = useCallback((data: OverviewSnapshot) => {
+    const bid = data.ui_build_id;
+    if (!bid || bid === "none") return;
+    if (initialBuildIdRef.current === null) {
+      initialBuildIdRef.current = bid;
+    } else if (initialBuildIdRef.current !== bid) {
+      if (!policyDirtyRef.current) {
+        window.location.reload();
+      } else {
+        setStaleBundle(true);
+      }
+    }
+  }, []);
+
   const refresh = useCallback(async (refreshTunnel = false): Promise<boolean> => {
     const reqId = ++refreshReqIdRef.current;
     refreshInFlightRef.current += 1;
     try {
       const data = await api.getOverview(refreshTunnel);
       if (reqId === refreshReqIdRef.current) {
+        checkBuildId(data);
         setSnapshot(data);
         setLoadError(null);
       }
@@ -93,7 +115,7 @@ export function App() {
     } finally {
       refreshInFlightRef.current = Math.max(0, refreshInFlightRef.current - 1);
     }
-  }, []);
+  }, [checkBuildId]);
 
   useEffect(() => {
     refresh();
@@ -101,6 +123,7 @@ export function App() {
     es.addEventListener("snapshot", (ev) => {
       try {
         const parsed = JSON.parse((ev as MessageEvent).data) as OverviewSnapshot;
+        checkBuildId(parsed);
         if (refreshInFlightRef.current === 0) {
           setSnapshot(parsed);
         }
@@ -127,7 +150,7 @@ export function App() {
     });
     es.onopen = () => setSseConnected(true);
     return () => es.close();
-  }, [refresh]);
+  }, [refresh, checkBuildId]);
 
   const navigateTo = useCallback(
     (nextTab: TabId, options?: { auditAllowed?: "all" | "true" | "false" }) => {
@@ -263,6 +286,23 @@ export function App() {
       </header>
 
       <main className="flex-1 w-full max-w-7xl mx-auto p-4 sm:p-6">
+        {staleBundle && (
+          <div
+            role="alert"
+            className="card p-3 mb-4 bg-warning-surface flex flex-wrap items-center justify-between gap-3 text-sm"
+          >
+            <span>
+              Control Plane UI was updated on disk. Save or discard unsaved Policy changes, then reload.
+            </span>
+            <button
+              type="button"
+              className="btn-primary px-2.5 py-1 min-h-8 text-xs shrink-0"
+              onClick={() => window.location.reload()}
+            >
+              Reload UI
+            </button>
+          </div>
+        )}
         {loadError && snapshot && (
           <div
             role="alert"

@@ -1,0 +1,336 @@
+"""Behavioral tests for UI workspace creation and per-workspace policy overrides."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+import time
+
+import pytest
+from starlette.testclient import TestClient
+
+from mcp_term.approvals import ApprovalManager
+from mcp_term.config import (
+    AllowlistOverride,
+    Config,
+    ConfigManager,
+    ModeRule,
+    ShellOverride,
+    WorkspacePolicyOverride,
+    load_config,
+    save_config,
+)
+from mcp_term.control_ipc import ControlSocketServer, send_control_request
+from mcp_term.ui_server import create_ui_app
+from mcp_term.workspace import WorkspaceManager
+
+
+def test_mode_rule_overrides_toml_roundtrip(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.toml"
+    ws_dir = tmp_path / "repo_a"
+    ws_dir.mkdir()
+
+    cfg = Config(
+        mode="unrestricted",
+        mode_rules=[
+            ModeRule(
+                path=str(ws_dir),
+                mode="allowlist",
+                overrides=WorkspacePolicyOverride(
+                    allowlist=AllowlistOverride(
+                        commands=["ls", "pwd", "echo"],
+                        allow_redirects=True,
+                        prompt_on_deny=False,
+                        approval_timeout_seconds=25,
+                    ),
+                    shell=ShellOverride(default_timeout_seconds=15, max_timeout_seconds=45),
+                ),
+            ),
+            ModeRule(
+                path=str(tmp_path / "empty_override"),
+                mode="allowlist",
+                overrides=WorkspacePolicyOverride(allowlist=AllowlistOverride()),
+            ),
+        ],
+    )
+    save_config(cfg, cfg_path)
+    reloaded = load_config(cfg_path)
+
+    assert reloaded.mode == "unrestricted"
+    assert len(reloaded.mode_rules) == 2
+    r0 = reloaded.mode_rules[0]
+    assert r0.mode == "allowlist"
+    assert r0.overrides is not None
+    assert r0.overrides.allowlist is not None
+    assert r0.overrides.allowlist.commands == ["ls", "pwd", "echo"]
+    assert r0.overrides.allowlist.allow_redirects is True
+    assert r0.overrides.allowlist.prompt_on_deny is False
+    assert r0.overrides.allowlist.approval_timeout_seconds == 25
+    assert r0.overrides.shell is not None
+    assert r0.overrides.shell.default_timeout_seconds == 15
+    assert reloaded.mode_rules[1].overrides is None
+
+
+def test_per_workspace_precedence_and_isolation(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.toml"
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+
+    cfg = Config(
+        mode="unrestricted",
+        mode_rules=[
+            ModeRule(
+                path=str(dir_a),
+                mode="allowlist",
+                overrides=WorkspacePolicyOverride(
+                    allowlist=AllowlistOverride(commands=["ls", "pwd"], allow_cd=False)
+                ),
+            )
+        ],
+    )
+    save_config(cfg, cfg_path)
+    cm = ConfigManager(cfg_path)
+    wm = WorkspaceManager(cm)
+
+    ws_a, _ = wm.create_workspace(str(dir_a))
+    ws_b, _ = wm.create_workspace(str(dir_b))
+
+    eff_a = ws_a.effective_config(cfg)
+    eff_b = ws_b.effective_config(cfg)
+    assert eff_a.mode == "allowlist"
+    assert eff_a.allowlist.commands == ["ls", "pwd"]
+    assert eff_a.allowlist.allow_cd is False
+    assert eff_b.mode == "unrestricted"
+    assert eff_b.allowlist.allow_cd is True
+
+    wm.set_workspace_policy_override(
+        ws_a.workspace_id,
+        policy_override=WorkspacePolicyOverride(
+            allowlist=AllowlistOverride(commands=["ls", "pwd", "git"], allow_cd=True)
+        ),
+        update_policy=True,
+    )
+    eff_a2 = ws_a.effective_config(cfg)
+    assert eff_a2.allowlist.commands == ["ls", "pwd", "git"]
+    assert eff_a2.allowlist.allow_cd is True
+    assert ws_b.effective_config(cfg).mode == "unrestricted"
+
+    wm.close_all()
+
+
+@pytest.mark.asyncio
+async def test_ipc_create_workspace_and_set_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MCP_TERM_DATA_DIR", str(tmp_path / "data"))
+    cfg_path = tmp_path / "config.toml"
+    sock_path = tmp_path / "control.sock"
+    dir_a = tmp_path / "proj_a"
+    dir_b = tmp_path / "proj_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+
+    save_config(Config(mode="unrestricted"), cfg_path)
+    cm = ConfigManager(cfg_path)
+    wm = WorkspaceManager(cm)
+    am = ApprovalManager()
+    ipc = ControlSocketServer(
+        workspace_manager=wm,
+        config_manager=cm,
+        approval_manager=am,
+        socket_path=sock_path,
+    )
+    await ipc.start()
+    try:
+        # 1. Create allowlist workspace with custom commands without altering global mode
+        r1 = await send_control_request(
+            "create_workspace",
+            {
+                "path": str(dir_a),
+                "key": "proj-a",
+                "mode": "allowlist",
+                "policy_override": {"allowlist": {"commands": ["pwd", "echo"], "prompt_on_deny": True}},
+                "save_as_rule": False,
+            },
+            socket_path=sock_path,
+        )
+        assert r1["ok"] is True
+        ws_a = r1["data"]["workspace"]
+        assert ws_a["effective_mode"] == "allowlist"
+        assert ws_a["effective_policy"]["allowlist"]["commands"] == ["pwd", "echo"]
+        assert load_config(cfg_path).mode == "unrestricted"
+        assert load_config(cfg_path).mode_rules == []
+
+        # 2. Create unrestricted workspace B alongside A
+        r2 = await send_control_request(
+            "create_workspace",
+            {"path": str(dir_b), "mode": "unrestricted"},
+            socket_path=sock_path,
+        )
+        assert r2["ok"] is True
+        assert r2["data"]["workspace"]["effective_mode"] == "unrestricted"
+
+        # 3. Nonexistent path with save_as_rule=True must NOT pollute config.toml
+        r_bad = await send_control_request(
+            "create_workspace",
+            {
+                "path": str(tmp_path / "does_not_exist"),
+                "mode": "allowlist",
+                "save_as_rule": True,
+            },
+            socket_path=sock_path,
+        )
+        assert r_bad["ok"] is False
+        assert load_config(cfg_path).mode_rules == []
+
+        # 4. Persist workspace A policy as a path rule via set_workspace_policy
+        r_save = await send_control_request(
+            "set_workspace_policy",
+            {
+                "workspace_id": ws_a["workspace_id"],
+                "mode": "allowlist",
+                "policy_override": {"allowlist": {"commands": ["pwd", "echo", "date"]}},
+                "save_as_rule": True,
+            },
+            socket_path=sock_path,
+        )
+        assert r_save["ok"] is True
+        saved_ws_a = r_save["data"]["workspace"]
+        assert saved_ws_a["mode_override"] is None
+        assert saved_ws_a["policy_override"] is None
+        assert saved_ws_a["rule_overrides"]["allowlist"]["commands"] == ["pwd", "echo", "date"]
+        disk_cfg = load_config(cfg_path)
+        assert len(disk_cfg.mode_rules) == 1
+        assert disk_cfg.mode_rules[0].mode == "allowlist"
+        assert disk_cfg.mode_rules[0].overrides is not None
+        assert disk_cfg.mode_rules[0].overrides.allowlist is not None
+        assert disk_cfg.mode_rules[0].overrides.allowlist.commands == ["pwd", "echo", "date"]
+    finally:
+        await ipc.stop()
+        wm.close_all()
+
+
+@pytest.mark.asyncio
+async def test_always_allow_updates_workspace_or_rule_allowlist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MCP_TERM_DATA_DIR", str(tmp_path / "data"))
+    cfg_path = tmp_path / "config.toml"
+    sock_path = tmp_path / "control.sock"
+    dir_live = tmp_path / "live_ws"
+    dir_rule = tmp_path / "rule_ws"
+    dir_live.mkdir()
+    dir_rule.mkdir()
+
+    save_config(
+        Config(
+            mode="allowlist",
+            mode_rules=[
+                ModeRule(
+                    path=str(dir_rule),
+                    mode="allowlist",
+                    overrides=WorkspacePolicyOverride(
+                        allowlist=AllowlistOverride(commands=["pwd"])
+                    ),
+                )
+            ],
+        ),
+        cfg_path,
+    )
+    cm = ConfigManager(cfg_path)
+    wm = WorkspaceManager(cm)
+    am = ApprovalManager()
+    ipc = ControlSocketServer(
+        workspace_manager=wm,
+        config_manager=cm,
+        approval_manager=am,
+        socket_path=sock_path,
+    )
+    await ipc.start()
+    try:
+        ws_live, _ = wm.create_workspace(str(dir_live))
+        wm.set_workspace_policy_override(
+            ws_live.workspace_id,
+            policy_override=WorkspacePolicyOverride(
+                allowlist=AllowlistOverride(commands=["pwd"])
+            ),
+            update_policy=True,
+        )
+        ws_rule, _ = wm.create_workspace(str(dir_rule))
+
+        # Case 1: live workspace override commands -> always_allow updates live workspace only
+        task1 = asyncio.create_task(
+            am.request_approval(
+                workspace_id=ws_live.workspace_id,
+                cwd=str(dir_live),
+                command="uname -a",
+                reason="not in allowlist",
+                missing_commands=("uname",),
+                timeout_seconds=10,
+            )
+        )
+        await asyncio.sleep(0.05)
+        aid1 = am.list_pending()[0]["approval_id"]
+        resp1 = await send_control_request(
+            "resolve_approval",
+            {"approval_id": aid1, "decision": "always_allow"},
+            socket_path=sock_path,
+        )
+        assert resp1["ok"] is True
+        assert resp1["data"]["added_commands"] == ["uname"]
+        assert await task1 == ("always_allow", False)
+        assert "uname" in ws_live.effective_config(load_config(cfg_path)).allowlist.commands
+        assert "uname" not in load_config(cfg_path).allowlist.commands
+
+        # Case 2: ModeRule override commands -> always_allow updates that ModeRule in config.toml
+        task2 = asyncio.create_task(
+            am.request_approval(
+                workspace_id=ws_rule.workspace_id,
+                cwd=str(dir_rule),
+                command="whoami",
+                reason="not in allowlist",
+                missing_commands=("whoami",),
+                timeout_seconds=10,
+            )
+        )
+        await asyncio.sleep(0.05)
+        aid2 = am.list_pending()[0]["approval_id"]
+        resp2 = await send_control_request(
+            "resolve_approval",
+            {"approval_id": aid2, "decision": "always_allow"},
+            socket_path=sock_path,
+        )
+        assert resp2["ok"] is True
+        assert resp2["data"]["added_commands"] == ["whoami"]
+        assert await task2 == ("always_allow", False)
+        disk_cfg = load_config(cfg_path)
+        assert "whoami" not in disk_cfg.allowlist.commands
+        assert disk_cfg.mode_rules[0].overrides is not None
+        assert disk_cfg.mode_rules[0].overrides.allowlist is not None
+        assert "whoami" in (disk_cfg.mode_rules[0].overrides.allowlist.commands or [])
+    finally:
+        await ipc.stop()
+        wm.close_all()
+
+
+def test_ui_index_no_cache_and_build_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MCP_TERM_CONFIG_PATH", str(tmp_path / "config.toml"))
+    monkeypatch.setenv("MCP_TERM_DATA_DIR", str(tmp_path / "data"))
+    static_dir = tmp_path / "static"
+    static_dir.mkdir()
+    (static_dir / "index.html").write_text("<html><body>ok</body></html>", encoding="utf-8")
+
+    app = create_ui_app(static_dir=static_dir)
+    client = TestClient(app, base_url="http://127.0.0.1:8765")
+
+    r_html = client.get("/")
+    assert r_html.status_code == 200
+    assert r_html.headers.get("cache-control") == "no-cache"
+
+    r_ov = client.get("/api/overview")
+    assert r_ov.status_code == 200
+    body = r_ov.json()
+    assert isinstance(body.get("ui_build_id"), str)
+    assert body["ui_build_id"] != "none"

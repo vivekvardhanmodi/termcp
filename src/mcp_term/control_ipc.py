@@ -12,8 +12,23 @@ from typing import Any
 
 from mcp_term.approvals import ApprovalDecision, ApprovalManager
 from mcp_term.audit import log_audit
-from mcp_term.config import ConfigManager, get_data_dir, load_config, save_config
-from mcp_term.workspace import CrossWorkspaceError, WorkspaceManager, WorkspaceNotFoundError
+from mcp_term.config import (
+    ConfigManager,
+    WorkspacePolicyOverride,
+    get_data_dir,
+    load_config,
+    match_mode_rule,
+    save_config,
+    upsert_mode_rule,
+)
+from mcp_term.workspace import (
+    CrossWorkspaceError,
+    WorkspaceCapacityError,
+    WorkspaceKeyConflictError,
+    WorkspaceManager,
+    WorkspaceNotFoundError,
+    resolve_workspace_path,
+)
 
 logger = logging.getLogger("mcp_term.control_ipc")
 
@@ -202,16 +217,46 @@ class ControlSocketServer:
                     }
                 try:
                     if decision == "always_allow":
-                        cfg = load_config(self.cm.config_path)
-                        existing = set(cfg.allowlist.commands)
-                        for cmd in claimed.missing_commands:
-                            if cmd not in existing:
-                                cfg.allowlist.commands.append(cmd)
-                                existing.add(cmd)
-                                added_commands.append(cmd)
-                        if added_commands:
-                            save_config(cfg, self.cm.config_path)
-                            self.cm.get_config(force_reload=True)
+                        target_ws = self.wm._workspaces.get(claimed.workspace_id)
+                        if (
+                            target_ws is not None
+                            and not target_ws.closing
+                            and target_ws.policy_override is not None
+                            and target_ws.policy_override.allowlist is not None
+                            and target_ws.policy_override.allowlist.commands is not None
+                        ):
+                            cmds = list(target_ws.policy_override.allowlist.commands)
+                            existing = set(cmds)
+                            for cmd in claimed.missing_commands:
+                                if cmd not in existing:
+                                    cmds.append(cmd)
+                                    existing.add(cmd)
+                                    added_commands.append(cmd)
+                            if added_commands:
+                                new_al = target_ws.policy_override.allowlist.model_copy(
+                                    update={"commands": cmds}
+                                )
+                                target_ws.policy_override = target_ws.policy_override.model_copy(
+                                    update={"allowlist": new_al}
+                                )
+                        else:
+                            cfg = load_config(self.cm.config_path)
+                            target_list: list[str] = cfg.allowlist.commands
+                            if target_ws is not None and not target_ws.closing:
+                                matched = target_ws.resolve_mode_match(cfg)
+                                if matched.matched_rule_index is not None:
+                                    rule = cfg.mode_rules[matched.matched_rule_index]
+                                    if rule.overrides and rule.overrides.allowlist and rule.overrides.allowlist.commands is not None:
+                                        target_list = rule.overrides.allowlist.commands
+                            existing = set(target_list)
+                            for cmd in claimed.missing_commands:
+                                if cmd not in existing:
+                                    target_list.append(cmd)
+                                    existing.add(cmd)
+                                    added_commands.append(cmd)
+                            if added_commands:
+                                save_config(cfg, self.cm.config_path)
+                                self.cm.get_config(force_reload=True)
                 except Exception:
                     self.approval_manager.complete(claimed, "deny")
                     raise
@@ -245,6 +290,189 @@ class ControlSocketServer:
         if action == "list_workspaces":
             cfg, _ = self.cm.get_config()
             return {"ok": True, "data": {"workspaces": await self.wm.list_workspaces(cfg)}}
+
+        if action == "create_workspace":
+            raw_path = str(req.get("path") or "").strip()
+            raw_key = req.get("key")
+            key = str(raw_key).strip() if isinstance(raw_key, str) and raw_key.strip() else None
+            reuse_existing = bool(req.get("reuse_existing", False))
+            raw_mode = req.get("mode")
+            req_mode: Any = None
+            if raw_mode is not None and str(raw_mode).strip() != "":
+                cleaned_mode = str(raw_mode).strip().lower()
+                if cleaned_mode not in ("allowlist", "sandbox", "unrestricted"):
+                    return {
+                        "ok": False,
+                        "error": "Mode must be 'allowlist', 'sandbox', 'unrestricted', or null.",
+                    }
+                req_mode = cleaned_mode
+            save_as_rule = bool(req.get("save_as_rule", False))
+            parsed_override: WorkspacePolicyOverride | None = None
+            if req.get("policy_override") is not None:
+                try:
+                    parsed_override = WorkspacePolicyOverride.model_validate(
+                        req.get("policy_override")
+                    ).compact()
+                except Exception as exc:
+                    return {"ok": False, "error": f"Invalid policy_override: {exc}"}
+
+            async with self._config_lock:
+                cfg, _ = self.cm.get_config()
+                if save_as_rule:
+                    rule_mode = req_mode or cfg.mode
+                    dry_cfg = upsert_mode_rule(cfg, raw_path, rule_mode, parsed_override)
+                    dry_res = resolve_workspace_path(raw_path, dry_cfg)
+                    if not dry_res.allowed or dry_res.resolved_cwd is None:
+                        return {"ok": False, "error": dry_res.error or "Invalid workspace path."}
+                    rule_path = dry_res.host_root_path or raw_path
+                    disk_cfg = load_config(self.cm.config_path)
+                    updated_cfg = upsert_mode_rule(disk_cfg, rule_path, rule_mode, parsed_override)
+                    save_config(updated_cfg, self.cm.config_path)
+                    cfg, _ = self.cm.get_config(force_reload=True)
+                    res = resolve_workspace_path(raw_path, cfg)
+                else:
+                    if (
+                        req_mode == "sandbox"
+                        and cfg.mode != "sandbox"
+                        and match_mode_rule(raw_path, cfg).mode != "sandbox"
+                    ):
+                        return {
+                            "ok": False,
+                            "error": "Creating a sandbox workspace when default mode is not sandbox requires 'Save as path rule'.",
+                        }
+                    res = resolve_workspace_path(raw_path, cfg)
+
+                if not res.allowed or res.resolved_cwd is None:
+                    return {"ok": False, "error": res.error or "Invalid workspace path."}
+
+                try:
+                    ws, reattached = self.wm.create_workspace(
+                        res.resolved_cwd,
+                        key=key,
+                        reuse_existing=reuse_existing,
+                        host_root_path=res.host_root_path,
+                        sandbox_root=res.sandbox_root,
+                        is_sandbox=res.is_sandbox,
+                        pinned_sandbox_rule=res.pinned_sandbox_rule,
+                    )
+                except (WorkspaceCapacityError, WorkspaceKeyConflictError) as exc:
+                    return {"ok": False, "error": str(exc)}
+
+                if not save_as_rule:
+                    if (
+                        req_mode in ("allowlist", "unrestricted")
+                        and not ws.is_sandbox
+                        and ws.resolve_config_mode(cfg) != "sandbox"
+                    ):
+                        ws.mode_override = req_mode
+                    if parsed_override is not None:
+                        ws.policy_override = parsed_override
+
+            items = [
+                item
+                for item in await self.wm.list_workspaces(cfg)
+                if item["workspace_id"] == ws.workspace_id
+            ]
+            eff_mode = items[0]["effective_mode"] if items else ws.effective_config(cfg).mode
+            log_audit(
+                command=f"<control:create_workspace:{ws.root_path} mode={eff_mode}>",
+                mode=eff_mode,
+                allowed=True,
+                session_id="",
+                workspace_id=ws.workspace_id,
+                output=f"reattached={reattached} save_as_rule={save_as_rule}",
+                exit_code=0,
+                cwd=ws.shell_manager.cwd,
+                user="control-plane",
+                tool="control_plane",
+            )
+            return {
+                "ok": True,
+                "data": {
+                    "workspace": items[0] if items else None,
+                    "reattached": reattached,
+                },
+            }
+
+        if action == "set_workspace_policy":
+            workspace_id = str(req.get("workspace_id") or "")
+            update_mode = "mode" in req
+            update_policy = "policy_override" in req
+            save_as_rule = bool(req.get("save_as_rule", False))
+
+            req_mode_val: Any = None
+            if update_mode and req.get("mode") is not None:
+                cleaned_mode = str(req.get("mode")).strip().lower()
+                if cleaned_mode not in ("allowlist", "unrestricted"):
+                    return {
+                        "ok": False,
+                        "error": "Live ModeOverride only supports 'allowlist', 'unrestricted', or null.",
+                    }
+                req_mode_val = cleaned_mode
+
+            parsed_override_val: WorkspacePolicyOverride | None = None
+            if update_policy and req.get("policy_override") is not None:
+                try:
+                    parsed_override_val = WorkspacePolicyOverride.model_validate(
+                        req.get("policy_override")
+                    ).compact()
+                except Exception as exc:
+                    return {"ok": False, "error": f"Invalid policy_override: {exc}"}
+
+            async with self._config_lock:
+                try:
+                    if save_as_rule:
+                        ws = self.wm._get_explicit_workspace(workspace_id)
+                        cfg, _ = self.cm.get_config()
+                        rule_path = ws.host_root_path or ws.root_path
+                        if ws.is_sandbox or ws.resolve_config_mode(cfg) == "sandbox":
+                            rule_mode = "sandbox"
+                        else:
+                            rule_mode = (
+                                req_mode_val
+                                if (update_mode and req_mode_val is not None)
+                                else ws.effective_config(cfg).mode
+                            )
+                        rule_override = (
+                            parsed_override_val if update_policy else ws.policy_override
+                        )
+                        disk_cfg = load_config(self.cm.config_path)
+                        updated_cfg = upsert_mode_rule(disk_cfg, rule_path, rule_mode, rule_override)
+                        save_config(updated_cfg, self.cm.config_path)
+                        cfg, _ = self.cm.get_config(force_reload=True)
+                        ws.mode_override = None
+                        ws.policy_override = None
+                    else:
+                        ws = self.wm.set_workspace_policy_override(
+                            workspace_id,
+                            mode=req_mode_val,
+                            update_mode=update_mode,
+                            policy_override=parsed_override_val,
+                            update_policy=update_policy,
+                        )
+                        cfg, _ = self.cm.get_config()
+                except (WorkspaceNotFoundError, ValueError) as exc:
+                    return {"ok": False, "error": str(exc)}
+
+            items = [
+                item
+                for item in await self.wm.list_workspaces(cfg)
+                if item["workspace_id"] == ws.workspace_id
+            ]
+            eff_mode = items[0]["effective_mode"] if items else ws.effective_config(cfg).mode
+            log_audit(
+                command=f"<control:set_workspace_policy:{ws.workspace_id} mode={eff_mode} save_as_rule={save_as_rule}>",
+                mode=eff_mode,
+                allowed=True,
+                session_id="",
+                workspace_id=ws.workspace_id,
+                output=f"effective_mode={eff_mode}",
+                exit_code=0,
+                cwd=ws.shell_manager.cwd,
+                user="control-plane",
+                tool="control_plane",
+            )
+            return {"ok": True, "data": {"workspace": items[0] if items else None}}
 
         if action == "set_workspace_mode":
             workspace_id = str(req.get("workspace_id") or "")

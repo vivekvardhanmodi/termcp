@@ -18,6 +18,8 @@ from mcp_term.config import (
     DEFAULT_CONFIG_DIR,
     DEFAULT_DATA_DIR,
     ModeName,
+    ModeRuleMatch,
+    WorkspacePolicyOverride,
     config_for_workspace,
     get_config_path,
     get_data_dir,
@@ -303,8 +305,13 @@ def resolve_workspace_path(
             lexical_check=resolved,
         )
 
-    if can_match.mode == "allowlist" and config.allowlist.allowed_roots:
-        canonical_roots = _resolve_allowed_roots(config.allowlist.allowed_roots)
+    eff_allowlist_cfg = config_for_workspace(
+        config,
+        mode=can_match.mode,
+        rule_overrides=can_match.overrides,
+    )
+    if can_match.mode == "allowlist" and eff_allowlist_cfg.allowlist.allowed_roots:
+        canonical_roots = _resolve_allowed_roots(eff_allowlist_cfg.allowlist.allowed_roots)
         if not any(_is_within(resolved, root) for root in canonical_roots):
             return WorkspacePathResolution(
                 allowed=False,
@@ -417,17 +424,24 @@ class Workspace:
     is_sandbox: bool = False
     pinned_sandbox_rule: bool = False
     mode_override: Literal["allowlist", "unrestricted"] | None = None
+    policy_override: WorkspacePolicyOverride | None = None
 
-    def resolve_config_mode(self, base_config: Config) -> ModeName:
-        """Returns the Security Mode derived from global config and ModeRules (ignoring ModeOverride)."""
+    def resolve_mode_match(self, base_config: Config) -> ModeRuleMatch:
+        """Returns the ModeRuleMatch derived from global config and ModeRules."""
         if self.is_sandbox:
             target = self.host_root_path or self.sandbox_root or base_config.sandbox.workspace_dir
             matched = match_mode_rule(target, base_config)
             if self.pinned_sandbox_rule:
-                return matched.mode
-            return matched.mode if matched.matched_rule_root is not None else base_config.mode
+                return matched
+            if matched.matched_rule_root is not None:
+                return matched
+            return ModeRuleMatch(mode=base_config.mode, matched_rule_root=None, sandbox_root=None)
         target = self.host_root_path or self.root_path
-        return match_mode_rule(target, base_config).mode
+        return match_mode_rule(target, base_config)
+
+    def resolve_config_mode(self, base_config: Config) -> ModeName:
+        """Returns the Security Mode derived from global config and ModeRules (ignoring ModeOverride)."""
+        return self.resolve_mode_match(base_config).mode
 
     def validation_sandbox_root(self, base_config: Config) -> str | None:
         """Returns sandbox_root to check against config.sandbox.workspace_dir, or None when actively pinned."""
@@ -446,20 +460,35 @@ class Workspace:
 
     def effective_config(self, base_config: Config) -> Config:
         """Returns a Config view adjusted for this workspace's effective Security Mode and Sandbox Root."""
-        rule_mode = self.resolve_config_mode(base_config)
+        matched = self.resolve_mode_match(base_config)
+        rule_mode = matched.mode
         if self.is_sandbox:
             return config_for_workspace(
-                base_config, mode=rule_mode, sandbox_root=self.sandbox_root
+                base_config,
+                mode=rule_mode,
+                sandbox_root=self.sandbox_root,
+                rule_overrides=matched.overrides,
+                policy_override=self.policy_override,
             )
         # Newly configured sandbox ModeRules take precedence over a stale host ModeOverride.
         if rule_mode == "sandbox":
-            return config_for_workspace(base_config, mode="sandbox")
+            return config_for_workspace(
+                base_config,
+                mode="sandbox",
+                rule_overrides=matched.overrides,
+                policy_override=self.policy_override,
+            )
         eff_mode = (
             self.mode_override
             if self.mode_override is not None
             else rule_mode
         )
-        return config_for_workspace(base_config, mode=eff_mode)
+        return config_for_workspace(
+            base_config,
+            mode=eff_mode,
+            rule_overrides=matched.overrides,
+            policy_override=self.policy_override,
+        )
 
     def ensure_spillover_dir(self) -> Path:
         """Creates and returns this workspace's private spillover directory (0700)."""
@@ -742,6 +771,37 @@ class WorkspaceManager:
         ws.mode_override = mode
         return ws
 
+    def set_workspace_policy_override(
+        self,
+        workspace_id: str,
+        *,
+        mode: Literal["allowlist", "unrestricted"] | None = None,
+        update_mode: bool = False,
+        policy_override: WorkspacePolicyOverride | None = None,
+        update_policy: bool = False,
+    ) -> Workspace:
+        """Applies or clears live ModeOverride and/or WorkspacePolicyOverride on an active workspace."""
+        self.reap_expired()
+        ws = self._get_explicit_workspace(workspace_id)
+        cfg, _ = self._config_manager.get_config()
+        if update_mode:
+            if ws.is_sandbox or ws.resolve_config_mode(cfg) == "sandbox":
+                if mode is not None:
+                    raise ValueError(
+                        "Cannot switch a sandbox workspace (or a workspace governed by a sandbox ModeRule) "
+                        "to allowlist/unrestricted mid-flight. Close and reopen the workspace instead."
+                    )
+            elif mode is not None and mode not in ("allowlist", "unrestricted"):
+                raise ValueError(
+                    "Live ModeOverride only supports 'allowlist', 'unrestricted', or None (clear)."
+                )
+            ws.mode_override = mode
+        if update_policy:
+            ws.policy_override = (
+                policy_override.compact() if policy_override is not None else None
+            )
+        return ws
+
     async def list_workspaces(self, base_config: Config | None = None) -> list[dict[str, Any]]:
         """Returns live JSON-serializable snapshots for all active Task Workspaces."""
         self.reap_expired()
@@ -752,6 +812,7 @@ class WorkspaceManager:
         for ws in list(self._workspaces.values()):
             if ws.closing:
                 continue
+            matched = ws.resolve_mode_match(cfg)
             eff_cfg = ws.effective_config(cfg)
             created_at = ws.created_at if ws.created_at is not None else ws.last_used
             age_sec = max(0.0, now - created_at)
@@ -767,9 +828,24 @@ class WorkspaceManager:
                     "is_sandbox": ws.is_sandbox,
                     "sandbox_root": ws.sandbox_root,
                     "pinned_sandbox_rule": ws.pinned_sandbox_rule,
-                    "config_mode": ws.resolve_config_mode(cfg),
+                    "config_mode": matched.mode,
+                    "matched_rule_root": matched.matched_rule_root,
                     "mode_override": ws.mode_override,
                     "effective_mode": eff_cfg.mode,
+                    "rule_overrides": (
+                        matched.overrides.dump_compact() if matched.overrides is not None else None
+                    ),
+                    "policy_override": (
+                        ws.policy_override.dump_compact()
+                        if ws.policy_override is not None
+                        else None
+                    ),
+                    "effective_policy": {
+                        "allowlist": eff_cfg.allowlist.model_dump(),
+                        "sandbox": eff_cfg.sandbox.model_dump(),
+                        "unrestricted": eff_cfg.unrestricted.model_dump(),
+                        "shell": eff_cfg.shell.model_dump(),
+                    },
                     "in_flight": ws.in_flight,
                     "age_seconds": round(age_sec, 1),
                     "idle_seconds": round(idle_sec, 1),

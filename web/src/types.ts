@@ -1,8 +1,41 @@
 export type SecurityMode = "allowlist" | "sandbox" | "unrestricted";
 
+export interface AllowlistOverride {
+  commands?: string[] | null;
+  allow_cd?: boolean | null;
+  allow_redirects?: boolean | null;
+  allowed_roots?: string[] | null;
+  block_sudo?: boolean | null;
+  prompt_on_deny?: boolean | null;
+  approval_timeout_seconds?: number | null;
+}
+
+export interface SandboxOverride {
+  share_net?: boolean | null;
+  block_sudo?: boolean | null;
+}
+
+export interface UnrestrictedOverride {
+  block_sudo?: boolean | null;
+}
+
+export interface ShellOverride {
+  default_timeout_seconds?: number | null;
+  max_timeout_seconds?: number | null;
+  max_output_bytes?: number | null;
+}
+
+export interface WorkspacePolicyOverride {
+  allowlist?: AllowlistOverride | null;
+  sandbox?: SandboxOverride | null;
+  unrestricted?: UnrestrictedOverride | null;
+  shell?: ShellOverride | null;
+}
+
 export interface ModeRule {
   path: string;
   mode: SecurityMode;
+  overrides?: WorkspacePolicyOverride | null;
 }
 
 export interface AllowlistConfig {
@@ -122,6 +155,13 @@ export interface PtySessionInfo {
   age_seconds?: number;
 }
 
+export interface EffectiveWorkspacePolicy {
+  allowlist: AllowlistConfig;
+  sandbox: SandboxConfig;
+  unrestricted: UnrestrictedConfig;
+  shell: ShellConfig;
+}
+
 export interface WorkspaceInfo {
   workspace_id: string;
   key: string | null;
@@ -132,8 +172,12 @@ export interface WorkspaceInfo {
   sandbox_root: string | null;
   pinned_sandbox_rule: boolean;
   config_mode: SecurityMode;
+  matched_rule_root?: string | null;
   mode_override: "allowlist" | "unrestricted" | null;
   effective_mode: SecurityMode;
+  rule_overrides?: WorkspacePolicyOverride | null;
+  policy_override?: WorkspacePolicyOverride | null;
+  effective_policy?: EffectiveWorkspacePolicy;
   in_flight: number;
   age_seconds?: number;
   idle_seconds: number;
@@ -211,6 +255,7 @@ export interface OverviewSnapshot {
   config_warnings: string[];
   escape_binaries: string[];
   tool_metadata: ToolMetadata[];
+  ui_build_id?: string;
   ipc_connected: boolean;
   workspaces: WorkspaceInfo[];
   pending_approvals: PendingApproval[];

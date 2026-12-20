@@ -406,6 +406,14 @@ def create_ui_app(
         logs = read_serve_logs(tail=120)
         return cfg, secrets, summary, recent, logs
 
+    def _get_ui_build_id() -> str:
+        index_file = resolved_static / "index.html"
+        try:
+            st = index_file.stat()
+            return f"{st.st_mtime_ns}:{st.st_size}"
+        except OSError:
+            return "none"
+
     async def _build_overview(
         *, force_tunnel: bool = False, ui_client: bool = False
     ) -> dict[str, Any]:
@@ -427,6 +435,7 @@ def create_ui_app(
             "config_warnings": _config_warnings(cfg),
             "escape_binaries": sorted(SHELL_ESCAPE_BINARIES),
             "tool_metadata": get_tool_metadata(),
+            "ui_build_id": _get_ui_build_id(),
             "ipc_connected": ipc_connected,
             "workspaces": workspaces,
             "pending_approvals": pending_approvals,
@@ -677,6 +686,49 @@ def create_ui_app(
         connected, workspaces = await _fetch_workspaces_safe()
         return JSONResponse({"connected": connected, "workspaces": workspaces})
 
+    async def api_create_workspace(request: Request) -> JSONResponse:
+        try:
+            body = await _read_json_body(request)
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        raw_path = str(body.get("path") or "").strip()
+        if not raw_path:
+            return JSONResponse({"error": "Workspace path is required."}, status_code=400)
+        payload: dict[str, Any] = {
+            "path": raw_path,
+            "reuse_existing": bool(body.get("reuse_existing", False)),
+            "save_as_rule": bool(body.get("save_as_rule", False)),
+        }
+        if body.get("key") is not None:
+            payload["key"] = body.get("key")
+        if "mode" in body:
+            payload["mode"] = body.get("mode")
+        if "policy_override" in body:
+            payload["policy_override"] = body.get("policy_override")
+        return await _control_ipc_response("create_workspace", payload)
+
+    async def api_workspace_policy(request: Request) -> JSONResponse:
+        workspace_id = request.path_params["workspace_id"]
+        try:
+            body = await _read_json_body(request)
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        payload: dict[str, Any] = {
+            "workspace_id": workspace_id,
+            "save_as_rule": bool(body.get("save_as_rule", False)),
+        }
+        if "mode" in body:
+            raw_mode = body.get("mode")
+            if raw_mode is not None and raw_mode not in ("allowlist", "unrestricted"):
+                return JSONResponse(
+                    {"error": "Mode override must be 'allowlist', 'unrestricted', or null."},
+                    status_code=400,
+                )
+            payload["mode"] = raw_mode
+        if "policy_override" in body:
+            payload["policy_override"] = body.get("policy_override")
+        return await _control_ipc_response("set_workspace_policy", payload)
+
     async def api_workspace_mode(request: Request) -> JSONResponse:
         workspace_id = request.path_params["workspace_id"]
         try:
@@ -855,7 +907,7 @@ def create_ui_app(
                 pass
         index_file = resolved_static / "index.html"
         if index_file.is_file():
-            return FileResponse(index_file)
+            return FileResponse(index_file, headers={"Cache-Control": "no-cache"})
         return JSONResponse(
             {
                 "message": "Control Plane API is running, but the frontend bundle has not been built yet.",
@@ -881,7 +933,9 @@ def create_ui_app(
         Route("/api/tunnel/down", api_tunnel_down, methods=["POST"]),
         Route("/api/kill", api_panic_kill, methods=["POST"]),
         Route("/api/workspaces", api_workspaces, methods=["GET"]),
+        Route("/api/workspaces", api_create_workspace, methods=["POST"]),
         Route("/api/workspaces/reset-all", api_workspaces_reset_all, methods=["POST"]),
+        Route("/api/workspaces/{workspace_id}/policy", api_workspace_policy, methods=["POST"]),
         Route("/api/workspaces/{workspace_id}/mode", api_workspace_mode, methods=["POST"]),
         Route("/api/workspaces/{workspace_id}/close", api_workspace_close, methods=["POST"]),
         Route(

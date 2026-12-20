@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import tempfile
 import tomllib
-from typing import Literal, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 import tomli_w
@@ -73,9 +73,81 @@ def effective_tool_read_only(tool_name: str, overrides: dict[str, bool]) -> bool
     return tool_name in DEFAULT_READ_ONLY_TOOLS
 
 
+class AllowlistOverride(BaseModel):
+    commands: list[str] | None = None
+    allow_cd: bool | None = None
+    allow_redirects: bool | None = None
+    allowed_roots: list[str] | None = None
+    block_sudo: bool | None = None
+    prompt_on_deny: bool | None = None
+    approval_timeout_seconds: int | None = Field(default=None, ge=5, le=300)
+
+    def is_empty(self) -> bool:
+        return all(v is None for v in self.model_dump().values())
+
+
+class SandboxOverride(BaseModel):
+    share_net: bool | None = None
+    block_sudo: bool | None = None
+
+    def is_empty(self) -> bool:
+        return all(v is None for v in self.model_dump().values())
+
+
+class UnrestrictedOverride(BaseModel):
+    block_sudo: bool | None = None
+
+    def is_empty(self) -> bool:
+        return all(v is None for v in self.model_dump().values())
+
+
+class ShellOverride(BaseModel):
+    default_timeout_seconds: int | None = Field(default=None, ge=1, le=86400)
+    max_timeout_seconds: int | None = Field(default=None, ge=1, le=86400)
+    max_output_bytes: int | None = Field(default=None, ge=256)
+
+    @model_validator(mode="after")
+    def _validate_override_timeouts(self) -> "ShellOverride":
+        if (
+            self.default_timeout_seconds is not None
+            and self.max_timeout_seconds is not None
+            and self.default_timeout_seconds > self.max_timeout_seconds
+        ):
+            raise ValueError(
+                "shell.default_timeout_seconds must be <= shell.max_timeout_seconds."
+            )
+        return self
+
+    def is_empty(self) -> bool:
+        return all(v is None for v in self.model_dump().values())
+
+
+class WorkspacePolicyOverride(BaseModel):
+    allowlist: AllowlistOverride | None = None
+    sandbox: SandboxOverride | None = None
+    unrestricted: UnrestrictedOverride | None = None
+    shell: ShellOverride | None = None
+
+    def compact(self) -> "WorkspacePolicyOverride | None":
+        al = None if (self.allowlist is None or self.allowlist.is_empty()) else self.allowlist
+        sb = None if (self.sandbox is None or self.sandbox.is_empty()) else self.sandbox
+        un = None if (self.unrestricted is None or self.unrestricted.is_empty()) else self.unrestricted
+        sh = None if (self.shell is None or self.shell.is_empty()) else self.shell
+        if al is None and sb is None and un is None and sh is None:
+            return None
+        return WorkspacePolicyOverride(allowlist=al, sandbox=sb, unrestricted=un, shell=sh)
+
+    def dump_compact(self) -> dict[str, Any] | None:
+        compacted = self.compact()
+        if compacted is None:
+            return None
+        return compacted.model_dump(exclude_none=True)
+
+
 class ModeRule(BaseModel):
     path: str
     mode: ModeName
+    overrides: WorkspacePolicyOverride | None = None
 
     @field_validator("path")
     @classmethod
@@ -88,6 +160,13 @@ class ModeRule(BaseModel):
                 "ModeRule path must be an absolute path or start with '~/'."
             )
         return cleaned
+
+    @field_validator("overrides", mode="after")
+    @classmethod
+    def _compact_overrides(
+        cls, value: WorkspacePolicyOverride | None
+    ) -> WorkspacePolicyOverride | None:
+        return value.compact() if value is not None else None
 
 
 class AllowlistConfig(BaseModel):
@@ -174,6 +253,8 @@ class ModeRuleMatch(NamedTuple):
     mode: ModeName
     matched_rule_root: str | None
     sandbox_root: str | None
+    overrides: WorkspacePolicyOverride | None = None
+    matched_rule_index: int | None = None
 
 
 def safe_resolve_path(
@@ -204,9 +285,10 @@ def match_mode_rule(
 
     best_rule: ModeRule | None = None
     best_root: Path | None = None
+    best_index: int | None = None
     best_score: tuple[int, int] = (-1, -1)
 
-    for rule in config.mode_rules:
+    for idx, rule in enumerate(config.mode_rules):
         cleaned = rule.path.strip()
         if not cleaned or not (
             cleaned.startswith("/") or cleaned == "~" or cleaned.startswith("~/")
@@ -221,6 +303,7 @@ def match_mode_rule(
                 best_score = score
                 best_rule = rule
                 best_root = rule_root
+                best_index = idx
 
     if best_rule is None or best_root is None:
         return ModeRuleMatch(mode=config.mode, matched_rule_root=None, sandbox_root=None)
@@ -229,6 +312,8 @@ def match_mode_rule(
         mode=best_rule.mode,
         matched_rule_root=best_root_str,
         sandbox_root=best_root_str if best_rule.mode == "sandbox" else None,
+        overrides=best_rule.overrides.compact() if best_rule.overrides is not None else None,
+        matched_rule_index=best_index,
     )
 
 
@@ -240,22 +325,92 @@ def resolve_mode_rule(
     return matched.mode, matched.sandbox_root
 
 
+def apply_policy_override(
+    config: Config, override: WorkspacePolicyOverride | None
+) -> Config:
+    """Applies non-None fields from a WorkspacePolicyOverride onto a Config copy."""
+    if override is None:
+        return config
+    compacted = override.compact()
+    if compacted is None:
+        return config
+    updates: dict[str, Any] = {}
+    if compacted.allowlist is not None:
+        al_updates = compacted.allowlist.model_dump(exclude_none=True)
+        if al_updates:
+            updates["allowlist"] = config.allowlist.model_copy(update=al_updates)
+    if compacted.sandbox is not None:
+        sb_updates = compacted.sandbox.model_dump(exclude_none=True)
+        if sb_updates:
+            updates["sandbox"] = config.sandbox.model_copy(update=sb_updates)
+    if compacted.unrestricted is not None:
+        un_updates = compacted.unrestricted.model_dump(exclude_none=True)
+        if un_updates:
+            updates["unrestricted"] = config.unrestricted.model_copy(update=un_updates)
+    if compacted.shell is not None:
+        sh_updates = compacted.shell.model_dump(exclude_none=True)
+        if sh_updates:
+            eff_max = int(sh_updates.get("max_timeout_seconds", config.shell.max_timeout_seconds))
+            eff_default = int(
+                sh_updates.get("default_timeout_seconds", config.shell.default_timeout_seconds)
+            )
+            if eff_default > eff_max:
+                sh_updates["default_timeout_seconds"] = eff_max
+            updates["shell"] = config.shell.model_copy(update=sh_updates)
+    if not updates:
+        return config
+    return config.model_copy(update=updates)
+
+
+def upsert_mode_rule(
+    config: Config,
+    path: str,
+    mode: ModeName,
+    overrides: WorkspacePolicyOverride | None = None,
+) -> Config:
+    """Idempotently inserts or replaces a ModeRule for a normalized path."""
+    target = safe_resolve_path(path, follow_symlinks=True)
+    norm_path = str(target) if target is not None else path.strip()
+    new_rule = ModeRule(
+        path=norm_path,
+        mode=mode,
+        overrides=overrides.compact() if overrides is not None else None,
+    )
+    new_rules: list[ModeRule] = []
+    replaced = False
+    for existing in config.mode_rules:
+        ex_resolved = safe_resolve_path(existing.path, follow_symlinks=True)
+        if target is not None and ex_resolved is not None and ex_resolved == target:
+            if not replaced:
+                new_rules.append(new_rule)
+                replaced = True
+        else:
+            new_rules.append(existing)
+    if not replaced:
+        new_rules.append(new_rule)
+    return config.model_copy(update={"mode_rules": new_rules})
+
+
 def config_for_workspace(
     config: Config,
     *,
     mode: ModeName,
     sandbox_root: str | None = None,
+    rule_overrides: WorkspacePolicyOverride | None = None,
+    policy_override: WorkspacePolicyOverride | None = None,
 ) -> Config:
-    """Returns a Config view adjusted for a single workspace's effective mode and sandbox root."""
-    sandbox_changed = sandbox_root is not None and config.sandbox.workspace_dir != sandbox_root
-    if config.mode == mode and not sandbox_changed:
-        return config
+    """Returns a Config view adjusted for a single workspace's mode, sandbox root, and overrides."""
+    merged = apply_policy_override(config, rule_overrides)
+    merged = apply_policy_override(merged, policy_override)
+    sandbox_changed = sandbox_root is not None and merged.sandbox.workspace_dir != sandbox_root
+    if merged.mode == mode and not sandbox_changed:
+        return merged
     updates: dict[str, object] = {"mode": mode}
     if sandbox_changed and sandbox_root is not None:
-        updates["sandbox"] = config.sandbox.model_copy(
+        updates["sandbox"] = merged.sandbox.model_copy(
             update={"workspace_dir": sandbox_root}
         )
-    return config.model_copy(update=updates)
+    return merged.model_copy(update=updates)
 
 
 def load_config(path: Path | None = None) -> Config:
@@ -277,7 +432,7 @@ def save_config(config: Config, path: Path | None = None) -> Path:
     except OSError:
         pass
 
-    data = config.model_dump()
+    data = config.model_dump(exclude_none=True)
     toml_bytes = tomli_w.dumps(data).encode("utf-8")
 
     # Atomic write via temporary file in the same directory

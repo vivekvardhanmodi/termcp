@@ -4,6 +4,7 @@ import { api } from "../api";
 import type { McpTermConfig, OverviewSnapshot, SecurityMode, ToolMetadata } from "../types";
 import { formatDuration } from "../utils/duration";
 import { formatBytes, resolveDraftModeRule } from "../utils/policy";
+import { hasPolicyOverride } from "./WorkspacePolicyEditor";
 
 interface PolicyViewProps {
   snapshot: OverviewSnapshot;
@@ -526,7 +527,14 @@ export function PolicyView({
                 key={`${rule.path}-${idx}`}
                 className="px-3 py-2.5 flex flex-wrap items-center justify-between gap-2"
               >
-                <span className="mono text-sm break-all min-w-0">{rule.path}</span>
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <span className="mono text-sm break-all">{rule.path}</span>
+                  {hasPolicyOverride(rule.overrides) && (
+                    <span className="badge-info px-1.5 py-0.5 text-[11px]">
+                      Custom policy
+                    </span>
+                  )}
+                </div>
                 <div className="flex items-center gap-2 shrink-0">
                   <select
                     aria-label={`Security mode for ${rule.path}`}

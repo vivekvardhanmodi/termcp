@@ -8,6 +8,7 @@ import type {
   ServeStatus,
   TunnelStatus,
   WorkspaceInfo,
+  WorkspacePolicyOverride,
 } from "./types";
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -122,6 +123,37 @@ export const api = {
     return requestJson<{ killed_count: number; tunnel: TunnelStatus; serve: ServeStatus }>(
       "/api/kill",
       { method: "POST" },
+    );
+  },
+
+  createWorkspace(payload: {
+    path: string;
+    key?: string | null;
+    reuse_existing?: boolean;
+    mode?: SecurityMode | null;
+    policy_override?: WorkspacePolicyOverride | null;
+    save_as_rule?: boolean;
+  }) {
+    return requestJson<{ workspace: WorkspaceInfo; reattached: boolean }>("/api/workspaces", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  setWorkspacePolicy(
+    workspaceId: string,
+    payload: {
+      mode?: "allowlist" | "unrestricted" | null;
+      policy_override?: WorkspacePolicyOverride | null;
+      save_as_rule?: boolean;
+    },
+  ) {
+    return requestJson<{ workspace: WorkspaceInfo }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/policy`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
     );
   },
 

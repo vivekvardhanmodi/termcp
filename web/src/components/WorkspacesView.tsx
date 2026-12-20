@@ -1,10 +1,30 @@
 import { useEffect, useMemo, useState } from "react";
-import { FolderLock, OctagonX, Play, RefreshCw, TerminalSquare, Trash2 } from "lucide-react";
+import {
+  FolderLock,
+  FolderPlus,
+  OctagonX,
+  Play,
+  RefreshCw,
+  SlidersHorizontal,
+  TerminalSquare,
+  Trash2,
+} from "lucide-react";
 import { api } from "../api";
-import type { OverviewSnapshot, WorkspaceCommandStat, WorkspaceInfo } from "../types";
+import type {
+  OverviewSnapshot,
+  SecurityMode,
+  WorkspaceCommandStat,
+  WorkspaceInfo,
+  WorkspacePolicyOverride,
+} from "../types";
 import { formatDuration } from "../utils/duration";
 import type { CommandTelemetry } from "../utils/telemetry";
 import { ConfirmDialog } from "./ConfirmDialog";
+import {
+  WorkspacePolicyEditor,
+  compactPolicyOverride,
+  hasPolicyOverride,
+} from "./WorkspacePolicyEditor";
 
 interface WorkspacesViewProps {
   snapshot: OverviewSnapshot;
@@ -35,6 +55,18 @@ export function WorkspacesView({
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm>(null);
   const [snapshotAtMs, setSnapshotAtMs] = useState<number>(() => Date.now());
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  const [createOpen, setCreateOpen] = useState(false);
+  const [createPath, setCreatePath] = useState("");
+  const [createKey, setCreateKey] = useState("");
+  const [createMode, setCreateMode] = useState<SecurityMode | "auto">("auto");
+  const [createSaveRule, setCreateSaveRule] = useState(false);
+  const [createShowSettings, setCreateShowSettings] = useState(false);
+  const [createOverride, setCreateOverride] = useState<WorkspacePolicyOverride>({});
+
+  const [editingWsId, setEditingWsId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState<WorkspacePolicyOverride>({});
+  const [editModeDraft, setEditModeDraft] = useState<"allowlist" | "unrestricted" | "rule">("rule");
 
   const online = snapshot.serve.running && snapshot.ipc_connected;
   const serveHost = snapshot.serve.host || "127.0.0.1";
@@ -96,11 +128,101 @@ export function WorkspacesView({
     const modePayload = next === "rule" ? null : next;
     await runOp(`mode:${ws.workspace_id}`, async () => {
       await api.setWorkspaceMode(ws.workspace_id, modePayload);
+      if (editingWsId === ws.workspace_id) {
+        setEditModeDraft(next);
+      }
       return modePayload
         ? `Workspace ${ws.workspace_id} overridden to ${modePayload}.`
         : `Workspace ${ws.workspace_id} reverted to config rule (${ws.config_mode}).`;
     });
   }
+
+  function openWorkspaceSettings(ws: WorkspaceInfo) {
+    if (editingWsId === ws.workspace_id) {
+      setEditingWsId(null);
+      return;
+    }
+    const initial: WorkspacePolicyOverride = structuredClone(
+      ws.policy_override ?? ws.rule_overrides ?? {},
+    );
+    setEditDraft(initial);
+    setEditModeDraft(ws.mode_override ?? "rule");
+    setEditingWsId(ws.workspace_id);
+  }
+
+  async function handleCreateWorkspace() {
+    const cleanedPath = createPath.trim();
+    if (!cleanedPath) {
+      onNotify("Enter an absolute directory path (e.g. /home/user/project).", true);
+      return;
+    }
+    const modeVal = createMode === "auto" ? null : createMode;
+    const needsRuleForSandbox =
+      modeVal === "sandbox" && snapshot.config.mode !== "sandbox";
+    const saveAsRule = createSaveRule || needsRuleForSandbox;
+    const compacted = compactPolicyOverride(createOverride);
+
+    await runOp("create-workspace", async () => {
+      const res = await api.createWorkspace({
+        path: cleanedPath,
+        key: createKey.trim() || null,
+        reuse_existing: false,
+        mode: modeVal,
+        policy_override: compacted,
+        save_as_rule: saveAsRule,
+      });
+      setCreateOpen(false);
+      setCreatePath("");
+      setCreateKey("");
+      setCreateMode("auto");
+      setCreateSaveRule(false);
+      setCreateShowSettings(false);
+      setCreateOverride({});
+      const wid = res.workspace?.workspace_id ?? "workspace";
+      return saveAsRule
+        ? `Created workspace ${wid} and saved path rule.`
+        : `Created workspace ${wid}.`;
+    });
+  }
+
+  async function handleApplyWorkspacePolicy(ws: WorkspaceInfo, saveAsRule: boolean) {
+    const compacted = compactPolicyOverride(editDraft);
+    const isSandboxLocked = ws.is_sandbox || ws.config_mode === "sandbox";
+    const modePayload = isSandboxLocked
+      ? undefined
+      : editModeDraft === "rule"
+        ? null
+        : editModeDraft;
+    await runOp(`policy:${ws.workspace_id}`, async () => {
+      await api.setWorkspacePolicy(ws.workspace_id, {
+        ...(modePayload !== undefined ? { mode: modePayload } : {}),
+        policy_override: compacted,
+        save_as_rule: saveAsRule,
+      });
+      setEditingWsId(null);
+      return saveAsRule
+        ? `Saved path rule and updated ${ws.workspace_id}.`
+        : `Updated live settings for ${ws.workspace_id}.`;
+    });
+  }
+
+  async function handleResetWorkspacePolicy(ws: WorkspaceInfo) {
+    const isSandboxLocked = ws.is_sandbox || ws.config_mode === "sandbox";
+    await runOp(`policy-reset:${ws.workspace_id}`, async () => {
+      await api.setWorkspacePolicy(ws.workspace_id, {
+        ...(!isSandboxLocked ? { mode: null } : {}),
+        policy_override: null,
+        save_as_rule: false,
+      });
+      setEditingWsId(null);
+      return `Reset live overrides for ${ws.workspace_id}.`;
+    });
+  }
+
+  const createEffectiveMode: SecurityMode =
+    createMode === "auto" ? snapshot.config.mode : createMode;
+  const createSandboxRequiresRule =
+    createMode === "sandbox" && snapshot.config.mode !== "sandbox";
 
   async function handleStartServer() {
     await runOp("start-serve", async () => {
@@ -139,6 +261,15 @@ export function WorkspacesView({
           <div className="flex items-center gap-2">
             <button
               type="button"
+              className="btn-primary text-sm"
+              disabled={busyId !== null}
+              onClick={() => setCreateOpen((prev) => !prev)}
+            >
+              <FolderPlus className="w-4 h-4" aria-hidden="true" />
+              New Workspace
+            </button>
+            <button
+              type="button"
               className="btn-secondary text-sm"
               disabled={busyId !== null}
               onClick={() => runOp("refresh", async () => {})}
@@ -160,6 +291,139 @@ export function WorkspacesView({
           </div>
         )}
       </div>
+
+      {online && createOpen && (
+        <section
+          aria-label="Create Workspace"
+          className="card p-5 space-y-4 border-2"
+          style={{ borderColor: "var(--border-strong)" }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="text-base font-semibold tracking-tight">Create Workspace</h2>
+              <p className="text-xs" style={{ color: "var(--muted)" }}>
+                Create an isolated workspace with its own mode and permissions without changing
+                global defaults or other workspaces.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="sm:col-span-2 space-y-1">
+              <label htmlFor="create-ws-path" className="block text-xs font-medium">
+                Directory Path
+              </label>
+              <input
+                id="create-ws-path"
+                type="text"
+                placeholder="/home/user/Projects/my-app"
+                className="input-ctrl mono text-sm"
+                disabled={busyId !== null}
+                value={createPath}
+                onChange={(e) => setCreatePath(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1">
+              <label htmlFor="create-ws-key" className="block text-xs font-medium">
+                Optional Key
+              </label>
+              <input
+                id="create-ws-key"
+                type="text"
+                placeholder="e.g. my-app"
+                className="input-ctrl mono text-sm"
+                disabled={busyId !== null}
+                value={createKey}
+                onChange={(e) => setCreateKey(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-end gap-4">
+            <div className="space-y-1">
+              <label htmlFor="create-ws-mode" className="block text-xs font-medium">
+                Security Mode
+              </label>
+              <select
+                id="create-ws-mode"
+                className="input-ctrl w-auto min-w-52 text-xs py-1.5 min-h-9 h-9 mono"
+                disabled={busyId !== null}
+                value={createMode}
+                onChange={(e) => {
+                  const next = e.target.value as SecurityMode | "auto";
+                  setCreateMode(next);
+                  if (next === "sandbox" && snapshot.config.mode !== "sandbox") {
+                    setCreateSaveRule(true);
+                  }
+                }}
+              >
+                <option value="auto">Auto (default: {snapshot.config.mode})</option>
+                <option value="allowlist">allowlist</option>
+                <option value="sandbox">sandbox</option>
+                <option value="unrestricted">unrestricted</option>
+              </select>
+            </div>
+
+            <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer pb-2">
+              <input
+                type="checkbox"
+                disabled={busyId !== null || createSandboxRequiresRule}
+                checked={createSaveRule || createSandboxRequiresRule}
+                onChange={(e) => setCreateSaveRule(e.target.checked)}
+              />
+              <span>
+                Save as persistent Path Rule
+                {createSandboxRequiresRule ? " (required for sandbox)" : ""}
+              </span>
+            </label>
+
+            <button
+              type="button"
+              className="btn-secondary text-xs min-h-8 h-8 px-2.5 ml-auto"
+              onClick={() => setCreateShowSettings((prev) => !prev)}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
+              {createShowSettings ? "Hide Custom Settings" : "Custom Settings"}
+            </button>
+          </div>
+
+          {createShowSettings && (
+            <div
+              className="p-4 rounded-lg border"
+              style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
+            >
+              <WorkspacePolicyEditor
+                effectiveMode={createEffectiveMode}
+                baseConfig={snapshot.config}
+                escapeBinaries={snapshot.escape_binaries}
+                value={createOverride}
+                onChange={setCreateOverride}
+                disabled={busyId !== null}
+                idPrefix="create-ws"
+              />
+            </div>
+          )}
+
+          <div className="flex flex-wrap justify-end gap-2 pt-1">
+            <button
+              type="button"
+              className="btn-secondary text-sm"
+              disabled={busyId !== null}
+              onClick={() => setCreateOpen(false)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn-primary text-sm"
+              disabled={busyId !== null || !createPath.trim()}
+              onClick={handleCreateWorkspace}
+            >
+              {busyId === "create-workspace" ? "Creating..." : "Create Workspace"}
+            </button>
+          </div>
+        </section>
+      )}
 
       {!online ? (
         <div className="space-y-4">
@@ -220,9 +484,19 @@ export function WorkspacesView({
           )}
         </div>
       ) : snapshot.workspaces.length === 0 ? (
-        <div className="card p-8 text-center text-sm" style={{ color: "var(--muted)" }}>
-          No active Task Workspaces right now. They appear automatically when an AI client calls{" "}
-          <code>create_workspace</code>.
+        <div className="card p-8 text-center space-y-3 text-sm" style={{ color: "var(--muted)" }}>
+          <p>
+            No active Task Workspaces right now. Create one here or let an AI client call{" "}
+            <code>create_workspace</code>.
+          </p>
+          <button
+            type="button"
+            className="btn-primary text-sm"
+            onClick={() => setCreateOpen(true)}
+          >
+            <FolderPlus className="w-4 h-4" aria-hidden="true" />
+            New Workspace
+          </button>
         </div>
       ) : (
         <div className="space-y-4">
@@ -241,6 +515,9 @@ export function WorkspacesView({
               ? ws.ttl_remaining_seconds
               : Math.max(0, ws.ttl_remaining_seconds - elapsedSec);
             const ttlLow = wsTtl < 300;
+            const hasCustomPolicy =
+              hasPolicyOverride(ws.policy_override) || hasPolicyOverride(ws.rule_overrides);
+            const isEditing = editingWsId === ws.workspace_id;
             return (
               <article key={ws.workspace_id} className="card p-5 space-y-4">
                 <div className="flex flex-wrap items-start justify-between gap-3">
@@ -255,6 +532,13 @@ export function WorkspacesView({
                       {ws.mode_override && (
                         <span className="badge-warning px-2 py-0.5">
                           Override (rule: {ws.config_mode})
+                        </span>
+                      )}
+                      {hasCustomPolicy && (
+                        <span className="badge-info px-2 py-0.5">
+                          {hasPolicyOverride(ws.policy_override)
+                            ? "Custom live policy"
+                            : "Custom rule policy"}
                         </span>
                       )}
                       {ws.key && (
@@ -308,6 +592,18 @@ export function WorkspacesView({
 
                     <button
                       type="button"
+                      className={`btn-secondary min-h-8 h-8 px-2.5 py-1 text-xs ${
+                        isEditing ? "border-strong" : ""
+                      }`}
+                      disabled={busyId !== null}
+                      onClick={() => openWorkspaceSettings(ws)}
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
+                      Settings
+                    </button>
+
+                    <button
+                      type="button"
                       className="btn-secondary min-h-8 h-8 px-2.5 py-1 text-xs text-danger"
                       disabled={busyId !== null}
                       onClick={() => {
@@ -326,6 +622,71 @@ export function WorkspacesView({
                     </button>
                   </div>
                 </div>
+
+                {isEditing && (
+                  <div
+                    className="p-4 rounded-lg border space-y-4"
+                    style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-semibold">
+                          Workspace Permissions &amp; Settings
+                        </h3>
+                        <p className="text-xs" style={{ color: "var(--muted)" }}>
+                          Applies only to <code className="mono">{ws.workspace_id}</code> (or save
+                          as a Path Rule for{" "}
+                          <code className="mono">{ws.host_root_path || ws.root_path}</code>).
+                        </p>
+                      </div>
+                    </div>
+
+                    <WorkspacePolicyEditor
+                      effectiveMode={
+                        ws.is_sandbox || ws.config_mode === "sandbox"
+                          ? "sandbox"
+                          : editModeDraft === "rule"
+                            ? ws.config_mode
+                            : editModeDraft
+                      }
+                      baseConfig={snapshot.config}
+                      escapeBinaries={snapshot.escape_binaries}
+                      value={editDraft}
+                      onChange={setEditDraft}
+                      disabled={busyId !== null}
+                      idPrefix={`ws-${ws.workspace_id}`}
+                    />
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t" style={{ borderColor: "var(--border)" }}>
+                      <button
+                        type="button"
+                        className="btn-secondary text-xs min-h-8 h-8 px-2.5"
+                        disabled={busyId !== null}
+                        onClick={() => handleResetWorkspacePolicy(ws)}
+                      >
+                        Reset Live Overrides
+                      </button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          className="btn-secondary text-xs min-h-8 h-8 px-3"
+                          disabled={busyId !== null}
+                          onClick={() => handleApplyWorkspacePolicy(ws, true)}
+                        >
+                          Save as Path Rule
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-primary text-xs min-h-8 h-8 px-3"
+                          disabled={busyId !== null}
+                          onClick={() => handleApplyWorkspacePolicy(ws, false)}
+                        >
+                          Apply to Workspace
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
 
                 {/* 4-Cell Telemetry Strip */}
                 <div
