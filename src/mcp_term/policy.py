@@ -241,24 +241,45 @@ def inspect_mode1_command(
                 )
             continue
 
-        # Check allow_cd
+        # Check cd: enforce allowed_roots hard-block unconditionally before allow_cd
         if clean_cmd_name == "cd":
-            if not allowlist_cfg.allow_cd:
-                if non_addable_error is None:
-                    non_addable_error = "Command 'cd' is disabled by policy"
-                continue
-
-            # Verify cd targets against allowed_roots (hard-block directory escape)
+            static_arg_types = {
+                "word",
+                "string",
+                "string_content",
+                "raw_string",
+                "concatenation",
+                "number",
+                '"',
+                "'",
+            }
             args: list[str] = []
+            has_dynamic_cd_arg = False
             for child in cmd_node.children:
-                if child != cmd_name_node and child.type in (
-                    "word",
-                    "string",
-                    "raw_string",
-                    "concatenation",
-                ):
+                if child == cmd_name_node:
+                    continue
+                # Walk all descendants of each argument child to catch expansions/substitutions
+                sub_stack = [child]
+                while sub_stack:
+                    sub = sub_stack.pop()
+                    if sub.type not in static_arg_types:
+                        has_dynamic_cd_arg = True
+                        break
+                    sub_stack.extend(sub.children)
+                if has_dynamic_cd_arg:
+                    break
+                if child.type in ("word", "string", "raw_string", "concatenation", "number"):
                     args.append(child.text.decode("utf-8"))
 
+            if allowlist_cfg.allowed_roots and has_dynamic_cd_arg:
+                return Mode1Inspection(
+                    False,
+                    "Directory boundary violation: dynamic 'cd' target is forbidden when allowed_roots is configured",
+                    False,
+                    (),
+                )
+
+            # Verify static cd targets against allowed_roots (hard-block directory escape)
             # cd takes at most one directory target (ignoring options like -L, -P if any)
             target_arg = None
             after_double_dash = False
@@ -307,6 +328,10 @@ def inspect_mode1_command(
                         False,
                         (),
                     )
+            if not allowlist_cfg.allow_cd:
+                if non_addable_error is None:
+                    non_addable_error = "Command 'cd' is disabled by policy"
+                continue
             if cmd_name != clean_cmd_name and non_addable_error is None:
                 non_addable_error = f"Quoted or escaped command name is forbidden: '{cmd_name}'"
         else:

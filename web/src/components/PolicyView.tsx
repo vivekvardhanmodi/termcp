@@ -128,6 +128,7 @@ export function PolicyView({
   const defaultModeHeadingId = useId();
   const stickySentinelRef = useRef<HTMLDivElement | null>(null);
   const [isSticky, setIsSticky] = useState(false);
+  const prevSavedAllowlistRef = useRef<string[]>(snapshot.config.allowlist.commands);
   const [draft, setDraft] = useState<McpTermConfig>(() => structuredClone(snapshot.config));
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -165,7 +166,25 @@ export function PolicyView({
   useEffect(() => {
     if (!dirty) {
       setDraft(structuredClone(snapshot.config));
+    } else {
+      // Merge commands added externally (e.g., via Always Allow in ApprovalDialog) into a dirty draft.
+      const prevSet = new Set(prevSavedAllowlistRef.current);
+      const newlyAdded = snapshot.config.allowlist.commands.filter((cmd) => !prevSet.has(cmd));
+      if (newlyAdded.length > 0) {
+        setDraft((prev) => {
+          const next = structuredClone(prev);
+          const draftSet = new Set(next.allowlist.commands);
+          for (const cmd of newlyAdded) {
+            if (!draftSet.has(cmd)) {
+              next.allowlist.commands.push(cmd);
+              draftSet.add(cmd);
+            }
+          }
+          return next;
+        });
+      }
     }
+    prevSavedAllowlistRef.current = snapshot.config.allowlist.commands;
   }, [snapshot.config, dirty]);
 
   useEffect(() => {
@@ -194,7 +213,9 @@ export function PolicyView({
       ? Boolean(toolOverrides[tool.name])
       : tool.default_read_only;
   const readOnlyCount = toolMetadata.filter(effectiveReadOnly).length;
-  const overrideCount = Object.keys(toolOverrides).length;
+  const overrideCount = toolMetadata.filter(
+    (tool) => effectiveReadOnly(tool) !== tool.default_read_only,
+  ).length;
 
   const timeoutOrderInvalid =
     draft.shell.default_timeout_seconds > draft.shell.max_timeout_seconds;
@@ -217,14 +238,14 @@ export function PolicyView({
     draft.allowlist.approval_timeout_seconds > 300
       ? "Must be between 5s and 300s."
       : null;
-  const hasLimitErrors = Boolean(
+  const hasShellWorkspaceLimitErrors = Boolean(
     defaultTimeoutError ||
       maxTimeoutError ||
       maxOutputBytesError ||
       maxWorkspacesError ||
-      idleTtlError ||
-      approvalTimeoutError,
+      idleTtlError,
   );
+  const hasLimitErrors = Boolean(hasShellWorkspaceLimitErrors || approvalTimeoutError);
 
   function updateDraft(updater: (prev: McpTermConfig) => McpTermConfig) {
     setDirty(true);
@@ -238,7 +259,7 @@ export function PolicyView({
       setOpenSections((prev) => ({
         ...prev,
         allowlist: approvalTimeoutError ? true : prev.allowlist,
-        limits: approvalTimeoutError ? prev.limits : true,
+        limits: hasShellWorkspaceLimitErrors ? true : prev.limits,
       }));
       onNotify(
         defaultTimeoutError ||

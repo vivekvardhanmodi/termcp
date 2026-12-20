@@ -45,6 +45,10 @@ def test_tools_config_validates_tool_names() -> None:
     cfg = ToolsConfig(read_only_overrides={"exec_command": True, "read_file": False})
     assert cfg.read_only_overrides == {"exec_command": True, "read_file": False}
 
+    # Default-matching entries are pruned automatically
+    pruned = ToolsConfig(read_only_overrides={"read_file": True, "exec_command": False})
+    assert pruned.read_only_overrides == {}
+
     with pytest.raises(ValueError, match="Unknown MCP tool name"):
         ToolsConfig(read_only_overrides={"not_a_real_tool": True})
 
@@ -132,12 +136,21 @@ def test_inspect_mode1_command_classification(tmp_path: Path) -> None:
         "cd /etc",
         "'cd' /etc",
         '"cd" /etc',
+        "cd $ROOT",
+        'cd "$HOME/.."',
+        "cd $(echo /etc)",
         "ls |",
     ]:
         rh = inspect_mode1_command(hard_cmd, cfg, cwd=str(tmp_path))
         assert rh.allowed is False
         assert rh.promptable is False, f"Expected hard block for {hard_cmd!r}, got {rh}"
         assert rh.missing_commands == ()
+
+    # allow_cd=False still enforces allowed_roots hard-block first
+    cfg.allowlist.allow_cd = False
+    rcd_disabled_escape = inspect_mode1_command("cd /etc", cfg, cwd=str(tmp_path))
+    assert rcd_disabled_escape.allowed is False
+    assert rcd_disabled_escape.promptable is False
 
 
 @pytest.mark.asyncio

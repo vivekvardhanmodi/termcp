@@ -17,6 +17,7 @@ export function ApprovalDialog({
   onRefresh,
 }: ApprovalDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const denyBtnRef = useRef<HTMLButtonElement>(null);
   const titleId = useId();
   const [busyDecision, setBusyDecision] = useState<
     "deny" | "allow_once" | "always_allow" | null
@@ -37,6 +38,12 @@ export function ApprovalDialog({
       el.returnValue = "";
     }
   }, [open]);
+
+  useEffect(() => {
+    if (open && current) {
+      denyBtnRef.current?.focus();
+    }
+  }, [open, current?.approval_id]);
 
   useEffect(() => {
     if (!open) return;
@@ -157,6 +164,7 @@ export function ApprovalDialog({
 
           <div className="flex flex-wrap justify-end gap-2 pt-2">
             <button
+              ref={denyBtnRef}
               type="button"
               className="btn-danger text-sm"
               autoFocus

@@ -153,7 +153,8 @@ class ToolsConfig(BaseModel):
             name = str(key).strip()
             if name not in valid:
                 raise ValueError(f"Unknown MCP tool name '{name}' in tools.read_only_overrides.")
-            cleaned[name] = bool(flag)
+            if bool(flag) != (name in DEFAULT_READ_ONLY_TOOLS):
+                cleaned[name] = bool(flag)
         return cleaned
 
 
