@@ -286,8 +286,9 @@ def register_shell_tools(mcp: FastMCP, ctx: ToolContext) -> None:
                                     missing_commands=inspection.missing_commands,
                                     timeout_seconds=timeout_s,
                                     user=user_email,
+                                    notify=ws_config.allowlist.desktop_notifications,
                                 )
-                                if decision in ("allow_once", "always_allow"):
+                                if decision in ("allow_once", "allow_workspace", "always_allow"):
                                     approved_for_call = True
                                 else:
                                     deny_err = (

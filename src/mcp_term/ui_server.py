@@ -775,9 +775,9 @@ def create_ui_app(
         except Exception as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         decision = str(body.get("decision") or "").strip().lower()
-        if decision not in ("deny", "allow_once", "always_allow"):
+        if decision not in ("deny", "allow_once", "allow_workspace", "always_allow"):
             return JSONResponse(
-                {"error": "Decision must be 'deny', 'allow_once', or 'always_allow'."},
+                {"error": "Decision must be 'deny', 'allow_once', 'allow_workspace', or 'always_allow'."},
                 status_code=400,
             )
         return await _control_ipc_response(

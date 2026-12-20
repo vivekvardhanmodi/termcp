@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+import inspect
+import os
+import shutil
 import time
-from typing import Any, Literal
+from typing import Any, Awaitable, Callable, Literal
 import uuid
 
-ApprovalDecision = Literal["deny", "allow_once", "always_allow"]
+ApprovalDecision = Literal["deny", "allow_once", "allow_workspace", "always_allow"]
+ApprovalNotifier = Callable[["PendingApproval"], Awaitable[None] | None]
 
 
 @dataclass
@@ -45,13 +49,59 @@ class PendingApproval:
         }
 
 
+async def send_desktop_notification(item: PendingApproval) -> None:
+    """Best-effort Linux desktop notification via notify-send when an approval is queued."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    if not (
+        os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+        or os.environ.get("WAYLAND_DISPLAY")
+        or os.environ.get("DISPLAY")
+    ):
+        return
+    notify_bin = shutil.which("notify-send")
+    if not notify_bin:
+        return
+    cmd_preview = item.command.strip().replace("\n", " ")
+    if len(cmd_preview) > 120:
+        cmd_preview = cmd_preview[:117] + "..."
+    timeout_ms = max(5000, min(int((item.expires_at - item.created_at) * 1000), 15000))
+    title = "mcp-term: Allowlist Approval Required"
+    body = f"[{item.workspace_id}] {cmd_preview}\nOpen Control Plane UI to approve or deny."
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            notify_bin,
+            "-a",
+            "mcp-term",
+            "-u",
+            "critical",
+            "-t",
+            str(timeout_ms),
+            "--",
+            title,
+            body,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await asyncio.wait_for(proc.wait(), timeout=3.0)
+    except Exception:
+        pass
+
+
 class ApprovalManager:
     """Tracks Control Plane UI liveness and coordinates interactive allowlist approvals."""
 
-    def __init__(self, *, ui_active_ttl_seconds: float = 6.0) -> None:
+    def __init__(
+        self,
+        *,
+        ui_active_ttl_seconds: float = 6.0,
+        notifier: ApprovalNotifier | None = send_desktop_notification,
+    ) -> None:
         self._ui_active_ttl_seconds = max(1.0, float(ui_active_ttl_seconds))
         self._last_ui_seen: float | None = None
         self._pending: dict[str, PendingApproval] = {}
+        self._notifier = notifier
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
 
     def mark_ui_active(self) -> None:
         """Records that a live Control Plane UI client is polling/connected."""
@@ -95,6 +145,7 @@ class ApprovalManager:
         missing_commands: tuple[str, ...],
         timeout_seconds: float,
         user: str | None = None,
+        notify: bool = True,
     ) -> tuple[ApprovalDecision, bool]:
         """Registers a pending approval and awaits a user decision or timeout.
 
@@ -120,6 +171,18 @@ class ApprovalManager:
             _loop=loop,
         )
         self._pending[approval_id] = item
+        if notify and self._notifier is not None:
+            async def _run_notify() -> None:
+                try:
+                    res = self._notifier(item)
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception:
+                    pass
+
+            task = loop.create_task(_run_notify())
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
         try:
             decision = await asyncio.wait_for(future, timeout=timeout)
             return decision, False
@@ -137,9 +200,9 @@ class ApprovalManager:
         item = self._pending.get(approval_id)
         if item is None:
             return None
-        if decision == "always_allow" and not item.missing_commands:
+        if decision in ("allow_workspace", "always_allow") and not item.missing_commands:
             raise ValueError(
-                "Always Allow is only available when the command is blocked solely by unlisted command names."
+                "Allow for Workspace and Always Allow are only available when the command is blocked solely by unlisted command names."
             )
         if item.future.done():
             self._pending.pop(approval_id, None)

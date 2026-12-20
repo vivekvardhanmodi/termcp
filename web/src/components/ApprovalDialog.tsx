@@ -10,6 +10,10 @@ interface ApprovalDialogProps {
   onRefresh: () => Promise<boolean>;
 }
 
+type ApprovalDecision = "deny" | "allow_once" | "allow_workspace" | "always_allow";
+
+const DEFAULT_DOC_TITLE = "mcp-term — Control Plane";
+
 export function ApprovalDialog({
   pendingApprovals,
   escapeBinaries,
@@ -18,10 +22,9 @@ export function ApprovalDialog({
 }: ApprovalDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const denyBtnRef = useRef<HTMLButtonElement>(null);
+  const notifiedIdsRef = useRef<Set<string>>(new Set());
   const titleId = useId();
-  const [busyDecision, setBusyDecision] = useState<
-    "deny" | "allow_once" | "always_allow" | null
-  >(null);
+  const [busyDecision, setBusyDecision] = useState<ApprovalDecision | null>(null);
   const [nowSec, setNowSec] = useState(() => Date.now() / 1000);
 
   const current = pendingApprovals[0] ?? null;
@@ -52,6 +55,44 @@ export function ApprovalDialog({
     return () => window.clearInterval(id);
   }, [open, current?.approval_id]);
 
+  useEffect(() => {
+    if (pendingApprovals.length > 0) {
+      document.title = `(${pendingApprovals.length}) Approval Required — mcp-term`;
+    } else {
+      document.title = DEFAULT_DOC_TITLE;
+    }
+    return () => {
+      document.title = DEFAULT_DOC_TITLE;
+    };
+  }, [pendingApprovals.length]);
+
+  useEffect(() => {
+    const activeIds = new Set(pendingApprovals.map((item) => item.approval_id));
+    for (const id of notifiedIdsRef.current) {
+      if (!activeIds.has(id)) {
+        notifiedIdsRef.current.delete(id);
+      }
+    }
+    if (typeof Notification === "undefined" || Notification.permission !== "granted") {
+      return;
+    }
+    for (const item of pendingApprovals) {
+      if (notifiedIdsRef.current.has(item.approval_id)) continue;
+      notifiedIdsRef.current.add(item.approval_id);
+      if (!document.hidden) continue;
+      const summary = item.command.length > 120 ? `${item.command.slice(0, 117)}...` : item.command;
+      const notice = new Notification("mcp-term: Approval Required", {
+        body: `${item.workspace_id}: ${summary}`,
+        tag: item.approval_id,
+        requireInteraction: true,
+      });
+      notice.onclick = () => {
+        window.focus();
+        notice.close();
+      };
+    }
+  }, [pendingApprovals]);
+
   const escapeSet = new Set(escapeBinaries);
   const riskyMissing = current
     ? current.missing_commands.filter((cmd) => escapeSet.has(cmd))
@@ -60,7 +101,7 @@ export function ApprovalDialog({
     ? Math.max(0, Math.ceil(current.expires_at - nowSec))
     : 0;
 
-  async function decide(decision: "deny" | "allow_once" | "always_allow") {
+  async function decide(decision: ApprovalDecision) {
     if (!current || busyDecision !== null) return;
     setBusyDecision(decision);
     try {
@@ -69,11 +110,18 @@ export function ApprovalDialog({
         onNotify("Denied command.");
       } else if (decision === "allow_once") {
         onNotify("Allowed command once.");
+      } else if (decision === "allow_workspace") {
+        const added = res.added_commands.join(", ");
+        onNotify(
+          added
+            ? `Allowed for this workspace session: ${added}`
+            : "Allowed for this workspace session.",
+        );
       } else {
         const added = res.added_commands.join(", ");
         onNotify(
           added
-            ? `Allowed and added to allowlist: ${added}`
+            ? `Allowed and saved to allowlist: ${added}`
             : "Allowed command.",
         );
       }
@@ -150,15 +198,16 @@ export function ApprovalDialog({
               <div>
                 <strong>Shell-escape binary:</strong>{" "}
                 <span className="mono">{riskyMissing.join(", ")}</span> can invoke arbitrary
-                commands if added to the permanent allowlist.
+                commands if added to the allowlist.
               </div>
             </div>
           )}
 
           {!current.can_always_allow && (
             <p className="text-xs" style={{ color: "var(--muted)" }}>
-              Always Allow is unavailable because this command uses syntax or path rules outside
-              the simple command allowlist. You can still allow this invocation once.
+              Workspace and permanent allow options are unavailable because this command uses
+              syntax or path rules outside the simple command allowlist. You can still allow this
+              invocation once.
             </p>
           )}
 
@@ -182,16 +231,28 @@ export function ApprovalDialog({
               {busyDecision === "allow_once" ? "Allowing..." : "Allow Once"}
             </button>
             {current.can_always_allow && (
-              <button
-                type="button"
-                className="btn-primary text-sm"
-                disabled={busyDecision !== null}
-                onClick={() => decide("always_allow")}
-              >
-                {busyDecision === "always_allow"
-                  ? "Saving..."
-                  : `Always Allow (${current.missing_commands.join(", ")})`}
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="btn-secondary text-sm"
+                  disabled={busyDecision !== null}
+                  onClick={() => decide("allow_workspace")}
+                >
+                  {busyDecision === "allow_workspace"
+                    ? "Allowing..."
+                    : `Allow for Workspace (${current.missing_commands.join(", ")})`}
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary text-sm"
+                  disabled={busyDecision !== null}
+                  onClick={() => decide("always_allow")}
+                >
+                  {busyDecision === "always_allow"
+                    ? "Saving..."
+                    : `Always Allow (${current.missing_commands.join(", ")})`}
+                </button>
+              </>
             )}
           </div>
         </div>

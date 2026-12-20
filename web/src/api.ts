@@ -190,10 +190,13 @@ export const api = {
     });
   },
 
-  resolveApproval(approvalId: string, decision: "deny" | "allow_once" | "always_allow") {
+  resolveApproval(
+    approvalId: string,
+    decision: "deny" | "allow_once" | "allow_workspace" | "always_allow",
+  ) {
     return requestJson<{
       approval_id: string;
-      decision: "deny" | "allow_once" | "always_allow";
+      decision: "deny" | "allow_once" | "allow_workspace" | "always_allow";
       added_commands: string[];
     }>(
       `/api/approvals/${encodeURIComponent(approvalId)}/resolve`,

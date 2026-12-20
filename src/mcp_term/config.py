@@ -189,6 +189,7 @@ class AllowlistConfig(BaseModel):
     block_sudo: bool = True
     prompt_on_deny: bool = True
     approval_timeout_seconds: int = Field(default=60, ge=5, le=300)
+    desktop_notifications: bool = True
 
 
 class SandboxConfig(BaseModel):

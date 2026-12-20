@@ -13,6 +13,7 @@ from typing import Any
 from mcp_term.approvals import ApprovalDecision, ApprovalManager
 from mcp_term.audit import log_audit
 from mcp_term.config import (
+    AllowlistOverride,
     ConfigManager,
     WorkspacePolicyOverride,
     get_data_dir,
@@ -198,10 +199,10 @@ class ControlSocketServer:
                 return {"ok": False, "error": "Approval manager is not enabled."}
             approval_id = str(req.get("approval_id") or "").strip()
             raw_decision = str(req.get("decision") or "").strip().lower()
-            if raw_decision not in ("deny", "allow_once", "always_allow"):
+            if raw_decision not in ("deny", "allow_once", "allow_workspace", "always_allow"):
                 return {
                     "ok": False,
-                    "error": "Decision must be 'deny', 'allow_once', or 'always_allow'.",
+                    "error": "Decision must be 'deny', 'allow_once', 'allow_workspace', or 'always_allow'.",
                 }
             decision: ApprovalDecision = raw_decision  # type: ignore[assignment]
             added_commands: list[str] = []
@@ -216,16 +217,20 @@ class ControlSocketServer:
                         "error": f"Approval request '{approval_id}' not found or already resolved.",
                     }
                 try:
-                    if decision == "always_allow":
+                    if decision == "allow_workspace":
                         target_ws = self.wm._workspaces.get(claimed.workspace_id)
-                        if (
-                            target_ws is not None
-                            and not target_ws.closing
-                            and target_ws.policy_override is not None
-                            and target_ws.policy_override.allowlist is not None
-                            and target_ws.policy_override.allowlist.commands is not None
-                        ):
-                            cmds = list(target_ws.policy_override.allowlist.commands)
+                        if target_ws is not None and not target_ws.closing:
+                            cur_cfg, _ = self.cm.get_config()
+                            if (
+                                target_ws.policy_override is not None
+                                and target_ws.policy_override.allowlist is not None
+                                and target_ws.policy_override.allowlist.commands is not None
+                            ):
+                                cmds = list(target_ws.policy_override.allowlist.commands)
+                            else:
+                                cmds = list(
+                                    target_ws.effective_config(cur_cfg).allowlist.commands
+                                )
                             existing = set(cmds)
                             for cmd in claimed.missing_commands:
                                 if cmd not in existing:
@@ -233,30 +238,58 @@ class ControlSocketServer:
                                     existing.add(cmd)
                                     added_commands.append(cmd)
                             if added_commands:
+                                base_ov = target_ws.policy_override or WorkspacePolicyOverride()
+                                base_al = base_ov.allowlist or AllowlistOverride()
+                                new_al = base_al.model_copy(update={"commands": cmds})
+                                target_ws.policy_override = base_ov.model_copy(
+                                    update={"allowlist": new_al}
+                                )
+                    elif decision == "always_allow":
+                        target_ws = self.wm._workspaces.get(claimed.workspace_id)
+                        cfg = load_config(self.cm.config_path)
+                        target_list: list[str] = cfg.allowlist.commands
+                        if target_ws is not None and not target_ws.closing:
+                            matched = target_ws.resolve_mode_match(cfg)
+                            if matched.matched_rule_index is not None:
+                                rule = cfg.mode_rules[matched.matched_rule_index]
+                                if (
+                                    rule.overrides
+                                    and rule.overrides.allowlist
+                                    and rule.overrides.allowlist.commands is not None
+                                ):
+                                    target_list = rule.overrides.allowlist.commands
+                        existing = set(target_list)
+                        for cmd in claimed.missing_commands:
+                            if cmd not in existing:
+                                target_list.append(cmd)
+                                existing.add(cmd)
+                                added_commands.append(cmd)
+                        if added_commands:
+                            save_config(cfg, self.cm.config_path)
+                            self.cm.get_config(force_reload=True)
+                        # Keep live workspace custom allowlist in sync if it overrides commands.
+                        if (
+                            target_ws is not None
+                            and not target_ws.closing
+                            and target_ws.policy_override is not None
+                            and target_ws.policy_override.allowlist is not None
+                            and target_ws.policy_override.allowlist.commands is not None
+                        ):
+                            live_cmds = list(target_ws.policy_override.allowlist.commands)
+                            live_existing = set(live_cmds)
+                            live_changed = False
+                            for cmd in claimed.missing_commands:
+                                if cmd not in live_existing:
+                                    live_cmds.append(cmd)
+                                    live_existing.add(cmd)
+                                    live_changed = True
+                            if live_changed:
                                 new_al = target_ws.policy_override.allowlist.model_copy(
-                                    update={"commands": cmds}
+                                    update={"commands": live_cmds}
                                 )
                                 target_ws.policy_override = target_ws.policy_override.model_copy(
                                     update={"allowlist": new_al}
                                 )
-                        else:
-                            cfg = load_config(self.cm.config_path)
-                            target_list: list[str] = cfg.allowlist.commands
-                            if target_ws is not None and not target_ws.closing:
-                                matched = target_ws.resolve_mode_match(cfg)
-                                if matched.matched_rule_index is not None:
-                                    rule = cfg.mode_rules[matched.matched_rule_index]
-                                    if rule.overrides and rule.overrides.allowlist and rule.overrides.allowlist.commands is not None:
-                                        target_list = rule.overrides.allowlist.commands
-                            existing = set(target_list)
-                            for cmd in claimed.missing_commands:
-                                if cmd not in existing:
-                                    target_list.append(cmd)
-                                    existing.add(cmd)
-                                    added_commands.append(cmd)
-                            if added_commands:
-                                save_config(cfg, self.cm.config_path)
-                                self.cm.get_config(force_reload=True)
                 except Exception:
                     self.approval_manager.complete(claimed, "deny")
                     raise

@@ -260,10 +260,11 @@ async def test_always_allow_updates_workspace_or_rule_allowlist(
         )
         ws_rule, _ = wm.create_workspace(str(dir_rule))
 
-        # Case 1: live workspace override commands -> always_allow updates live workspace only
+        # Case 1: allow_workspace updates live workspace only and never writes config.toml
+        ws_inherited, _ = wm.create_workspace(str(dir_live))
         task1 = asyncio.create_task(
             am.request_approval(
-                workspace_id=ws_live.workspace_id,
+                workspace_id=ws_inherited.workspace_id,
                 cwd=str(dir_live),
                 command="uname -a",
                 reason="not in allowlist",
@@ -275,16 +276,43 @@ async def test_always_allow_updates_workspace_or_rule_allowlist(
         aid1 = am.list_pending()[0]["approval_id"]
         resp1 = await send_control_request(
             "resolve_approval",
-            {"approval_id": aid1, "decision": "always_allow"},
+            {"approval_id": aid1, "decision": "allow_workspace"},
             socket_path=sock_path,
         )
         assert resp1["ok"] is True
         assert resp1["data"]["added_commands"] == ["uname"]
-        assert await task1 == ("always_allow", False)
-        assert "uname" in ws_live.effective_config(load_config(cfg_path)).allowlist.commands
+        assert await task1 == ("allow_workspace", False)
+        assert "uname" in ws_inherited.effective_config(load_config(cfg_path)).allowlist.commands
         assert "uname" not in load_config(cfg_path).allowlist.commands
+        assert "uname" not in ws_live.effective_config(load_config(cfg_path)).allowlist.commands
 
-        # Case 2: ModeRule override commands -> always_allow updates that ModeRule in config.toml
+        # Case 2: always_allow with a live custom workspace list persists to global AND syncs live list
+        task1b = asyncio.create_task(
+            am.request_approval(
+                workspace_id=ws_live.workspace_id,
+                cwd=str(dir_live),
+                command="date",
+                reason="not in allowlist",
+                missing_commands=("date",),
+                timeout_seconds=10,
+            )
+        )
+        await asyncio.sleep(0.05)
+        aid1b = am.list_pending()[0]["approval_id"]
+        resp1b = await send_control_request(
+            "resolve_approval",
+            {"approval_id": aid1b, "decision": "always_allow"},
+            socket_path=sock_path,
+        )
+        assert resp1b["ok"] is True
+        assert resp1b["data"]["added_commands"] == ["date"]
+        assert await task1b == ("always_allow", False)
+        disk_after_live = load_config(cfg_path)
+        assert "date" in disk_after_live.allowlist.commands
+        assert "date" in ws_live.effective_config(disk_after_live).allowlist.commands
+        assert "date" not in ws_inherited.effective_config(disk_after_live).allowlist.commands
+
+        # Case 3: ModeRule override commands -> always_allow updates that ModeRule in config.toml
         task2 = asyncio.create_task(
             am.request_approval(
                 workspace_id=ws_rule.workspace_id,
@@ -313,6 +341,50 @@ async def test_always_allow_updates_workspace_or_rule_allowlist(
     finally:
         await ipc.stop()
         wm.close_all()
+
+
+@pytest.mark.asyncio
+async def test_approval_manager_notifier_respects_notify_flag() -> None:
+    notified: list[str] = []
+
+    def fake_notifier(pending) -> None:
+        notified.append(pending.command)
+
+    am = ApprovalManager(notifier=fake_notifier)
+
+    t1 = asyncio.create_task(
+        am.request_approval(
+            workspace_id="ws_1",
+            cwd="/tmp",
+            command="uname -a",
+            reason="not allowed",
+            missing_commands=("uname",),
+            timeout_seconds=10,
+            notify=True,
+        )
+    )
+    await asyncio.sleep(0.05)
+    assert notified == ["uname -a"]
+    aid1 = am.list_pending()[0]["approval_id"]
+    am.resolve(aid1, "deny")
+    assert await t1 == ("deny", False)
+
+    t2 = asyncio.create_task(
+        am.request_approval(
+            workspace_id="ws_1",
+            cwd="/tmp",
+            command="whoami",
+            reason="not allowed",
+            missing_commands=("whoami",),
+            timeout_seconds=10,
+            notify=False,
+        )
+    )
+    await asyncio.sleep(0.05)
+    assert notified == ["uname -a"]
+    aid2 = am.list_pending()[0]["approval_id"]
+    am.resolve(aid2, "allow_once")
+    assert await t2 == ("allow_once", False)
 
 
 def test_ui_index_no_cache_and_build_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

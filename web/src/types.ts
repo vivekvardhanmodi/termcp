@@ -45,6 +45,7 @@ export interface AllowlistConfig {
   allowed_roots: string[];
   block_sudo: boolean;
   prompt_on_deny: boolean;
+  desktop_notifications: boolean;
   approval_timeout_seconds: number;
 }
 

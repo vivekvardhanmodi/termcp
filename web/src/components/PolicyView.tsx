@@ -148,6 +148,11 @@ export function PolicyView({
   const [newRulePath, setNewRulePath] = useState("");
   const [newRuleMode, setNewRuleMode] = useState<SecurityMode>("unrestricted");
 
+  const [browserNotifPerm, setBrowserNotifPerm] = useState<NotificationPermission | "unsupported">(
+    () =>
+      typeof Notification === "undefined" ? "unsupported" : Notification.permission,
+  );
+
   const [testPath, setTestPath] = useState("");
   const [testResult, setTestResult] = useState<{
     effective_mode: string;
@@ -868,19 +873,54 @@ export function PolicyView({
             className="pt-3 border-t flex flex-wrap items-center justify-between gap-4 text-sm"
             style={{ borderColor: "var(--border)" }}
           >
-            <label className="inline-flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={draft.allowlist.prompt_on_deny}
-                onChange={(e) =>
-                  updateDraft((c) => {
-                    c.allowlist.prompt_on_deny = e.target.checked;
-                    return c;
-                  })
-                }
-              />
-              <span>Prompt in UI when a command is outside the allowlist</span>
-            </label>
+            <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={draft.allowlist.prompt_on_deny}
+                  onChange={(e) =>
+                    updateDraft((c) => {
+                      c.allowlist.prompt_on_deny = e.target.checked;
+                      return c;
+                    })
+                  }
+                />
+                <span>Prompt in UI when a command is outside the allowlist</span>
+              </label>
+              {draft.allowlist.prompt_on_deny && (
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={draft.allowlist.desktop_notifications}
+                    onChange={(e) =>
+                      updateDraft((c) => {
+                        c.allowlist.desktop_notifications = e.target.checked;
+                        return c;
+                      })
+                    }
+                  />
+                  <span>Desktop notifications</span>
+                </label>
+              )}
+              {draft.allowlist.prompt_on_deny && browserNotifPerm === "default" && (
+                <button
+                  type="button"
+                  className="btn-secondary min-h-7 px-2.5 py-1 text-xs"
+                  onClick={async () => {
+                    if (typeof Notification === "undefined") return;
+                    const perm = await Notification.requestPermission();
+                    setBrowserNotifPerm(perm);
+                    onNotify(
+                      perm === "granted"
+                        ? "Browser approval notifications enabled."
+                        : "Browser approval notifications were not enabled.",
+                    );
+                  }}
+                >
+                  Enable browser alerts
+                </button>
+              )}
+            </div>
 
             {draft.allowlist.prompt_on_deny && (
               <div className="flex items-center gap-2 text-xs">
