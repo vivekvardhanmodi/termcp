@@ -1,9 +1,9 @@
-import { type FormEvent, useEffect, useState } from "react";
+import { type FormEvent, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
+  ArrowUpRight,
   CheckCircle2,
   ChevronRight,
-  Copy,
   Eye,
   EyeOff,
   KeyRound,
@@ -13,17 +13,20 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import type { OverviewSnapshot } from "../types";
+import type { NavOptions, NavTabId } from "./CommandPalette";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { CopyButton, SegmentedControl } from "./ui";
 
 interface SetupViewProps {
   snapshot: OverviewSnapshot;
   onNotify: (msg: string, isError?: boolean) => void;
   onRefresh: () => Promise<boolean>;
-  onNavigate?: (tab: "overview" | "workspaces" | "policy" | "audit" | "setup") => void;
+  onNavigate?: (tab: NavTabId, options?: NavOptions) => void;
 }
 
 export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupViewProps) {
   const { secrets, tunnel, serve } = snapshot;
+  const clientIdRef = useRef<HTMLInputElement>(null);
 
   const [googleClientId, setGoogleClientId] = useState("");
   const [googleClientSecret, setGoogleClientSecret] = useState("");
@@ -35,6 +38,7 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
   const [initBusy, setInitBusy] = useState(false);
   const [restartBusy, setRestartBusy] = useState(false);
   const [regenOpen, setRegenOpen] = useState(false);
+  const [clientTab, setClientTab] = useState<"json" | "claude" | "curl">("json");
 
   useEffect(() => {
     if (!dirty) {
@@ -61,7 +65,7 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
   const missingOAuthParts: string[] = [];
   if (!secrets.google_client_id_set) missingOAuthParts.push("Client ID");
   if (!secrets.google_client_secret_set) missingOAuthParts.push("Client Secret");
-  if (!secrets.allowed_email) missingOAuthParts.push("Allowed Email");
+  if (!secrets.allowed_email) missingOAuthParts.push("Allowed email");
   if (!secrets.base_url || secrets.base_url.includes("<machine>")) {
     missingOAuthParts.push("Base URL");
   }
@@ -72,13 +76,8 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
       : "Incomplete";
 
   const keysConfigured = secrets.jwt_signing_key_set && secrets.storage_encryption_key_set;
-
-  function copyValue(label: string, val: string) {
-    navigator.clipboard
-      .writeText(val)
-      .then(() => onNotify(`Copied ${label}.`))
-      .catch(() => onNotify(`Failed to copy ${label}.`, true));
-  }
+  const stepsReady =
+    Number(secrets.exists) + Number(Boolean(tunnel.dns_name)) + Number(secrets.oauth_configured);
 
   async function handleInit() {
     setInitBusy(true);
@@ -171,160 +170,239 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
   }
 
   return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-semibold tracking-tight">Setup &amp; Secrets</h1>
-        <p className="text-xs sm:text-sm" style={{ color: "var(--muted)" }}>
-          Initialize runtime directories, OAuth credentials, and cryptographic keys.
-        </p>
-      </div>
+    <div className="space-y-5">
+      <h1 className="text-xl font-semibold tracking-tight">Setup &amp; secrets</h1>
 
       {serve.restart_required_for_secrets && (
         <div
           role="alert"
-          className="card p-4 flex flex-wrap items-center justify-between gap-3"
-          style={{
-            borderColor: "color-mix(in oklab, var(--warning) 45%, transparent)",
-            backgroundColor: "color-mix(in oklab, var(--warning) 10%, var(--surface))",
-          }}
+          className="card p-3.5 bg-warning-surface flex flex-wrap items-center justify-between gap-3"
         >
-          <div className="flex items-center gap-2.5 text-sm">
-            <ShieldAlert className="w-5 h-5 text-warning shrink-0" aria-hidden="true" />
+          <div className="flex items-center gap-2.5 text-xs">
+            <ShieldAlert className="w-4 h-4 text-warning shrink-0" aria-hidden="true" />
             <span>
-              <code>mcp-term serve</code> reads <code>secrets.env</code> on startup. Restart the
-              server for your changes to take effect.
+              <code className="mono">mcp-term serve</code> reads <code className="mono">secrets.env</code> on startup.
+              Restart the server for your changes to take effect.
             </span>
           </div>
           <button
             type="button"
-            className="btn-primary text-xs min-h-8 h-8 px-3 py-1 shrink-0"
+            className="btn-primary text-xs min-h-8 h-8 px-3 shrink-0"
             disabled={anyBusy}
             onClick={handleRestartServer}
           >
-            {restartBusy ? "Restarting..." : "Restart Server"}
+            {restartBusy ? "Restarting..." : "Restart server"}
           </button>
         </div>
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        {/* Left Column: Onboarding Checklist & OAuth URLs */}
+        {/* Left column: Readiness Checklist & OAuth Endpoints */}
         <section className="card p-5 space-y-4 lg:col-span-5">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="min-w-0">
-              <h2 className="text-base font-semibold tracking-tight">
-                Runtime Initialization &amp; Onboarding
-              </h2>
-              <p className="text-xs mono truncate" style={{ color: "var(--muted)" }} title={secrets.path}>
-                {secrets.path}
-              </p>
+          <div className="space-y-3">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <h2 className="text-base font-semibold tracking-tight">Readiness</h2>
+                  <span className={stepsReady === 3 ? "badge-success tabular-nums" : "badge-warning tabular-nums"}>
+                    {stepsReady} / 3
+                  </span>
+                </div>
+                <p className="text-[11px] mono truncate mt-0.5" style={{ color: "var(--muted)" }} title={secrets.path}>
+                  {secrets.path}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn-secondary min-h-7 h-7 px-2.5 py-0 text-xs shrink-0"
+                disabled={anyBusy}
+                onClick={handleInit}
+              >
+                <Wrench className="w-3.5 h-3.5" aria-hidden="true" />
+                {initBusy ? "Running..." : "Init / Repair"}
+              </button>
             </div>
-            <button
-              type="button"
-              className="btn-secondary min-h-8 h-8 px-2.5 py-1 text-xs shrink-0"
-              disabled={anyBusy}
-              onClick={handleInit}
-            >
-              <Wrench className="w-3.5 h-3.5" aria-hidden="true" />
-              {initBusy ? "Initializing..." : "Run Init / Repair"}
-            </button>
+
+            <div className="h-1.5 w-full rounded-full overflow-hidden" style={{ backgroundColor: "var(--surface-2)" }} aria-hidden="true">
+              <div
+                className="h-full rounded-full transition-[width] duration-300"
+                style={{
+                  width: `${(stepsReady / 3) * 100}%`,
+                  backgroundColor: stepsReady === 3 ? "var(--success)" : "var(--warning)",
+                }}
+              />
+            </div>
           </div>
 
-          <ol
-            className="border rounded-lg divide-y divide-[var(--border)] text-xs"
-            style={{ borderColor: "var(--border)" }}
-          >
-            <li className="px-3.5 py-2.5 flex items-center gap-3">
-              {secrets.exists ? (
-                <CheckCircle2 className="w-4 h-4 text-success shrink-0" aria-hidden="true" />
-              ) : (
-                <span
-                  className="w-4 h-4 rounded-full border flex items-center justify-center text-[10px] font-semibold tabular-nums shrink-0"
-                  style={{ borderColor: "var(--border-strong)", color: "var(--muted)" }}
-                  aria-hidden="true"
+          <ol className="border rounded-lg divide-y text-xs" style={{ borderColor: "var(--border)" }}>
+            <li className="px-3.5 py-2.5 flex items-center justify-between gap-3" style={{ borderColor: "var(--border)" }}>
+              <div className="flex items-center gap-3 min-w-0">
+                {secrets.exists ? (
+                  <CheckCircle2 className="w-4 h-4 text-success shrink-0" aria-hidden="true" />
+                ) : (
+                  <span
+                    className="w-4 h-4 rounded-full border flex items-center justify-center text-[11px] font-semibold tabular-nums shrink-0"
+                    style={{ borderColor: "var(--border-strong)", color: "var(--muted)" }}
+                    aria-hidden="true"
+                  >
+                    1
+                  </span>
+                )}
+                <div className="min-w-0">
+                  <div className="font-semibold">1. Runtime files</div>
+                  <div className="text-[11px]" style={{ color: "var(--muted)" }}>
+                    {secrets.exists ? "secrets.env ready (0600)" : "Initialize config & secrets"}
+                  </div>
+                </div>
+              </div>
+              {!secrets.exists && (
+                <button
+                  type="button"
+                  disabled={anyBusy}
+                  className="btn-secondary min-h-6 h-6 px-2 py-0 text-[11px] shrink-0"
+                  onClick={handleInit}
                 >
-                  1
-                </span>
+                  Run
+                </button>
               )}
-              <div className="min-w-0 flex-1">
-                <div className="font-semibold">1. Runtime Files</div>
-                <div style={{ color: "var(--muted)" }}>
-                  {secrets.exists ? "secrets.env ready (0600)" : "Run Init first"}
-                </div>
-              </div>
             </li>
 
-            <li className="px-3.5 py-2.5 flex items-center gap-3">
-              {tunnel.dns_name ? (
-                <CheckCircle2 className="w-4 h-4 text-success shrink-0" aria-hidden="true" />
-              ) : (
-                <AlertCircle className="w-4 h-4 text-warning shrink-0" aria-hidden="true" />
-              )}
-              <div className="min-w-0 flex-1">
-                <div className="font-semibold">2. Tailscale Node</div>
-                <div className="mono truncate" style={{ color: "var(--muted)" }}>
-                  {tunnel.dns_name ?? "Not connected"}
+            <li className="px-3.5 py-2.5 flex items-center justify-between gap-3" style={{ borderColor: "var(--border)" }}>
+              <div className="flex items-center gap-3 min-w-0">
+                {tunnel.dns_name ? (
+                  <CheckCircle2 className="w-4 h-4 text-success shrink-0" aria-hidden="true" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 text-warning shrink-0" aria-hidden="true" />
+                )}
+                <div className="min-w-0">
+                  <div className="font-semibold">2. Tailscale node</div>
+                  <div className="mono text-[11px] truncate" style={{ color: "var(--muted)" }}>
+                    {tunnel.dns_name ?? "Not connected"}
+                  </div>
                 </div>
               </div>
+              {onNavigate && (
+                <button
+                  type="button"
+                  className="btn-secondary min-h-6 h-6 px-2 py-0 text-[11px] shrink-0"
+                  onClick={() => onNavigate("overview")}
+                >
+                  Overview
+                  <ArrowUpRight className="w-3 h-3" aria-hidden="true" />
+                </button>
+              )}
             </li>
 
-            <li className="px-3.5 py-2.5 flex items-center gap-3">
-              {secrets.oauth_configured ? (
-                <CheckCircle2 className="w-4 h-4 text-success shrink-0" aria-hidden="true" />
-              ) : (
-                <AlertCircle className="w-4 h-4 text-warning shrink-0" aria-hidden="true" />
-              )}
-              <div className="min-w-0 flex-1">
-                <div className="font-semibold">3. Google OAuth</div>
-                <div style={{ color: "var(--muted)" }}>{oauthStatusLabel}</div>
+            <li className="px-3.5 py-2.5 flex items-center justify-between gap-3" style={{ borderColor: "var(--border)" }}>
+              <div className="flex items-center gap-3 min-w-0">
+                {secrets.oauth_configured ? (
+                  <CheckCircle2 className="w-4 h-4 text-success shrink-0" aria-hidden="true" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 text-warning shrink-0" aria-hidden="true" />
+                )}
+                <div className="min-w-0">
+                  <div className="font-semibold">3. Google OAuth</div>
+                  <div className="text-[11px]" style={{ color: "var(--muted)" }}>{oauthStatusLabel}</div>
+                </div>
               </div>
+              {!secrets.oauth_configured && (
+                <button
+                  type="button"
+                  className="btn-secondary min-h-6 h-6 px-2 py-0 text-[11px] shrink-0"
+                  onClick={() => clientIdRef.current?.focus()}
+                >
+                  Configure
+                </button>
+              )}
             </li>
           </ol>
 
           {effectiveBase && (
-            <div className="space-y-2">
-              <h3
-                className="text-xs uppercase tracking-wider font-semibold"
-                style={{ color: "var(--muted)" }}
-              >
-                OAuth &amp; Client Endpoints
-              </h3>
-              <dl
-                className="border rounded-lg divide-y divide-[var(--border)] text-xs"
-                style={{ borderColor: "var(--border)" }}
-              >
-                <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <dt style={{ color: "var(--muted)" }}>Google Authorized Redirect URI</dt>
-                    <dd className="mono truncate font-medium mt-0.5" title={redirectUri}>
-                      {redirectUri}
-                    </dd>
+            <div className="space-y-4">
+              <div className="space-y-2">
+                <h3 className="section-eyebrow">OAuth &amp; client endpoints</h3>
+                <dl className="border rounded-lg divide-y text-xs" style={{ borderColor: "var(--border)" }}>
+                  <div className="px-3.5 py-2.5 flex items-center justify-between gap-2" style={{ borderColor: "var(--border)" }}>
+                    <div className="min-w-0">
+                      <dt className="text-[11px]" style={{ color: "var(--muted)" }}>Google authorized redirect URI</dt>
+                      <dd className="mono truncate font-medium mt-0.5" title={redirectUri}>{redirectUri}</dd>
+                    </div>
+                    <CopyButton value={redirectUri} label="Redirect URI" onNotify={onNotify} />
                   </div>
-                  <button
-                    type="button"
-                    className="btn-secondary px-2 py-1 min-h-7 h-7 text-xs shrink-0"
-                    aria-label="Copy Google Redirect URI"
-                    onClick={() => copyValue("Redirect URI", redirectUri)}
-                  >
-                    <Copy className="w-3.5 h-3.5" aria-hidden="true" />
-                  </button>
-                </div>
-                <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <dt style={{ color: "var(--muted)" }}>Gemini MCP Server URL</dt>
-                    <dd className="mono truncate font-medium mt-0.5" title={mcpUrl}>
-                      {mcpUrl}
-                    </dd>
+                  <div className="px-3.5 py-2.5 flex items-center justify-between gap-2" style={{ borderColor: "var(--border)" }}>
+                    <div className="min-w-0">
+                      <dt className="text-[11px]" style={{ color: "var(--muted)" }}>MCP server URL</dt>
+                      <dd className="mono truncate font-medium mt-0.5" title={mcpUrl}>{mcpUrl}</dd>
+                    </div>
+                    <CopyButton value={mcpUrl} label="MCP URL" onNotify={onNotify} />
                   </div>
-                  <button
-                    type="button"
-                    className="btn-secondary px-2 py-1 min-h-7 h-7 text-xs shrink-0"
-                    aria-label="Copy Gemini MCP URL"
-                    onClick={() => copyValue("MCP URL", mcpUrl)}
-                  >
-                    <Copy className="w-3.5 h-3.5" aria-hidden="true" />
-                  </button>
+                </dl>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="section-eyebrow">Connect an MCP client</h3>
+                  <SegmentedControl<"json" | "claude" | "curl">
+                    ariaLabel="Client snippet format"
+                    value={clientTab}
+                    onChange={setClientTab}
+                    options={[
+                      { value: "json", label: "JSON" },
+                      { value: "claude", label: "Claude CLI" },
+                      { value: "curl", label: "curl" },
+                    ]}
+                  />
                 </div>
-              </dl>
+                {(() => {
+                  const snippetLabel =
+                    clientTab === "json"
+                      ? "mcp-servers.json"
+                      : clientTab === "claude"
+                        ? "bash"
+                        : "shell";
+                  const snippet =
+                    clientTab === "json"
+                      ? JSON.stringify(
+                          { mcpServers: { "mcp-term": { url: mcpUrl } } },
+                          null,
+                          2,
+                        )
+                      : clientTab === "claude"
+                        ? `claude mcp add --transport http mcp-term ${mcpUrl}`
+                        : `curl -i ${effectiveBase}/.well-known/oauth-authorization-server`;
+                  return (
+                    <div
+                      className="rounded-lg border overflow-hidden"
+                      style={{ borderColor: "var(--border)", backgroundColor: "var(--code-bg)" }}
+                    >
+                      <div
+                        className="px-3 py-1.5 border-b flex items-center justify-between gap-2"
+                        style={{ borderColor: "var(--border)", backgroundColor: "var(--surface-2)" }}
+                      >
+                        <span className="mono text-[11px]" style={{ color: "var(--muted)" }}>
+                          {snippetLabel}
+                        </span>
+                        <CopyButton
+                          value={snippet}
+                          label="client snippet"
+                          text="Copy"
+                          className="min-h-6 h-6 px-2 text-[11px]"
+                          onNotify={onNotify}
+                        />
+                      </div>
+                      <pre
+                        className={`p-3 mono text-[11px] leading-relaxed ${
+                          clientTab === "json"
+                            ? "overflow-x-auto scroller whitespace-pre"
+                            : "whitespace-pre-wrap break-all"
+                        }`}
+                      >
+                        {snippet}
+                      </pre>
+                    </div>
+                  );
+                })()}
+              </div>
             </div>
           )}
         </section>
@@ -338,30 +416,25 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
           >
             <div>
               <h2 className="text-base font-semibold tracking-tight">
-                OAuth Credentials &amp; Secrets
+                OAuth credentials &amp; secrets
               </h2>
-              <p className="text-xs" style={{ color: "var(--muted)" }}>
-                Existing credentials remain write-only and are never sent back to the browser.
-                Leave a credential input blank to keep its current value.
+              <p className="text-xs mt-0.5" style={{ color: "var(--muted)" }}>
+                Write-only: existing secrets stay hidden. Leave blank to keep saved values.
               </p>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="space-y-1">
-                <div className="flex items-baseline justify-between gap-2">
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
                   <label htmlFor="sec-client-id" className="text-xs font-medium">
-                    Google Client ID
+                    Google client ID
                   </label>
-                  <span
-                    className={`text-[11px] font-medium ${
-                      secrets.google_client_id_set ? "text-success" : ""
-                    }`}
-                    style={!secrets.google_client_id_set ? { color: "var(--muted)" } : undefined}
-                  >
-                    {secrets.google_client_id_set ? "Configured" : "Unconfigured"}
+                  <span className={secrets.google_client_id_set ? "badge-success" : "badge-neutral"}>
+                    {secrets.google_client_id_set ? "Set" : "Missing"}
                   </span>
                 </div>
                 <input
+                  ref={clientIdRef}
                   id="sec-client-id"
                   type="text"
                   autoComplete="off"
@@ -370,33 +443,26 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
                   spellCheck={false}
                   placeholder={
                     secrets.google_client_id_set
-                      ? "Configured (paste new value to replace)"
+                      ? "Configured (paste to replace)"
                       : "xxxx.apps.googleusercontent.com"
                   }
-                  className="input-ctrl mono text-sm"
+                  className="input-ctrl mono text-xs"
                   value={googleClientId}
                   onChange={(e) => {
                     setDirty(true);
                     setGoogleClientId(e.target.value);
                   }}
                 />
-                <p className="text-[11px] mono" style={{ color: "var(--muted)" }}>
-                  GOOGLE_CLIENT_ID
-                </p>
+                <p className="text-[11px] mono" style={{ color: "var(--subtle)" }}>GOOGLE_CLIENT_ID</p>
               </div>
 
-              <div className="space-y-1">
-                <div className="flex items-baseline justify-between gap-2">
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
                   <label htmlFor="sec-client-secret" className="text-xs font-medium">
-                    Google Client Secret
+                    Google client secret
                   </label>
-                  <span
-                    className={`text-[11px] font-medium ${
-                      secrets.google_client_secret_set ? "text-success" : ""
-                    }`}
-                    style={!secrets.google_client_secret_set ? { color: "var(--muted)" } : undefined}
-                  >
-                    {secrets.google_client_secret_set ? "Configured" : "Unconfigured"}
+                  <span className={secrets.google_client_secret_set ? "badge-success" : "badge-neutral"}>
+                    {secrets.google_client_secret_set ? "Set" : "Missing"}
                   </span>
                 </div>
                 <div className="relative">
@@ -406,10 +472,10 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
                     autoComplete="off"
                     placeholder={
                       secrets.google_client_secret_set
-                        ? "Configured (paste new value to replace)"
+                        ? "Configured (paste to replace)"
                         : "GOCSPX-..."
                     }
-                    className="input-ctrl mono text-sm pr-10"
+                    className="input-ctrl mono text-xs pr-9"
                     value={googleClientSecret}
                     onChange={(e) => {
                       setDirty(true);
@@ -421,30 +487,28 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
                     onClick={() => setShowClientSecret((v) => !v)}
                     aria-label={showClientSecret ? "Hide client secret" : "Show client secret"}
                     aria-pressed={showClientSecret}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded hover:bg-white/10 cursor-pointer"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded hover:bg-[var(--surface-2)] cursor-pointer"
                     style={{ color: "var(--muted)" }}
                   >
                     {showClientSecret ? (
-                      <EyeOff className="w-4 h-4" aria-hidden="true" />
+                      <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
                     ) : (
-                      <Eye className="w-4 h-4" aria-hidden="true" />
+                      <Eye className="w-3.5 h-3.5" aria-hidden="true" />
                     )}
                   </button>
                 </div>
-                <p className="text-[11px] mono" style={{ color: "var(--muted)" }}>
-                  GOOGLE_CLIENT_SECRET
-                </p>
+                <p className="text-[11px] mono" style={{ color: "var(--subtle)" }}>GOOGLE_CLIENT_SECRET</p>
               </div>
 
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <label htmlFor="sec-allowed-email" className="text-xs font-medium block">
-                  Allowed Email
+                  Allowed email
                 </label>
                 <input
                   id="sec-allowed-email"
                   type="email"
                   placeholder="you@gmail.com"
-                  className="input-ctrl text-sm"
+                  className="input-ctrl text-xs"
                   autoCorrect="off"
                   autoCapitalize="none"
                   spellCheck={false}
@@ -454,28 +518,41 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
                     setAllowedEmail(e.target.value);
                   }}
                 />
-                <p className="text-[11px]" style={{ color: "var(--muted)" }}>
+                <p className="text-[11px]" style={{ color: "var(--subtle)" }}>
                   <span className="mono">ALLOWED_EMAIL</span>
                   {onNavigate && (
                     <>
-                      {" "}
-                      · Add more in{" "}
+                      {" "}·{" "}
                       <button
                         type="button"
                         onClick={() => onNavigate("policy")}
                         className="underline hover:opacity-80 cursor-pointer text-info"
                       >
-                        Policy &amp; Rules → Additional Allowed Emails
+                        Add extra emails in Policy
                       </button>
                     </>
                   )}
                 </p>
               </div>
 
-              <div className="space-y-1">
-                <label htmlFor="sec-base-url" className="text-xs font-medium block">
-                  Public Base URL
-                </label>
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="sec-base-url" className="text-xs font-medium">
+                    Public base URL
+                  </label>
+                  {tunnel.dns_name && (!trimmedBase || hasPlaceholderBase) && (
+                    <button
+                      type="button"
+                      className="text-[11px] text-info hover:underline cursor-pointer"
+                      onClick={() => {
+                        setDirty(true);
+                        setBaseUrl(`https://${tunnel.dns_name}`);
+                      }}
+                    >
+                      Use Tailscale DNS
+                    </button>
+                  )}
+                </div>
                 <input
                   id="sec-base-url"
                   type="url"
@@ -484,7 +561,7 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
                       ? `https://${tunnel.dns_name}`
                       : "https://<node>.<tailnet>.ts.net"
                   }
-                  className="input-ctrl mono text-sm"
+                  className="input-ctrl mono text-xs"
                   autoCorrect="off"
                   autoCapitalize="none"
                   spellCheck={false}
@@ -494,16 +571,10 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
                     setBaseUrl(e.target.value);
                   }}
                 />
-                <p className="text-[11px] mono" style={{ color: "var(--muted)" }}>
-                  BASE_URL
-                </p>
+                <p className="text-[11px] mono" style={{ color: "var(--subtle)" }}>BASE_URL</p>
                 {hasPlaceholderBase && (
-                  <p className="text-xs text-warning">
-                    Replace the placeholder with your Tailscale HTTPS URL (e.g.{" "}
-                    {tunnel.dns_name
-                      ? `https://${tunnel.dns_name}`
-                      : "https://<node>.<tailnet>.ts.net"}
-                    ) and save.
+                  <p className="text-[11px] text-warning">
+                    Replace the placeholder with your Tailscale HTTPS URL and save.
                   </p>
                 )}
               </div>
@@ -516,7 +587,7 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
               {hasChanges && (
                 <button
                   type="button"
-                  className="btn-secondary text-sm"
+                  className="btn-secondary text-xs min-h-8 h-8 px-3"
                   disabled={anyBusy}
                   onClick={() => {
                     setGoogleClientId("");
@@ -532,16 +603,16 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
               )}
               <button
                 type="submit"
-                className={hasChanges ? "btn-primary text-sm" : "btn-secondary text-sm"}
+                className={hasChanges ? "btn-primary text-xs min-h-8 h-8 px-3" : "btn-secondary text-xs min-h-8 h-8 px-3"}
                 disabled={anyBusy || !hasChanges}
               >
-                <Save className="w-4 h-4" aria-hidden="true" />
-                {saving ? "Saving..." : hasChanges ? "Save Secrets" : "Saved"}
+                <Save className="w-3.5 h-3.5" aria-hidden="true" />
+                {saving ? "Saving..." : hasChanges ? "Save secrets" : "Saved"}
               </button>
             </div>
           </form>
 
-          {/* Collapsed-by-default Advanced Cryptographic Keys */}
+          {/* Advanced Cryptographic Keys */}
           <details className="card p-5 group">
             <summary className="flex flex-wrap items-center justify-between gap-2 cursor-pointer select-none list-none [&::-webkit-details-marker]:hidden">
               <span className="inline-flex items-center gap-2 font-semibold text-base tracking-tight">
@@ -550,68 +621,48 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
                   style={{ color: "var(--muted)" }}
                   aria-hidden="true"
                 />
-                <span>Advanced: Cryptographic Keys</span>
+                <span>Advanced: cryptographic keys</span>
               </span>
-              <span
-                className={`text-xs font-medium ${keysConfigured ? "text-success" : ""}`}
-                style={!keysConfigured ? { color: "var(--muted)" } : undefined}
-              >
+              <span className={keysConfigured ? "badge-success" : "badge-neutral"}>
                 {keysConfigured ? "Configured" : "Unconfigured"}
               </span>
             </summary>
 
             <div className="space-y-4 pt-4">
-              <dl
-                className="border rounded-lg divide-y divide-[var(--border)] text-xs"
-                style={{ borderColor: "var(--border)" }}
-              >
-                <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+              <dl className="border rounded-lg divide-y text-xs" style={{ borderColor: "var(--border)" }}>
+                <div className="px-3.5 py-2.5 flex items-center justify-between gap-3" style={{ borderColor: "var(--border)" }}>
                   <div>
-                    <dt className="font-medium">JWT Signing Key</dt>
-                    <dd className="mono text-[11px]" style={{ color: "var(--muted)" }}>
-                      JWT_SIGNING_KEY
-                    </dd>
+                    <dt className="font-medium">JWT signing key</dt>
+                    <dd className="mono text-[11px]" style={{ color: "var(--muted)" }}>JWT_SIGNING_KEY</dd>
                   </div>
-                  <span
-                    className={secrets.jwt_signing_key_set ? "text-success font-medium" : ""}
-                    style={!secrets.jwt_signing_key_set ? { color: "var(--muted)" } : undefined}
-                  >
-                    {secrets.jwt_signing_key_set ? "Configured" : "Unconfigured"}
+                  <span className={secrets.jwt_signing_key_set ? "badge-success" : "badge-neutral"}>
+                    {secrets.jwt_signing_key_set ? "Set" : "Missing"}
                   </span>
                 </div>
-                <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                <div className="px-3.5 py-2.5 flex items-center justify-between gap-3" style={{ borderColor: "var(--border)" }}>
                   <div>
-                    <dt className="font-medium">Storage Encryption Key</dt>
-                    <dd className="mono text-[11px]" style={{ color: "var(--muted)" }}>
-                      STORAGE_ENCRYPTION_KEY
-                    </dd>
+                    <dt className="font-medium">Storage encryption key</dt>
+                    <dd className="mono text-[11px]" style={{ color: "var(--muted)" }}>STORAGE_ENCRYPTION_KEY</dd>
                   </div>
-                  <span
-                    className={
-                      secrets.storage_encryption_key_set ? "text-success font-medium" : ""
-                    }
-                    style={
-                      !secrets.storage_encryption_key_set ? { color: "var(--muted)" } : undefined
-                    }
-                  >
-                    {secrets.storage_encryption_key_set ? "Configured" : "Unconfigured"}
+                  <span className={secrets.storage_encryption_key_set ? "badge-success" : "badge-neutral"}>
+                    {secrets.storage_encryption_key_set ? "Set" : "Missing"}
                   </span>
                 </div>
               </dl>
 
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              <div className="flex flex-wrap items-center justify-between gap-3">
                 <p className="text-xs max-w-md" style={{ color: "var(--muted)" }}>
-                  Regenerating keys invalidates existing Gemini OAuth tokens stored on disk and
-                  requires re-authenticating after restarting the server.
+                  Regenerating keys invalidates existing OAuth tokens on disk and requires re-authenticating
+                  after restarting the server.
                 </p>
                 <button
                   type="button"
-                  className="btn-secondary text-sm text-danger shrink-0"
+                  className="btn-secondary text-xs min-h-8 h-8 px-3 text-danger shrink-0"
                   disabled={anyBusy}
                   onClick={() => setRegenOpen(true)}
                 >
-                  <KeyRound className="w-4 h-4" aria-hidden="true" />
-                  Regenerate Keys
+                  <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+                  Regenerate keys
                 </button>
               </div>
             </div>
@@ -622,8 +673,8 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
       <ConfirmDialog
         open={regenOpen}
         title="Regenerate Cryptographic Keys?"
-        description="This replaces JWT_SIGNING_KEY and STORAGE_ENCRYPTION_KEY in secrets.env. Existing Gemini OAuth tokens stored on disk will become invalid and you will need to reconnect in Gemini after restarting the server."
-        confirmLabel="Regenerate Keys"
+        description="This replaces JWT_SIGNING_KEY and STORAGE_ENCRYPTION_KEY in secrets.env. Existing OAuth tokens stored on disk will become invalid and you will need to reconnect after restarting the server."
+        confirmLabel="Regenerate keys"
         busy={saving}
         onCancel={() => {
           if (!saving) setRegenOpen(false);

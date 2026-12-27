@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { AlertTriangle, Plus, X } from "lucide-react";
+import { AlertTriangle, ChevronRight, Plus, X } from "lucide-react";
 import type {
   AllowlistOverride,
   McpTermConfig,
@@ -9,85 +9,15 @@ import type {
   UnrestrictedOverride,
   WorkspacePolicyOverride,
 } from "../types";
+import { SegmentedControl, StatusDot, Switch } from "./ui";
 
-export function compactPolicyOverride(
-  raw: WorkspacePolicyOverride | null | undefined,
-): WorkspacePolicyOverride | null {
-  if (!raw) return null;
-  const cleanObj = <T extends object>(obj: T | null | undefined): T | undefined => {
-    if (!obj) return undefined;
-    const entries = Object.entries(obj).filter(([, v]) => v !== undefined && v !== null);
-    if (entries.length === 0) return undefined;
-    return Object.fromEntries(entries) as T;
-  };
-  const allowlist = cleanObj<AllowlistOverride>(raw.allowlist);
-  const sandbox = cleanObj<SandboxOverride>(raw.sandbox);
-  const unrestricted = cleanObj<UnrestrictedOverride>(raw.unrestricted);
-  const shell = cleanObj<ShellOverride>(raw.shell);
-  if (!allowlist && !sandbox && !unrestricted && !shell) return null;
-  const out: WorkspacePolicyOverride = {};
-  if (allowlist) out.allowlist = allowlist;
-  if (sandbox) out.sandbox = sandbox;
-  if (unrestricted) out.unrestricted = unrestricted;
-  if (shell) out.shell = shell;
-  return out;
-}
-
-export function hasPolicyOverride(raw: WorkspacePolicyOverride | null | undefined): boolean {
-  return compactPolicyOverride(raw) !== null;
-}
-
-export function mergePolicyOverrides(
-  base: WorkspacePolicyOverride | null | undefined,
-  overlay: WorkspacePolicyOverride | null | undefined,
-): WorkspacePolicyOverride {
-  const mergeSection = <T extends object>(
-    a: T | null | undefined,
-    b: T | null | undefined,
-  ): T | undefined => {
-    const out: Record<string, unknown> = { ...(a ?? {}) };
-    for (const [k, v] of Object.entries(b ?? {})) {
-      if (v !== undefined && v !== null) out[k] = v;
-    }
-    return Object.keys(out).length > 0 ? (out as T) : undefined;
-  };
-  return {
-    allowlist: mergeSection(base?.allowlist, overlay?.allowlist),
-    sandbox: mergeSection(base?.sandbox, overlay?.sandbox),
-    unrestricted: mergeSection(base?.unrestricted, overlay?.unrestricted),
-    shell: mergeSection(base?.shell, overlay?.shell),
-  };
-}
-
-export function applyPolicyOverrideToConfig(
-  base: McpTermConfig,
-  override: WorkspacePolicyOverride | null | undefined,
-): McpTermConfig {
-  const compacted = compactPolicyOverride(override);
-  if (!compacted) return base;
-  const next = structuredClone(base);
-  if (compacted.allowlist) {
-    for (const [k, v] of Object.entries(compacted.allowlist)) {
-      if (v !== undefined && v !== null) (next.allowlist as unknown as Record<string, unknown>)[k] = v;
-    }
-  }
-  if (compacted.sandbox) {
-    for (const [k, v] of Object.entries(compacted.sandbox)) {
-      if (v !== undefined && v !== null) (next.sandbox as unknown as Record<string, unknown>)[k] = v;
-    }
-  }
-  if (compacted.unrestricted) {
-    for (const [k, v] of Object.entries(compacted.unrestricted)) {
-      if (v !== undefined && v !== null) (next.unrestricted as unknown as Record<string, unknown>)[k] = v;
-    }
-  }
-  if (compacted.shell) {
-    for (const [k, v] of Object.entries(compacted.shell)) {
-      if (v !== undefined && v !== null) (next.shell as unknown as Record<string, unknown>)[k] = v;
-    }
-  }
-  return next;
-}
+export {
+  applyPolicyOverrideToConfig,
+  compactPolicyOverride,
+  countPolicyOverrides,
+  hasPolicyOverride,
+  mergePolicyOverrides,
+} from "../utils/overrides";
 
 interface WorkspacePolicyEditorProps {
   effectiveMode: SecurityMode;
@@ -99,41 +29,45 @@ interface WorkspacePolicyEditorProps {
   idPrefix: string;
 }
 
-function TriStateBool({
-  id,
+function TriStateToggle({
   label,
   inherited,
   value,
   disabled,
   onChange,
 }: {
-  id: string;
   label: string;
   inherited: boolean;
   value: boolean | null | undefined;
   disabled?: boolean;
   onChange: (next: boolean | null) => void;
 }) {
-  const sel = value === true ? "true" : value === false ? "false" : "inherit";
+  const sel: "inherit" | "true" | "false" =
+    value === true ? "true" : value === false ? "false" : "inherit";
+  const overridden = sel !== "inherit";
+
   return (
-    <div className="space-y-1">
-      <label htmlFor={id} className="block text-xs font-medium">
-        {label}
-      </label>
-      <select
-        id={id}
-        className="input-ctrl text-xs py-1 min-h-8 h-8"
-        disabled={disabled}
+    <div className="space-y-1.5">
+      <div className="flex items-center gap-2 text-xs">
+        <span className="font-medium inline-flex items-center gap-1.5">
+          {overridden && <StatusDot tone="info" size="xs" title="Overridden" />}
+          {label}
+        </span>
+        <span className="text-[11px]" style={{ color: "var(--muted)" }}>
+          (base: {inherited ? "on" : "off"})
+        </span>
+      </div>
+      <SegmentedControl<"inherit" | "true" | "false">
+        ariaLabel={label}
         value={sel}
-        onChange={(e) => {
-          const v = e.target.value;
-          onChange(v === "inherit" ? null : v === "true");
-        }}
-      >
-        <option value="inherit">Inherit ({inherited ? "On" : "Off"})</option>
-        <option value="true">On</option>
-        <option value="false">Off</option>
-      </select>
+        disabled={disabled}
+        onChange={(next) => onChange(next === "inherit" ? null : next === "true")}
+        options={[
+          { value: "inherit", label: "Inherit" },
+          { value: "true", label: "On" },
+          { value: "false", label: "Off" },
+        ]}
+      />
     </div>
   );
 }
@@ -157,10 +91,12 @@ function OptionalNumberInput({
   disabled?: boolean;
   onChange: (next: number | null) => void;
 }) {
+  const overridden = value !== null && value !== undefined;
   return (
     <div className="space-y-1">
-      <label htmlFor={id} className="block text-xs font-medium">
-        {label}
+      <label htmlFor={id} className="inline-flex items-center gap-1.5 text-xs font-medium">
+        {overridden && <StatusDot tone="info" size="xs" title="Overridden" />}
+        <span>{label}</span>
       </label>
       <input
         id={id}
@@ -178,9 +114,7 @@ function OptionalNumberInput({
             return;
           }
           const n = Math.round(Number(raw));
-          if (Number.isFinite(n)) {
-            onChange(n);
-          }
+          if (Number.isFinite(n)) onChange(n);
         }}
       />
     </div>
@@ -208,42 +142,39 @@ export function WorkspacePolicyEditor({
   const customCommands = al.commands ?? null;
   const customRoots = al.allowed_roots ?? null;
   const riskyCommands = (customCommands ?? []).filter((cmd) => escapeSet.has(cmd));
+  const shellOverrideCount = Object.values(sh).filter((v) => v !== null && v !== undefined).length;
 
   function patchAllowlist(patch: Partial<AllowlistOverride>) {
-    onChange({
-      ...value,
-      allowlist: { ...al, ...patch },
-    });
+    onChange({ ...value, allowlist: { ...al, ...patch } });
   }
 
   function patchSandbox(patch: Partial<SandboxOverride>) {
-    onChange({
-      ...value,
-      sandbox: { ...sb, ...patch },
-    });
+    onChange({ ...value, sandbox: { ...sb, ...patch } });
   }
 
   function patchUnrestricted(patch: Partial<UnrestrictedOverride>) {
-    onChange({
-      ...value,
-      unrestricted: { ...un, ...patch },
-    });
+    onChange({ ...value, unrestricted: { ...un, ...patch } });
   }
 
   function patchShell(patch: Partial<ShellOverride>) {
-    onChange({
-      ...value,
-      shell: { ...sh, ...patch },
-    });
+    onChange({ ...value, shell: { ...sh, ...patch } });
   }
 
-  function addCommand() {
-    const cleaned = newCmd.trim();
-    if (!cleaned) return;
-    const base = customCommands ?? [...baseConfig.allowlist.commands];
-    if (!base.includes(cleaned)) {
-      patchAllowlist({ commands: [...base, cleaned] });
+  function addCommands() {
+    const items = newCmd
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (items.length === 0) return;
+    const base = [...(customCommands ?? baseConfig.allowlist.commands)];
+    const existing = new Set(base);
+    for (const cmd of items) {
+      if (!existing.has(cmd)) {
+        base.push(cmd);
+        existing.add(cmd);
+      }
     }
+    patchAllowlist({ commands: base });
     setNewCmd("");
   }
 
@@ -260,37 +191,39 @@ export function WorkspacePolicyEditor({
   return (
     <div className="space-y-4">
       {effectiveMode === "allowlist" && (
-        <div className="space-y-3">
+        <div className="space-y-4">
           <div className="space-y-2">
-            <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
-              <input
-                type="checkbox"
-                disabled={disabled}
-                checked={customCommands !== null}
-                onChange={(e) => {
-                  patchAllowlist({
-                    commands: e.target.checked ? [...baseConfig.allowlist.commands] : null,
-                  });
-                }}
-              />
-              <span>Custom command allowlist for this workspace</span>
-            </label>
+            <Switch
+              id={`${idPrefix}-custom-cmds`}
+              checked={customCommands !== null}
+              disabled={disabled}
+              label="Custom command allowlist"
+              description={
+                customCommands === null
+                  ? `Inheriting ${baseConfig.allowlist.commands.length} base commands`
+                  : `${customCommands.length} command${customCommands.length === 1 ? "" : "s"} configured for this scope`
+              }
+              onChange={(checked) => {
+                patchAllowlist({
+                  commands: checked ? [...baseConfig.allowlist.commands] : null,
+                });
+              }}
+            />
 
             {customCommands === null ? (
-              <p className="text-xs mono" style={{ color: "var(--muted)" }}>
-                Inheriting global commands ({baseConfig.allowlist.commands.length}):{" "}
+              <p className="text-[11px] mono pl-11 line-clamp-2" style={{ color: "var(--muted)" }}>
                 {baseConfig.allowlist.commands.join(", ") || "none"}
               </p>
             ) : (
-              <div className="space-y-2">
+              <div className="space-y-2 pl-11">
                 <div className="flex flex-wrap gap-1.5">
                   {customCommands.map((cmd) => {
                     const risky = escapeSet.has(cmd);
                     return (
                       <span
                         key={cmd}
-                        className={`inline-flex items-center gap-1 px-2 py-0.5 text-xs mono rounded border ${
-                          risky ? "bg-warning-surface" : "chip"
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 text-xs mono rounded-md border ${
+                          risky ? "bg-warning-surface text-warning" : "chip"
                         }`}
                       >
                         <span>{cmd}</span>
@@ -298,7 +231,7 @@ export function WorkspacePolicyEditor({
                           type="button"
                           disabled={disabled}
                           aria-label={`Remove ${cmd}`}
-                          className="hover:text-danger cursor-pointer"
+                          className="hover:text-[var(--danger)] cursor-pointer"
                           onClick={() =>
                             patchAllowlist({
                               commands: customCommands.filter((c) => c !== cmd),
@@ -318,11 +251,11 @@ export function WorkspacePolicyEditor({
                 </div>
 
                 {riskyCommands.length > 0 && (
-                  <div className="p-2 rounded border bg-warning-surface flex items-start gap-2 text-xs">
+                  <div className="p-2.5 rounded-lg border bg-warning-surface flex items-start gap-2 text-xs">
                     <AlertTriangle className="w-3.5 h-3.5 text-warning shrink-0 mt-0.5" aria-hidden="true" />
                     <span>
-                      Shell-escape binaries in workspace allowlist:{" "}
-                      <code className="mono">{riskyCommands.join(", ")}</code>.
+                      Shell-escape binaries:{" "}
+                      <code className="mono font-semibold">{riskyCommands.join(", ")}</code>
                     </span>
                   </div>
                 )}
@@ -332,14 +265,14 @@ export function WorkspacePolicyEditor({
                     id={`${idPrefix}-add-cmd`}
                     type="text"
                     disabled={disabled}
-                    placeholder="Add command (e.g. pytest, uv, npm)"
+                    placeholder="pytest, uv, npm (space or comma separated)"
                     className="input-ctrl flex-1 mono text-xs py-1 min-h-8 h-8"
                     value={newCmd}
                     onChange={(e) => setNewCmd(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter") {
+                      if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                         e.preventDefault();
-                        addCommand();
+                        addCommands();
                       }
                     }}
                   />
@@ -347,7 +280,7 @@ export function WorkspacePolicyEditor({
                     type="button"
                     disabled={disabled || !newCmd.trim()}
                     className="btn-secondary text-xs px-2.5 py-1 min-h-8 h-8"
-                    onClick={addCommand}
+                    onClick={addCommands}
                   >
                     <Plus className="w-3.5 h-3.5" aria-hidden="true" />
                     Add
@@ -357,42 +290,41 @@ export function WorkspacePolicyEditor({
             )}
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
-            <TriStateBool
-              id={`${idPrefix}-allow-cd`}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
+            <TriStateToggle
               label="Allow cd"
               inherited={baseConfig.allowlist.allow_cd}
               value={al.allow_cd}
               disabled={disabled}
               onChange={(next) => patchAllowlist({ allow_cd: next })}
             />
-            <TriStateBool
-              id={`${idPrefix}-allow-redirects`}
+            <TriStateToggle
               label="Allow redirects"
               inherited={baseConfig.allowlist.allow_redirects}
               value={al.allow_redirects}
               disabled={disabled}
               onChange={(next) => patchAllowlist({ allow_redirects: next })}
             />
-            <TriStateBool
-              id={`${idPrefix}-al-block-sudo`}
+            <TriStateToggle
               label="Block sudo"
               inherited={baseConfig.allowlist.block_sudo}
               value={al.block_sudo}
               disabled={disabled}
               onChange={(next) => patchAllowlist({ block_sudo: next })}
             />
-            <TriStateBool
-              id={`${idPrefix}-prompt-on-deny`}
+            <TriStateToggle
               label="Prompt on deny"
               inherited={baseConfig.allowlist.prompt_on_deny}
               value={al.prompt_on_deny}
               disabled={disabled}
               onChange={(next) => patchAllowlist({ prompt_on_deny: next })}
             />
+          </div>
+
+          <div className="max-w-xs">
             <OptionalNumberInput
               id={`${idPrefix}-approval-timeout`}
-              label="Prompt timeout (s)"
+              label="Approval prompt timeout (s)"
               inherited={baseConfig.allowlist.approval_timeout_seconds}
               min={5}
               max={300}
@@ -402,37 +334,37 @@ export function WorkspacePolicyEditor({
             />
           </div>
 
-          <div className="space-y-2">
-            <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
-              <input
-                type="checkbox"
-                disabled={disabled}
-                checked={customRoots !== null}
-                onChange={(e) => {
-                  patchAllowlist({
-                    allowed_roots: e.target.checked
-                      ? [...baseConfig.allowlist.allowed_roots]
-                      : null,
-                  });
-                }}
-              />
-              <span>Custom allowed roots for this workspace</span>
-            </label>
+          <div className="space-y-2 pt-1">
+            <Switch
+              id={`${idPrefix}-custom-roots`}
+              checked={customRoots !== null}
+              disabled={disabled}
+              label="Custom allowed roots"
+              description={
+                customRoots === null
+                  ? baseConfig.allowlist.allowed_roots.length > 0
+                    ? `Inheriting ${baseConfig.allowlist.allowed_roots.length} root(s)`
+                    : "Inheriting unrestricted roots (except protected dirs)"
+                  : `${customRoots.length} allowed root${customRoots.length === 1 ? "" : "s"}`
+              }
+              onChange={(checked) => {
+                patchAllowlist({
+                  allowed_roots: checked ? [...baseConfig.allowlist.allowed_roots] : null,
+                });
+              }}
+            />
             {customRoots !== null && (
-              <div className="space-y-2">
+              <div className="space-y-2 pl-11">
                 {customRoots.length > 0 && (
                   <div className="flex flex-wrap gap-1.5">
                     {customRoots.map((root) => (
-                      <span
-                        key={root}
-                        className="chip inline-flex items-center gap-1 px-2 py-0.5 text-xs mono"
-                      >
+                      <span key={root} className="chip text-xs mono">
                         <span>{root}</span>
                         <button
                           type="button"
                           disabled={disabled}
                           aria-label={`Remove root ${root}`}
-                          className="hover:text-danger cursor-pointer"
+                          className="hover:text-[var(--danger)] cursor-pointer"
                           onClick={() =>
                             patchAllowlist({
                               allowed_roots: customRoots.filter((r) => r !== root),
@@ -455,7 +387,7 @@ export function WorkspacePolicyEditor({
                     value={newRoot}
                     onChange={(e) => setNewRoot(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter") {
+                      if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                         e.preventDefault();
                         addRoot();
                       }
@@ -478,17 +410,15 @@ export function WorkspacePolicyEditor({
       )}
 
       {effectiveMode === "sandbox" && (
-        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-          <TriStateBool
-            id={`${idPrefix}-sb-share-net`}
-            label="Sandbox network (share_net)"
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-w-xl">
+          <TriStateToggle
+            label="Sandbox network (--share-net)"
             inherited={baseConfig.sandbox.share_net}
             value={sb.share_net}
             disabled={disabled}
             onChange={(next) => patchSandbox({ share_net: next })}
           />
-          <TriStateBool
-            id={`${idPrefix}-sb-block-sudo`}
+          <TriStateToggle
             label="Block sudo"
             inherited={baseConfig.sandbox.block_sudo}
             value={sb.block_sudo}
@@ -499,9 +429,8 @@ export function WorkspacePolicyEditor({
       )}
 
       {effectiveMode === "unrestricted" && (
-        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-          <TriStateBool
-            id={`${idPrefix}-un-block-sudo`}
+        <div className="max-w-xs">
+          <TriStateToggle
             label="Block sudo"
             inherited={baseConfig.unrestricted.block_sudo}
             value={un.block_sudo}
@@ -511,14 +440,21 @@ export function WorkspacePolicyEditor({
         </div>
       )}
 
-      <details className="pt-1">
+      <details className="pt-2 border-t group" style={{ borderColor: "var(--border)" }} open={shellOverrideCount > 0}>
         <summary
-          className="text-xs font-medium cursor-pointer select-none"
+          className="inline-flex items-center gap-1.5 text-xs font-medium cursor-pointer select-none list-none [&::-webkit-details-marker]:hidden"
           style={{ color: "var(--muted)" }}
         >
-          Shell Timeout &amp; Output Overrides
+          <ChevronRight
+            className="w-3.5 h-3.5 shrink-0 transition-transform group-open:rotate-90"
+            aria-hidden="true"
+          />
+          <span>Shell timeout &amp; output overrides</span>
+          {shellOverrideCount > 0 && (
+            <span className="badge-info tabular-nums">{shellOverrideCount} set</span>
+          )}
         </summary>
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-2">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-3">
           <OptionalNumberInput
             id={`${idPrefix}-default-timeout`}
             label="Default timeout (s)"

@@ -1,25 +1,72 @@
-import { type FormEvent, useEffect, useId, useRef, useState } from "react";
-import { AlertTriangle, ChevronRight, Plus, Save, SearchCheck, Trash2, X } from "lucide-react";
+import { type FormEvent, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  ArrowDownAZ,
+  Box,
+  ChevronRight,
+  FileDiff,
+  Plus,
+  Save,
+  Search,
+  SearchCheck,
+  ShieldCheck,
+  ShieldOff,
+  SlidersHorizontal,
+  Trash2,
+  X,
+} from "lucide-react";
 import { api } from "../api";
-import type { McpTermConfig, OverviewSnapshot, SecurityMode, ToolMetadata } from "../types";
+import type {
+  McpTermConfig,
+  OverviewSnapshot,
+  SecurityMode,
+  ToolMetadata,
+  WorkspacePolicyOverride,
+} from "../types";
+import { computeConfigDiff } from "../utils/diff";
 import { formatDuration } from "../utils/duration";
 import { formatBytes, resolveDraftModeRule } from "../utils/policy";
-import { hasPolicyOverride } from "./WorkspacePolicyEditor";
+import { PolicyDiffDialog } from "./PolicyDiffDialog";
+import {
+  WorkspacePolicyEditor,
+  compactPolicyOverride,
+  countPolicyOverrides,
+} from "./WorkspacePolicyEditor";
+import { CopyButton, Kbd, ModeBadge, StatusDot, Switch } from "./ui";
 
 interface PolicyViewProps {
   snapshot: OverviewSnapshot;
   onNotify: (msg: string, isError?: boolean) => void;
   onRefresh: () => Promise<boolean>;
   onDirtyChange?: (dirty: boolean) => void;
+  sectionPreset?: {
+    section: SectionKey;
+    seq: number;
+  } | null;
 }
 
-const MODE_DESCRIPTIONS: Record<SecurityMode, string> = {
-  allowlist:
-    "AST-validated command allowlist via tree-sitter-bash. Blocks subshells, expansions, and unlisted binaries.",
-  sandbox:
-    "Bubblewrap (bwrap) container isolation with virtual /workspace and unmounted host $HOME / ~/.ssh.",
-  unrestricted:
-    "Direct host bash execution (with optional sudo block). Use only for trusted repositories.",
+const MODE_META: Record<
+  SecurityMode,
+  { description: string; boundary: string; Icon: typeof ShieldCheck }
+> = {
+  allowlist: {
+    description:
+      "AST-validated command allowlist via tree-sitter-bash. Blocks subshells, expansions, and unlisted binaries.",
+    boundary: "Host FS (allowed roots) · Prompt on deny",
+    Icon: ShieldCheck,
+  },
+  sandbox: {
+    description:
+      "Bubblewrap (bwrap) container isolation with virtual /workspace and unmounted host $HOME / ~/.ssh.",
+    boundary: "Isolated mount · Configurable network",
+    Icon: Box,
+  },
+  unrestricted: {
+    description:
+      "Direct host bash execution with optional sudo block. Use only for trusted repositories.",
+    boundary: "Full host access · High trust",
+    Icon: ShieldOff,
+  },
 };
 
 const FALLBACK_TOOL_METADATA: ToolMetadata[] = [
@@ -33,6 +80,8 @@ const FALLBACK_TOOL_METADATA: ToolMetadata[] = [
   { name: "read_image", default_read_only: true, category: "filesystem" },
   { name: "load_skill", default_read_only: true, category: "context" },
 ];
+
+type SectionKey = "allowlist" | "sandbox" | "tools" | "limits" | "emails";
 
 function LimitNumberInput({
   id,
@@ -57,9 +106,7 @@ function LimitNumberInput({
   const [focused, setFocused] = useState(false);
 
   useEffect(() => {
-    if (!focused) {
-      setText(String(value));
-    }
+    if (!focused) setText(String(value));
   }, [value, focused]);
 
   function parseValid(raw: string): number | null {
@@ -82,7 +129,7 @@ function LimitNumberInput({
       step={step}
       aria-invalid={isInvalid || undefined}
       aria-describedby={describedBy}
-      className="input-ctrl mono tabular-nums"
+      className="input-ctrl mono tabular-nums text-xs"
       style={isInvalid ? { borderColor: "var(--danger)" } : undefined}
       value={text}
       onFocus={() => setFocused(true)}
@@ -90,9 +137,7 @@ function LimitNumberInput({
         const raw = e.target.value;
         setText(raw);
         const valid = parseValid(raw);
-        if (valid !== null) {
-          onCommit(valid);
-        }
+        if (valid !== null) onCommit(valid);
       }}
       onKeyDown={(e) => {
         if (e.key === "Enter") {
@@ -125,16 +170,20 @@ export function PolicyView({
   onNotify,
   onRefresh,
   onDirtyChange,
+  sectionPreset,
 }: PolicyViewProps) {
   const defaultModeHeadingId = useId();
   const stickySentinelRef = useRef<HTMLDivElement | null>(null);
+  const formRef = useRef<HTMLFormElement | null>(null);
   const [isSticky, setIsSticky] = useState(false);
   const prevSavedAllowlistRef = useRef<string[]>(snapshot.config.allowlist.commands);
   const [draft, setDraft] = useState<McpTermConfig>(() => structuredClone(snapshot.config));
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [activeSection, setActiveSection] = useState<string>("policy-mode");
 
-  const [openSections, setOpenSections] = useState(() => ({
+  const [openSections, setOpenSections] = useState<Record<SectionKey, boolean>>(() => ({
     allowlist: snapshot.config.mode === "allowlist",
     sandbox: snapshot.config.mode !== "allowlist",
     tools: false,
@@ -143,14 +192,16 @@ export function PolicyView({
   }));
 
   const [newCommand, setNewCommand] = useState("");
+  const [cmdSearch, setCmdSearch] = useState("");
+  const [cmdOnlyRisky, setCmdOnlyRisky] = useState(false);
   const [newRoot, setNewRoot] = useState("");
   const [newEmail, setNewEmail] = useState("");
   const [newRulePath, setNewRulePath] = useState("");
   const [newRuleMode, setNewRuleMode] = useState<SecurityMode>("unrestricted");
+  const [expandedRuleIdx, setExpandedRuleIdx] = useState<number | null>(null);
 
   const [browserNotifPerm, setBrowserNotifPerm] = useState<NotificationPermission | "unsupported">(
-    () =>
-      typeof Notification === "undefined" ? "unsupported" : Notification.permission,
+    () => (typeof Notification === "undefined" ? "unsupported" : Notification.permission),
   );
 
   const [testPath, setTestPath] = useState("");
@@ -160,6 +211,56 @@ export function PolicyView({
     source: string;
     evaluatedOn: "draft" | "saved";
   } | null>(null);
+
+  const pendingChanges = useMemo(
+    () => (dirty ? computeConfigDiff(snapshot.config, draft) : []),
+    [dirty, snapshot.config, draft],
+  );
+
+  const stickyBarRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const ids = [
+      "policy-mode",
+      "policy-rules",
+      "policy-allowlist",
+      "policy-sandbox",
+      "policy-tools",
+      "policy-limits",
+      "policy-emails",
+    ];
+    const updateActive = () => {
+      const stickyBottom = stickyBarRef.current?.getBoundingClientRect().bottom ?? 180;
+      const marker = stickyBottom + 48;
+      let current = ids[0];
+      for (const id of ids) {
+        const el = document.getElementById(id);
+        if (!el) continue;
+        if (el.getBoundingClientRect().top <= marker) {
+          current = id;
+        }
+      }
+      setActiveSection(current);
+    };
+    updateActive();
+    document.addEventListener("scroll", updateActive, { passive: true, capture: true });
+    window.addEventListener("resize", updateActive, { passive: true });
+    return () => {
+      document.removeEventListener("scroll", updateActive, { capture: true });
+      window.removeEventListener("resize", updateActive);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!sectionPreset) return;
+    const targetId = `policy-${sectionPreset.section}`;
+    setOpenSections((prev) => ({ ...prev, [sectionPreset.section]: true }));
+    setActiveSection(targetId);
+    const id = window.setTimeout(() => {
+      document.getElementById(targetId)?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 60);
+    return () => window.clearTimeout(id);
+  }, [sectionPreset]);
 
   useEffect(() => {
     onDirtyChange?.(dirty);
@@ -173,7 +274,6 @@ export function PolicyView({
     if (!dirty) {
       setDraft(structuredClone(snapshot.config));
     } else {
-      // Merge commands added externally (e.g., via Always Allow in ApprovalDialog) into a dirty draft.
       const prevSet = new Set(prevSavedAllowlistRef.current);
       const newlyAdded = snapshot.config.allowlist.commands.filter((cmd) => !prevSet.has(cmd));
       if (newlyAdded.length > 0) {
@@ -197,22 +297,33 @@ export function PolicyView({
     const el = stickySentinelRef.current;
     if (!el || typeof IntersectionObserver === "undefined") return;
     const io = new IntersectionObserver(
-      ([entry]) => {
-        setIsSticky(!entry.isIntersecting);
-      },
+      ([entry]) => setIsSticky(!entry.isIntersecting),
       { threshold: 0 },
     );
     io.observe(el);
     return () => io.disconnect();
   }, []);
 
-  const escapeSet = new Set(snapshot.escape_binaries);
-  const riskyAllowed = draft.allowlist.commands.filter((c) => escapeSet.has(c));
+  const escapeSet = useMemo(() => new Set(snapshot.escape_binaries), [snapshot.escape_binaries]);
+  const riskyAllowed = useMemo(
+    () => draft.allowlist.commands.filter((c) => escapeSet.has(c)),
+    [draft.allowlist.commands, escapeSet],
+  );
+
+  const filteredCommands = useMemo(() => {
+    const q = cmdSearch.trim().toLowerCase();
+    return draft.allowlist.commands.filter((cmd) => {
+      if (cmdOnlyRisky && !escapeSet.has(cmd)) return false;
+      if (q && !cmd.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [draft.allowlist.commands, cmdSearch, cmdOnlyRisky, escapeSet]);
 
   const toolMetadata =
     snapshot.tool_metadata && snapshot.tool_metadata.length > 0
       ? snapshot.tool_metadata
       : FALLBACK_TOOL_METADATA;
+
   const toolOverrides = draft.tools?.read_only_overrides ?? {};
   const effectiveReadOnly = (tool: ToolMetadata): boolean =>
     Object.prototype.hasOwnProperty.call(toolOverrides, tool.name)
@@ -258,9 +369,8 @@ export function PolicyView({
     setDraft((prev) => updater(structuredClone(prev)));
   }
 
-  async function handleSave(e: FormEvent) {
-    e.preventDefault();
-    if (!dirty) return;
+  async function submitSave() {
+    if (!dirty || saving) return;
     if (hasLimitErrors) {
       setOpenSections((prev) => ({
         ...prev,
@@ -298,6 +408,32 @@ export function PolicyView({
     }
   }
 
+  function handleSave(e: FormEvent) {
+    e.preventDefault();
+    submitSave();
+  }
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        if (dirty && !saving) submitSave();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+
+  function jumpToSection(id: string, sectionKey?: SectionKey) {
+    setActiveSection(id);
+    if (sectionKey) {
+      setOpenSections((prev) => ({ ...prev, [sectionKey]: true }));
+    }
+    window.setTimeout(() => {
+      document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 30);
+  }
+
   function addCommand() {
     const items = newCommand
       .split(/[\s,]+/)
@@ -317,6 +453,48 @@ export function PolicyView({
     setNewCommand("");
   }
 
+  function sortCommands() {
+    updateDraft((c) => {
+      c.allowlist.commands.sort((a, b) => a.localeCompare(b));
+      return c;
+    });
+  }
+
+  function removeRiskyCommands() {
+    updateDraft((c) => {
+      c.allowlist.commands = c.allowlist.commands.filter((cmd) => !escapeSet.has(cmd));
+      return c;
+    });
+    setCmdOnlyRisky(false);
+    onNotify("Removed shell-escape binaries from draft allowlist. Save to apply.");
+  }
+
+  function addPresetCommands(label: string, commands: string[]) {
+    const existing = new Set(draft.allowlist.commands);
+    const toAdd = commands.filter((cmd) => !existing.has(cmd));
+    const added = toAdd.length;
+    if (added === 0) {
+      onNotify(`${label} commands are already in the allowlist.`);
+      return;
+    }
+    updateDraft((c) => {
+      const set = new Set(c.allowlist.commands);
+      for (const cmd of toAdd) {
+        if (!set.has(cmd)) {
+          c.allowlist.commands.push(cmd);
+          set.add(cmd);
+        }
+      }
+      return c;
+    });
+    const riskyAdded = toAdd.filter((cmd) => escapeSet.has(cmd));
+    onNotify(
+      riskyAdded.length > 0
+        ? `Added ${added} ${label} command(s) (includes shell-escape: ${riskyAdded.join(", ")}). Save to apply.`
+        : `Added ${added} ${label} command(s) to draft allowlist. Save to apply.`,
+    );
+  }
+
   function addModeRule() {
     const cleaned = newRulePath.trim();
     if (!cleaned) return;
@@ -334,13 +512,22 @@ export function PolicyView({
     setNewRulePath("");
   }
 
+  function updateRuleOverrides(idx: number, next: WorkspacePolicyOverride) {
+    const compacted = compactPolicyOverride(next);
+    updateDraft((c) => {
+      c.mode_rules[idx] = {
+        ...c.mode_rules[idx],
+        overrides: compacted,
+      };
+      return c;
+    });
+  }
+
   function addAllowedRoot() {
     const v = newRoot.trim();
     if (!v) return;
     updateDraft((c) => {
-      if (!c.allowlist.allowed_roots.includes(v)) {
-        c.allowlist.allowed_roots.push(v);
-      }
+      if (!c.allowlist.allowed_roots.includes(v)) c.allowlist.allowed_roots.push(v);
       return c;
     });
     setNewRoot("");
@@ -363,11 +550,8 @@ export function PolicyView({
   function setToolReadOnly(tool: ToolMetadata, checked: boolean) {
     updateDraft((c) => {
       const next = { ...(c.tools?.read_only_overrides ?? {}) };
-      if (checked === tool.default_read_only) {
-        delete next[tool.name];
-      } else {
-        next[tool.name] = checked;
-      }
+      if (checked === tool.default_read_only) delete next[tool.name];
+      else next[tool.name] = checked;
       c.tools = { read_only_overrides: next };
       return c;
     });
@@ -377,9 +561,7 @@ export function PolicyView({
     updateDraft((c) => {
       const next: Record<string, boolean> = {};
       for (const tool of toolMetadata) {
-        if (checked !== tool.default_read_only) {
-          next[tool.name] = checked;
-        }
+        if (checked !== tool.default_read_only) next[tool.name] = checked;
       }
       c.tools = { read_only_overrides: next };
       return c;
@@ -398,9 +580,7 @@ export function PolicyView({
     if (!trimmed) return;
     if (dirty) {
       const res = resolveDraftModeRule(trimmed, draft);
-      if (res) {
-        setTestResult({ ...res, evaluatedOn: "draft" });
-      }
+      if (res) setTestResult({ ...res, evaluatedOn: "draft" });
       return;
     }
     try {
@@ -417,53 +597,156 @@ export function PolicyView({
     ? { ...liveDraftResult, evaluatedOn: "draft" as const }
     : testResult;
 
+  const matchedRulePath =
+    displayedTestResult?.source === "mode_rule"
+      ? displayedTestResult.matched_rule_root
+      : null;
+
   return (
-    <form onSubmit={handleSave} className="space-y-5" aria-label="Security Policy and Configuration">
+    <>
+      <form
+        ref={formRef}
+        onSubmit={handleSave}
+        className="space-y-5"
+        aria-label="Security Policy and Configuration"
+      >
       <div ref={stickySentinelRef} className="h-px -mb-5 pointer-events-none" aria-hidden="true" />
+
+      {/* Sticky save & jump bar */}
       <div
-        className={`sticky top-0 z-10 py-3 flex flex-wrap items-center justify-between gap-3 transition-colors ${
-          isSticky ? "border-b shadow-sm" : ""
+        ref={stickyBarRef}
+        className={`sticky top-14 z-20 -mx-4 sm:-mx-6 px-4 sm:px-6 py-3 transition-colors space-y-2.5 ${
+          isSticky ? "border-b backdrop-blur-md" : ""
         }`}
         style={{
-          backgroundColor: "var(--bg)",
+          backgroundColor: isSticky ? "var(--surface-header)" : "transparent",
           borderColor: isSticky ? "var(--border)" : "transparent",
         }}
       >
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight">Policy &amp; Configuration</h1>
-          <p className="text-xs mono" style={{ color: "var(--muted)" }}>
-            {snapshot.config_path}
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          {dirty && (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-xl font-semibold tracking-tight">Policy &amp; Rules</h1>
+              {dirty && <span className="badge-warning">Unsaved changes</span>}
+              {hasLimitErrors && <span className="badge-danger">Validation error</span>}
+            </div>
+            <div className="flex items-center gap-1.5 mt-0.5">
+              <p className="text-xs mono truncate" style={{ color: "var(--muted)" }} title={snapshot.config_path}>
+                {snapshot.config_path}
+              </p>
+              <CopyButton
+                value={snapshot.config_path}
+                label="config path"
+                className="min-h-5 h-5 px-1"
+                onNotify={onNotify}
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {dirty && (
+              <button
+                type="button"
+                className="btn-secondary text-xs min-h-8 h-8 px-3"
+                onClick={() => {
+                  setDraft(structuredClone(snapshot.config));
+                  setDirty(false);
+                }}
+              >
+                Discard
+              </button>
+            )}
             <button
               type="button"
-              className="btn-secondary text-sm"
-              onClick={() => {
-                setDraft(structuredClone(snapshot.config));
-                setDirty(false);
-              }}
+              className="btn-secondary text-xs min-h-8 h-8 px-3"
+              onClick={() => setDiffOpen(true)}
             >
-              Discard
+              <FileDiff className="w-3.5 h-3.5" aria-hidden="true" />
+              {dirty ? `Review (${pendingChanges.length})` : "Preview TOML"}
             </button>
-          )}
-          <button
-            type="submit"
-            disabled={saving || !dirty}
-            className={dirty ? "btn-primary text-sm" : "btn-secondary text-sm"}
-          >
-            <Save className="w-4 h-4" aria-hidden="true" />
-            {saving ? "Saving..." : dirty ? "Save Changes" : "Saved"}
-          </button>
+            <button
+              type="submit"
+              disabled={saving || !dirty}
+              className={dirty ? "btn-primary text-xs min-h-8 h-8 px-3" : "btn-secondary text-xs min-h-8 h-8 px-3"}
+            >
+              <Save className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{saving ? "Saving..." : dirty ? "Save changes" : "Saved"}</span>
+              {dirty && <span className="hidden sm:inline opacity-75"><Kbd>⌘S</Kbd></span>}
+            </button>
+          </div>
         </div>
+
+        {/* Section jump rail with scroll-spy highlight */}
+        <nav aria-label="Policy sections" className="flex flex-wrap items-center gap-1.5 pb-0.5">
+          {[
+            { id: "policy-mode", label: "Mode" },
+            { id: "policy-rules", label: `Rules (${draft.mode_rules.length})` },
+            {
+              id: "policy-allowlist",
+              label: `Allowlist (${draft.allowlist.commands.length})`,
+              section: "allowlist" as SectionKey,
+              dot: approvalTimeoutError ? "danger" : riskyAllowed.length > 0 ? "warning" : undefined,
+              dotTitle: approvalTimeoutError
+                ? "Validation error in approval timeout"
+                : riskyAllowed.length > 0
+                  ? `${riskyAllowed.length} shell-escape binary warning`
+                  : undefined,
+            },
+            { id: "policy-sandbox", label: "Sandbox", section: "sandbox" as SectionKey },
+            {
+              id: "policy-tools",
+              label: `Tools (${toolMetadata.length})`,
+              section: "tools" as SectionKey,
+              dot: overrideCount > 0 ? "info" : undefined,
+              dotTitle: overrideCount > 0 ? `${overrideCount} custom tool override(s)` : undefined,
+            },
+            {
+              id: "policy-limits",
+              label: "Limits",
+              section: "limits" as SectionKey,
+              dot: hasShellWorkspaceLimitErrors ? "danger" : undefined,
+              dotTitle: hasShellWorkspaceLimitErrors ? "Validation error in limits" : undefined,
+            },
+            { id: "policy-emails", label: `Emails (${draft.allowed_emails.length})`, section: "emails" as SectionKey },
+          ].map((item) => {
+            const isActive = activeSection === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                title={item.dotTitle}
+                aria-current={isActive ? "location" : undefined}
+                onClick={() => jumpToSection(item.id, item.section)}
+                className="chip shrink-0 cursor-pointer hover:bg-[var(--surface)] transition-colors py-1 px-2.5 text-xs font-medium tabular-nums"
+                style={{
+                  color: isActive ? "var(--text)" : "var(--muted)",
+                  backgroundColor: isActive ? "var(--surface)" : "var(--surface-2)",
+                  borderColor: isActive ? "var(--border-strong)" : "var(--border)",
+                }}
+              >
+                {item.dot && <StatusDot tone={item.dot as "danger" | "warning" | "info"} size="xs" title={item.dotTitle} />}
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
       </div>
 
-      {/* Default Security Mode */}
-      <section className="card p-5 space-y-3 scroll-mt-24" aria-labelledby={defaultModeHeadingId}>
-        <h2 id={defaultModeHeadingId} className="text-base font-semibold tracking-tight">
-          Default Security Mode
-        </h2>
+      {/* Default security mode */}
+      <section
+        id="policy-mode"
+        className="card p-5 space-y-3 scroll-mt-48"
+        aria-labelledby={defaultModeHeadingId}
+      >
+        <div>
+          <h2 id={defaultModeHeadingId} className="text-base font-semibold tracking-tight">
+            Default security mode
+          </h2>
+          <p className="text-xs mt-0.5" style={{ color: "var(--muted)" }}>
+            Applied to new Task Workspaces that do not match a directory Mode Rule below.
+          </p>
+        </div>
+
         <div
           role="radiogroup"
           aria-labelledby={defaultModeHeadingId}
@@ -471,40 +754,59 @@ export function PolicyView({
         >
           {(["allowlist", "sandbox", "unrestricted"] as SecurityMode[]).map((m) => {
             const selected = draft.mode === m;
+            const meta = MODE_META[m];
+            const Icon = meta.Icon;
+            const activeColor =
+              m === "sandbox"
+                ? "var(--success)"
+                : m === "unrestricted"
+                  ? "var(--danger)"
+                  : "var(--accent)";
             return (
               <label
                 key={m}
-                className={`p-3.5 rounded-lg cursor-pointer flex items-start gap-2.5 border transition-colors ${
-                  selected
-                    ? "border-[var(--accent)] ring-1 ring-[var(--accent)]"
-                    : "border-[var(--border)]"
-                }`}
+                className="p-4 rounded-xl cursor-pointer flex flex-col justify-between gap-3 border transition-colors"
                 style={{
                   backgroundColor: selected
-                    ? "color-mix(in oklab, var(--accent) 8%, var(--surface-2))"
-                    : "var(--surface-2)",
+                    ? `color-mix(in oklab, ${activeColor} 7%, var(--surface))`
+                    : "var(--bg)",
+                  borderColor: selected ? activeColor : "var(--border)",
                 }}
               >
-                <input
-                  type="radio"
-                  name="default-mode"
-                  value={m}
-                  checked={selected}
-                  onChange={() => {
-                    updateDraft((c) => ({ ...c, mode: m }));
-                    setOpenSections((prev) => ({
-                      ...prev,
-                      allowlist: m === "allowlist" ? true : prev.allowlist,
-                      sandbox: m !== "allowlist" ? true : prev.sandbox,
-                    }));
-                  }}
-                  className="mt-1"
-                />
-                <div>
-                  <div className="font-semibold mono text-sm">{m}</div>
-                  <p className="text-xs mt-1" style={{ color: "var(--muted)" }}>
-                    {MODE_DESCRIPTIONS[m]}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-2 font-semibold mono text-sm">
+                      <Icon
+                        className="w-4 h-4 shrink-0"
+                        style={{ color: selected ? activeColor : "var(--muted)" }}
+                        aria-hidden="true"
+                      />
+                      {m}
+                    </span>
+                    <input
+                      type="radio"
+                      name="default-mode"
+                      value={m}
+                      checked={selected}
+                      onChange={() => {
+                        updateDraft((c) => ({ ...c, mode: m }));
+                        setOpenSections((prev) => ({
+                          ...prev,
+                          allowlist: m === "allowlist" ? true : prev.allowlist,
+                          sandbox: m !== "allowlist" ? true : prev.sandbox,
+                        }));
+                      }}
+                    />
+                  </div>
+                  <p className="text-xs leading-relaxed" style={{ color: "var(--muted)" }}>
+                    {meta.description}
                   </p>
+                </div>
+                <div
+                  className="text-[11px] font-medium pt-2 border-t"
+                  style={{ borderColor: "var(--border)", color: selected ? "var(--text)" : "var(--subtle)" }}
+                >
+                  {meta.boundary}
                 </div>
               </label>
             );
@@ -513,65 +815,113 @@ export function PolicyView({
       </section>
 
       {/* Per-Folder Mode Rules */}
-      <section className="card p-5 space-y-4 scroll-mt-24">
+      <section id="policy-rules" className="card p-5 space-y-4 scroll-mt-48">
         <div>
-          <h2 className="text-base font-semibold tracking-tight">Mode Rules</h2>
-          <p className="text-xs" style={{ color: "var(--muted)" }}>
-            Pin specific directories to a Security Mode (longest matching path wins). Folders pinned
-            to <code>sandbox</code> isolate that folder as <code>/workspace</code>.
+          <h2 className="text-base font-semibold tracking-tight">Mode rules</h2>
+          <p className="text-xs mt-0.5" style={{ color: "var(--muted)" }}>
+            Pin directories to a Security Mode and optional policy overrides (longest matching path wins).
+            Folders pinned to <code className="mono">sandbox</code> mount as <code className="mono">/workspace</code>.
           </p>
         </div>
 
         {draft.mode_rules.length > 0 && (
-          <div
-            className="border rounded-lg divide-y divide-[var(--border)]"
-            style={{ borderColor: "var(--border)" }}
-          >
-            {draft.mode_rules.map((rule, idx) => (
-              <div
-                key={`${rule.path}-${idx}`}
-                className="px-3 py-2.5 flex flex-wrap items-center justify-between gap-2"
-              >
-                <div className="flex flex-wrap items-center gap-2 min-w-0">
-                  <span className="mono text-sm break-all">{rule.path}</span>
-                  {hasPolicyOverride(rule.overrides) && (
-                    <span className="badge-info px-1.5 py-0.5 text-[11px]">
-                      Custom policy
-                    </span>
+          <div className="border rounded-lg divide-y overflow-hidden" style={{ borderColor: "var(--border)" }}>
+            {draft.mode_rules.map((rule, idx) => {
+              const ruleOverridesCount = countPolicyOverrides(rule.overrides);
+              const isExpanded = expandedRuleIdx === idx;
+              const isMatched =
+                matchedRulePath !== null &&
+                (rule.path.trim().replace(/\/+$/, "") || "/") ===
+                  (matchedRulePath.trim().replace(/\/+$/, "") || "/");
+              return (
+                <div
+                  key={`${rule.path}-${idx}`}
+                  style={{
+                    borderColor: "var(--border)",
+                    backgroundColor: isMatched
+                      ? "color-mix(in oklab, var(--accent) 8%, var(--surface))"
+                      : "var(--surface)",
+                  }}
+                >
+                  <div className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <ModeBadge mode={rule.mode} compact />
+                      <span className="mono text-xs font-medium break-all">{rule.path}</span>
+                      {ruleOverridesCount > 0 && (
+                        <span className="badge-neutral tabular-nums">
+                          {ruleOverridesCount} override{ruleOverridesCount === 1 ? "" : "s"}
+                        </span>
+                      )}
+                      {isMatched && (
+                        <span className="badge-info">Matched</span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <select
+                        aria-label={`Security mode for ${rule.path}`}
+                        className="input-ctrl w-auto min-w-36 text-xs py-1 min-h-8 h-8 mono"
+                        value={rule.mode}
+                        onChange={(e) =>
+                          updateDraft((c) => {
+                            c.mode_rules[idx].mode = e.target.value as SecurityMode;
+                            return c;
+                          })
+                        }
+                      >
+                        <option value="allowlist">allowlist</option>
+                        <option value="sandbox">sandbox</option>
+                        <option value="unrestricted">unrestricted</option>
+                      </select>
+                      <button
+                        type="button"
+                        aria-expanded={isExpanded}
+                        className="btn-secondary px-2 py-0 min-h-8 h-8 text-xs"
+                        onClick={() => setExpandedRuleIdx(isExpanded ? null : idx)}
+                        title="Edit per-rule policy overrides"
+                      >
+                        <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span className="hidden sm:inline">Overrides</span>
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Remove rule ${rule.path}`}
+                        className="btn-ghost px-2 py-0 min-h-8 h-8 text-danger shrink-0"
+                        onClick={() => {
+                          if (expandedRuleIdx === idx) setExpandedRuleIdx(null);
+                          else if (expandedRuleIdx !== null && expandedRuleIdx > idx) {
+                            setExpandedRuleIdx(expandedRuleIdx - 1);
+                          }
+                          updateDraft((c) => {
+                            c.mode_rules.splice(idx, 1);
+                            return c;
+                          });
+                        }}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+                  {isExpanded && (
+                    <div
+                      className="p-4 border-t"
+                      style={{
+                        borderColor: "var(--border)",
+                        backgroundColor: "var(--surface-2)",
+                      }}
+                    >
+                      <WorkspacePolicyEditor
+                        effectiveMode={rule.mode}
+                        baseConfig={draft}
+                        escapeBinaries={snapshot.escape_binaries}
+                        value={rule.overrides ?? {}}
+                        onChange={(next) => updateRuleOverrides(idx, next)}
+                        idPrefix={`rule-${idx}`}
+                      />
+                    </div>
                   )}
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <select
-                    aria-label={`Security mode for ${rule.path}`}
-                    className="input-ctrl w-auto min-w-40 shrink-0 text-xs py-1 min-h-8 mono"
-                    value={rule.mode}
-                    onChange={(e) =>
-                      updateDraft((c) => {
-                        c.mode_rules[idx].mode = e.target.value as SecurityMode;
-                        return c;
-                      })
-                    }
-                  >
-                    <option value="allowlist">allowlist</option>
-                    <option value="sandbox">sandbox</option>
-                    <option value="unrestricted">unrestricted</option>
-                  </select>
-                  <button
-                    type="button"
-                    aria-label={`Remove rule ${rule.path}`}
-                    className="btn-secondary px-2 py-1 min-h-8 text-danger shrink-0"
-                    onClick={() =>
-                      updateDraft((c) => {
-                        c.mode_rules.splice(idx, 1);
-                        return c;
-                      })
-                    }
-                  >
-                    <Trash2 className="w-4 h-4" aria-hidden="true" />
-                  </button>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
 
@@ -583,7 +933,7 @@ export function PolicyView({
             id="new-rule-path"
             type="text"
             placeholder="/home/user/Projects/my-app or ~/scratch"
-            className="input-ctrl flex-1 min-w-56 mono text-sm"
+            className="input-ctrl flex-1 min-w-56 mono text-xs"
             autoCorrect="off"
             autoCapitalize="none"
             spellCheck={false}
@@ -598,7 +948,7 @@ export function PolicyView({
           />
           <select
             aria-label="New rule Security Mode"
-            className="input-ctrl w-auto min-w-44 shrink-0 mono text-sm"
+            className="input-ctrl w-auto min-w-36 shrink-0 mono text-xs"
             value={newRuleMode}
             onChange={(e) => setNewRuleMode(e.target.value as SecurityMode)}
           >
@@ -608,24 +958,27 @@ export function PolicyView({
           </select>
           <button
             type="button"
-            className="btn-secondary text-sm shrink-0"
+            className="btn-secondary text-xs shrink-0"
             onClick={addModeRule}
           >
-            <Plus className="w-4 h-4" aria-hidden="true" />
+            <Plus className="w-3.5 h-3.5" aria-hidden="true" />
             Add Rule
           </button>
         </div>
 
         {/* Live Path Resolution Tester */}
-        <div className="pt-3 border-t flex flex-wrap items-center gap-2" style={{ borderColor: "var(--border)" }}>
-          <label htmlFor="test-rule-path" className="text-xs font-medium shrink-0">
-            Test path ({dirty ? "draft" : "saved config"}):
+        <div
+          className="pt-3 border-t flex flex-wrap items-center gap-2"
+          style={{ borderColor: "var(--border)" }}
+        >
+          <label htmlFor="test-rule-path" className="text-xs font-medium shrink-0" style={{ color: "var(--muted)" }}>
+            Test path ({dirty ? "draft" : "saved"}):
           </label>
           <input
             id="test-rule-path"
             type="text"
             placeholder="/home/user/Projects/termcp"
-            className="input-ctrl flex-1 min-w-52 mono text-xs"
+            className="input-ctrl flex-1 min-w-52 mono text-xs min-h-8 h-8 py-1"
             autoCorrect="off"
             autoCapitalize="none"
             spellCheck={false}
@@ -640,19 +993,23 @@ export function PolicyView({
           />
           <button
             type="button"
-            className="btn-secondary min-h-8 px-2.5 py-1 text-xs shrink-0"
+            className="btn-secondary min-h-8 h-8 px-2.5 text-xs shrink-0"
             onClick={runPathTest}
           >
             <SearchCheck className="w-3.5 h-3.5" aria-hidden="true" />
             Check
           </button>
           {displayedTestResult && (
-            <span className="text-xs mono break-all">
-              → <strong>{displayedTestResult.effective_mode}</strong> ({displayedTestResult.source}
-              {displayedTestResult.matched_rule_root
-                ? `: ${displayedTestResult.matched_rule_root}`
-                : ""}
-              {displayedTestResult.evaluatedOn === "draft" ? " · draft" : ""})
+            <span className="inline-flex flex-wrap items-center gap-1.5 text-xs">
+              <span style={{ color: "var(--muted)" }}>→</span>
+              <ModeBadge mode={displayedTestResult.effective_mode} compact />
+              <span className="mono text-[11px]" style={{ color: "var(--muted)" }}>
+                ({displayedTestResult.source}
+                {displayedTestResult.matched_rule_root
+                  ? `: ${displayedTestResult.matched_rule_root}`
+                  : ""}
+                {displayedTestResult.evaluatedOn === "draft" ? " · draft" : ""})
+              </span>
             </span>
           )}
         </div>
@@ -660,7 +1017,8 @@ export function PolicyView({
 
       {/* Allowlist Policy */}
       <details
-        className="card p-5 group scroll-mt-24"
+        id="policy-allowlist"
+        className="card p-5 group scroll-mt-48"
         open={openSections.allowlist}
         onToggle={(e) => {
           const next = e.currentTarget.open;
@@ -674,47 +1032,98 @@ export function PolicyView({
               style={{ color: "var(--muted)" }}
               aria-hidden="true"
             />
-            <span>Allowlist Policy</span>
+            <span>Allowlist policy</span>
           </span>
           <span className="text-xs tabular-nums flex items-center gap-2" style={{ color: "var(--muted)" }}>
             <span>
               {draft.allowlist.commands.length} commands · {draft.allowlist.allowed_roots.length} roots
             </span>
             {riskyAllowed.length > 0 && (
-              <span className="text-warning font-medium">
-                · {riskyAllowed.length} shell-escape
+              <span className="badge-warning">
+                {riskyAllowed.length} shell-escape
               </span>
             )}
           </span>
         </summary>
 
-        <div className="space-y-4 pt-4">
+        <div className="space-y-5 pt-4">
           {riskyAllowed.length > 0 && (
-            <div className="p-3 rounded-lg border bg-warning-surface flex items-start gap-2.5 text-xs">
-              <AlertTriangle className="w-4 h-4 text-warning shrink-0 mt-0.5" aria-hidden="true" />
-              <div>
-                <strong>Shell-escape binary warning:</strong>{" "}
-                <span className="mono">{riskyAllowed.join(", ")}</span> can invoke subshells or
-                arbitrary commands when allowlisted.
+            <div className="p-3 rounded-lg border bg-warning-surface flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <AlertTriangle className="w-4 h-4 text-warning shrink-0 mt-0.5" aria-hidden="true" />
+                <div>
+                  <strong>Shell-escape binaries allowed:</strong>{" "}
+                  <span className="mono">{riskyAllowed.join(", ")}</span> can invoke subshells or
+                  arbitrary commands.
+                </div>
               </div>
+              <button
+                type="button"
+                className="btn-secondary min-h-7 h-7 px-2.5 text-xs shrink-0"
+                onClick={removeRiskyCommands}
+              >
+                Remove risky
+              </button>
             </div>
           )}
 
-          <div className="space-y-2">
-            <span className="text-xs font-medium" style={{ color: "var(--muted)" }}>
-              Allowed Commands ({draft.allowlist.commands.length})
-            </span>
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-medium" style={{ color: "var(--muted)" }}>
+                Allowed commands ({filteredCommands.length}
+                {cmdSearch || cmdOnlyRisky ? ` of ${draft.allowlist.commands.length}` : ""})
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search
+                    className="w-3 h-3 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none"
+                    style={{ color: "var(--muted)" }}
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="text"
+                    aria-label="Filter allowlist commands"
+                    placeholder="Filter..."
+                    className="input-ctrl min-h-7 h-7 py-0 pl-7 pr-2 text-xs mono w-36"
+                    value={cmdSearch}
+                    onChange={(e) => setCmdSearch(e.target.value)}
+                  />
+                </div>
+                {riskyAllowed.length > 0 && (
+                  <button
+                    type="button"
+                    aria-pressed={cmdOnlyRisky}
+                    className={`btn-secondary min-h-7 h-7 px-2 py-0 text-xs ${
+                      cmdOnlyRisky ? "text-warning font-semibold" : ""
+                    }`}
+                    onClick={() => setCmdOnlyRisky((v) => !v)}
+                  >
+                    Risky only ({riskyAllowed.length})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn-ghost min-h-7 h-7 px-2 py-0 text-xs"
+                  onClick={sortCommands}
+                  title="Sort commands alphabetically"
+                >
+                  <ArrowDownAZ className="w-3.5 h-3.5" aria-hidden="true" />
+                  Sort
+                </button>
+              </div>
+            </div>
+
             <div className="flex flex-wrap gap-1.5">
-              {draft.allowlist.commands.map((cmd) => {
+              {filteredCommands.map((cmd) => {
                 const risky = escapeSet.has(cmd);
                 return (
                   <span
                     key={cmd}
-                    className={`chip px-2 py-0.5 mono ${
-                      risky ? "bg-warning-surface text-warning" : ""
+                    className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-xs mono ${
+                      risky ? "bg-warning-surface text-warning" : "chip"
                     }`}
                   >
-                    {cmd}
+                    <span>{cmd}</span>
                     <button
                       type="button"
                       aria-label={`Remove command ${cmd}`}
@@ -731,7 +1140,13 @@ export function PolicyView({
                   </span>
                 );
               })}
+              {filteredCommands.length === 0 && (
+                <span className="text-xs" style={{ color: "var(--muted)" }}>
+                  No matching commands.
+                </span>
+              )}
             </div>
+
             <div className="flex gap-2">
               <label htmlFor="add-allowlist-cmd" className="sr-only">
                 Add allowlist command
@@ -740,7 +1155,7 @@ export function PolicyView({
                 id="add-allowlist-cmd"
                 type="text"
                 placeholder="e.g. pytest, rg, uv (space or comma separated)"
-                className="input-ctrl mono text-sm"
+                className="input-ctrl mono text-xs"
                 autoCorrect="off"
                 autoCapitalize="none"
                 spellCheck={false}
@@ -755,28 +1170,51 @@ export function PolicyView({
               />
               <button
                 type="button"
-                className="btn-secondary text-sm shrink-0"
+                className="btn-secondary text-xs shrink-0"
                 onClick={addCommand}
               >
                 Add
               </button>
             </div>
+
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span style={{ color: "var(--muted)" }}>Quick add:</span>
+              {[
+                { label: "Inspection", cmds: ["ls", "cat", "head", "tail", "wc", "rg", "grep", "find", "stat", "file"] },
+                { label: "Git", cmds: ["git"] },
+                { label: "Python", cmds: ["python3", "pytest", "uv", "ruff"], risky: true },
+                { label: "Node", cmds: ["node", "npm", "npx", "pnpm"], risky: true },
+              ].map((pack) => (
+                <button
+                  key={pack.label}
+                  type="button"
+                  onClick={() => addPresetCommands(pack.label, pack.cmds)}
+                  className="chip cursor-pointer hover:bg-[var(--surface)] transition-colors py-0.5 px-2"
+                  title={`Add ${pack.cmds.join(", ")}${pack.risky ? " (contains shell-escape binaries)" : ""}`}
+                >
+                  <span>+ {pack.label}</span>
+                  {pack.risky && (
+                    <span className="text-warning" aria-label="contains shell-escape binaries">
+                      *
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
           </div>
 
           {/* Allowed Roots */}
-          <div className="space-y-2">
+          <div className="space-y-2 pt-2 border-t" style={{ borderColor: "var(--border)" }}>
             <span className="text-xs font-medium" style={{ color: "var(--muted)" }}>
-              Allowed Roots (empty = all host directories except protected config/data dirs)
+              Allowed roots (empty = all host directories except protected config/data dirs)
             </span>
             {draft.allowlist.allowed_roots.length > 0 && (
-              <div
-                className="border rounded-lg divide-y divide-[var(--border)]"
-                style={{ borderColor: "var(--border)" }}
-              >
+              <div className="border rounded-lg divide-y" style={{ borderColor: "var(--border)" }}>
                 {draft.allowlist.allowed_roots.map((root, idx) => (
                   <div
                     key={`${root}-${idx}`}
                     className="px-3 py-2 flex items-center justify-between gap-2 text-xs mono"
+                    style={{ borderColor: "var(--border)" }}
                   >
                     <span className="break-all min-w-0">{root}</span>
                     <button
@@ -804,7 +1242,7 @@ export function PolicyView({
                 id="add-allowed-root"
                 type="text"
                 placeholder="/home/user/Projects"
-                className="input-ctrl mono text-sm"
+                className="input-ctrl mono text-xs"
                 autoCorrect="off"
                 autoCapitalize="none"
                 spellCheck={false}
@@ -819,7 +1257,7 @@ export function PolicyView({
               />
               <button
                 type="button"
-                className="btn-secondary text-sm shrink-0"
+                className="btn-secondary text-xs shrink-0"
                 onClick={addAllowedRoot}
               >
                 Add Root
@@ -827,124 +1265,121 @@ export function PolicyView({
             </div>
           </div>
 
-          <div className="flex flex-wrap gap-6 text-sm pt-1">
-            <label className="inline-flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={draft.allowlist.allow_cd}
-                onChange={(e) =>
-                  updateDraft((c) => {
-                    c.allowlist.allow_cd = e.target.checked;
-                    return c;
-                  })
-                }
-              />
-              <span>Allow <code>cd</code></span>
-            </label>
-            <label className="inline-flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={draft.allowlist.allow_redirects}
-                onChange={(e) =>
-                  updateDraft((c) => {
-                    c.allowlist.allow_redirects = e.target.checked;
-                    return c;
-                  })
-                }
-              />
-              <span>Allow redirects (<code>&gt;</code>, <code>&gt;&gt;</code>)</span>
-            </label>
-            <label className="inline-flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={draft.allowlist.block_sudo}
-                onChange={(e) =>
-                  updateDraft((c) => {
-                    c.allowlist.block_sudo = e.target.checked;
-                    return c;
-                  })
-                }
-              />
-              <span>Block <code>sudo</code></span>
-            </label>
+          <div
+            className="pt-3 border-t grid grid-cols-1 sm:grid-cols-3 gap-4"
+            style={{ borderColor: "var(--border)" }}
+          >
+            <Switch
+              id="al-allow-cd"
+              checked={draft.allowlist.allow_cd}
+              label={<>Allow <code className="mono">cd</code></>}
+              description="Permit directory changes within allowed roots."
+              onChange={(checked) =>
+                updateDraft((c) => {
+                  c.allowlist.allow_cd = checked;
+                  return c;
+                })
+              }
+            />
+            <Switch
+              id="al-allow-redirects"
+              checked={draft.allowlist.allow_redirects}
+              label={<>Allow redirects (<code className="mono">&gt;</code>, <code className="mono">&gt;&gt;</code>)</>}
+              description="Permit stdout file redirection operators."
+              onChange={(checked) =>
+                updateDraft((c) => {
+                  c.allowlist.allow_redirects = checked;
+                  return c;
+                })
+              }
+            />
+            <Switch
+              id="al-block-sudo"
+              checked={draft.allowlist.block_sudo}
+              label={<>Block <code className="mono">sudo</code></>}
+              description="Reject privilege escalation attempts."
+              onChange={(checked) =>
+                updateDraft((c) => {
+                  c.allowlist.block_sudo = checked;
+                  return c;
+                })
+              }
+            />
           </div>
 
           <div
-            className="pt-3 border-t flex flex-wrap items-center justify-between gap-4 text-sm"
+            className="pt-3 border-t space-y-3"
             style={{ borderColor: "var(--border)" }}
           >
-            <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
-              <label className="inline-flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={draft.allowlist.prompt_on_deny}
-                  onChange={(e) =>
-                    updateDraft((c) => {
-                      c.allowlist.prompt_on_deny = e.target.checked;
-                      return c;
-                    })
-                  }
-                />
-                <span>Prompt in UI when a command is outside the allowlist</span>
-              </label>
-              {draft.allowlist.prompt_on_deny && (
-                <label className="inline-flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={draft.allowlist.desktop_notifications}
-                    onChange={(e) =>
-                      updateDraft((c) => {
-                        c.allowlist.desktop_notifications = e.target.checked;
-                        return c;
-                      })
-                    }
-                  />
-                  <span>Desktop notifications</span>
-                </label>
-              )}
-              {draft.allowlist.prompt_on_deny && browserNotifPerm === "default" && (
-                <button
-                  type="button"
-                  className="btn-secondary min-h-7 px-2.5 py-1 text-xs"
-                  onClick={async () => {
-                    if (typeof Notification === "undefined") return;
-                    const perm = await Notification.requestPermission();
-                    setBrowserNotifPerm(perm);
-                    onNotify(
-                      perm === "granted"
-                        ? "Browser approval notifications enabled."
-                        : "Browser approval notifications were not enabled.",
-                    );
-                  }}
-                >
-                  Enable browser alerts
-                </button>
-              )}
-            </div>
-
+            <Switch
+              id="al-prompt-on-deny"
+              checked={draft.allowlist.prompt_on_deny}
+              label="Prompt in UI when a command is outside the allowlist"
+              description="Holds blocked tool calls open for live operator approval."
+              onChange={(checked) =>
+                updateDraft((c) => {
+                  c.allowlist.prompt_on_deny = checked;
+                  return c;
+                })
+              }
+            />
             {draft.allowlist.prompt_on_deny && (
-              <div className="flex items-center gap-2 text-xs">
-                <label
-                  htmlFor="allowlist-approval-to"
-                  className="font-medium shrink-0"
-                  style={{ color: "var(--muted)" }}
-                >
-                  Approval Timeout (s)
-                </label>
-                <div className="w-24">
-                  <LimitNumberInput
-                    id="allowlist-approval-to"
-                    min={5}
-                    invalid={Boolean(approvalTimeoutError)}
-                    describedBy={approvalTimeoutError ? "allowlist-approval-to-err" : undefined}
-                    value={draft.allowlist.approval_timeout_seconds}
-                    onCommit={(v) =>
+              <div className="pl-11 flex flex-wrap items-center justify-between gap-4">
+                <div className="flex flex-wrap items-center gap-3">
+                  <Switch
+                    id="al-desktop-notif"
+                    checked={draft.allowlist.desktop_notifications}
+                    label="Desktop notifications when tab is hidden"
+                    onChange={(checked) =>
                       updateDraft((c) => {
-                        c.allowlist.approval_timeout_seconds = Math.round(v);
+                        c.allowlist.desktop_notifications = checked;
                         return c;
                       })
                     }
                   />
+                  {browserNotifPerm === "default" && (
+                    <button
+                      type="button"
+                      className="btn-secondary min-h-7 h-7 px-2.5 text-xs"
+                      onClick={async () => {
+                        if (typeof Notification === "undefined") return;
+                        const perm = await Notification.requestPermission();
+                        setBrowserNotifPerm(perm);
+                        onNotify(
+                          perm === "granted"
+                            ? "Browser approval notifications enabled."
+                            : "Browser approval notifications were not enabled.",
+                        );
+                      }}
+                    >
+                      Enable browser alerts
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2 text-xs">
+                  <label
+                    htmlFor="allowlist-approval-to"
+                    className="font-medium shrink-0"
+                    style={{ color: "var(--muted)" }}
+                  >
+                    Approval timeout (s)
+                  </label>
+                  <div className="w-24">
+                    <LimitNumberInput
+                      id="allowlist-approval-to"
+                      min={5}
+                      invalid={Boolean(approvalTimeoutError)}
+                      describedBy={approvalTimeoutError ? "allowlist-approval-to-err" : undefined}
+                      value={draft.allowlist.approval_timeout_seconds}
+                      onCommit={(v) =>
+                        updateDraft((c) => {
+                          c.allowlist.approval_timeout_seconds = Math.round(v);
+                          return c;
+                        })
+                      }
+                    />
+                  </div>
                 </div>
               </div>
             )}
@@ -959,7 +1394,8 @@ export function PolicyView({
 
       {/* Sandbox & Unrestricted */}
       <details
-        className="card p-5 group scroll-mt-24"
+        id="policy-sandbox"
+        className="card p-5 group scroll-mt-48"
         open={openSections.sandbox}
         onToggle={(e) => {
           const next = e.currentTarget.open;
@@ -973,7 +1409,7 @@ export function PolicyView({
               style={{ color: "var(--muted)" }}
               aria-hidden="true"
             />
-            <span>Sandbox &amp; Unrestricted</span>
+            <span>Sandbox &amp; unrestricted</span>
           </span>
           <span className="text-xs mono" style={{ color: "var(--muted)" }}>
             net {draft.sandbox.share_net ? "on" : "off"} · sudo{" "}
@@ -989,7 +1425,7 @@ export function PolicyView({
             <input
               id="sb-workspace-dir"
               type="text"
-              className="input-ctrl mono text-sm"
+              className="input-ctrl mono text-xs"
               autoCorrect="off"
               autoCapitalize="none"
               spellCheck={false}
@@ -1002,53 +1438,49 @@ export function PolicyView({
               }
             />
           </div>
-          <div className="space-y-2 text-sm">
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={draft.sandbox.share_net}
-                onChange={(e) =>
-                  updateDraft((c) => {
-                    c.sandbox.share_net = e.target.checked;
-                    return c;
-                  })
-                }
-              />
-              <span>Sandbox outbound network (<code>--share-net</code>)</span>
-            </label>
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={draft.sandbox.block_sudo}
-                onChange={(e) =>
-                  updateDraft((c) => {
-                    c.sandbox.block_sudo = e.target.checked;
-                    return c;
-                  })
-                }
-              />
-              <span>Block <code>sudo</code> in Sandbox</span>
-            </label>
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={draft.unrestricted.block_sudo}
-                onChange={(e) =>
-                  updateDraft((c) => {
-                    c.unrestricted.block_sudo = e.target.checked;
-                    return c;
-                  })
-                }
-              />
-              <span>Block <code>sudo</code> in Unrestricted</span>
-            </label>
+          <div className="space-y-3 pt-1">
+            <Switch
+              id="sb-share-net"
+              checked={draft.sandbox.share_net}
+              label={<>Sandbox outbound network (<code className="mono">--share-net</code>)</>}
+              description="Allows Bubblewrap containers to reach the network. Disable for strict air-gapped runs."
+              onChange={(checked) =>
+                updateDraft((c) => {
+                  c.sandbox.share_net = checked;
+                  return c;
+                })
+              }
+            />
+            <Switch
+              id="sb-block-sudo"
+              checked={draft.sandbox.block_sudo}
+              label={<>Block <code className="mono">sudo</code> in Sandbox</>}
+              onChange={(checked) =>
+                updateDraft((c) => {
+                  c.sandbox.block_sudo = checked;
+                  return c;
+                })
+              }
+            />
+            <Switch
+              id="un-block-sudo"
+              checked={draft.unrestricted.block_sudo}
+              label={<>Block <code className="mono">sudo</code> in Unrestricted</>}
+              onChange={(checked) =>
+                updateDraft((c) => {
+                  c.unrestricted.block_sudo = checked;
+                  return c;
+                })
+              }
+            />
           </div>
         </div>
       </details>
 
       {/* MCP Tool Read-Only Hints */}
       <details
-        className="card p-5 group scroll-mt-24"
+        id="policy-tools"
+        className="card p-5 group scroll-mt-48"
         open={openSections.tools}
         onToggle={(e) => {
           const next = e.currentTarget.open;
@@ -1062,7 +1494,7 @@ export function PolicyView({
               style={{ color: "var(--muted)" }}
               aria-hidden="true"
             />
-            <span>MCP Tool Read-Only Hints</span>
+            <span>MCP tool read-only hints</span>
           </span>
           <span className="text-xs tabular-nums" style={{ color: "var(--muted)" }}>
             {readOnlyCount} / {toolMetadata.length} read-only
@@ -1073,32 +1505,31 @@ export function PolicyView({
         <div className="space-y-4 pt-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <p className="text-xs max-w-2xl" style={{ color: "var(--muted)" }}>
-              Controls each tool&apos;s <code>readOnlyHint</code> annotation in{" "}
-              <code>tools/list</code> (used by clients like Gemini to expose tools to subagents).
-              Hot-reloaded on the server; refresh or reconnect your MCP client if it caches tool
-              manifests.
+              Controls each tool&apos;s <code className="mono">readOnlyHint</code> annotation in{" "}
+              <code className="mono">tools/list</code>. Hot-reloaded on the server; reconnect MCP clients
+              that cache tool manifests.
             </p>
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
               <button
                 type="button"
-                className="btn-secondary min-h-8 px-2.5 py-1 text-xs"
+                className="btn-secondary min-h-7 h-7 px-2.5 text-xs"
                 onClick={() => setAllToolsReadOnly(true)}
               >
-                Select All
+                All Read-Only
               </button>
               <button
                 type="button"
-                className="btn-secondary min-h-8 px-2.5 py-1 text-xs"
+                className="btn-secondary min-h-7 h-7 px-2.5 text-xs"
                 onClick={resetToolReadOnlyDefaults}
               >
                 Defaults
               </button>
               <button
                 type="button"
-                className="btn-secondary min-h-8 px-2.5 py-1 text-xs"
+                className="btn-secondary min-h-7 h-7 px-2.5 text-xs"
                 onClick={() => setAllToolsReadOnly(false)}
               >
-                Clear All
+                All Read-Write
               </button>
             </div>
           </div>
@@ -1108,29 +1539,32 @@ export function PolicyView({
               const checked = effectiveReadOnly(tool);
               const isOverridden = checked !== tool.default_read_only;
               return (
-                <label
+                <div
                   key={tool.name}
-                  className="p-3 rounded-lg border flex items-start gap-2.5 cursor-pointer transition-colors"
+                  className="p-3 rounded-lg border flex items-start justify-between gap-3 transition-colors"
                   style={{
-                    backgroundColor: "var(--surface-2)",
+                    backgroundColor: "var(--bg)",
                     borderColor: isOverridden ? "var(--accent)" : "var(--border)",
                   }}
                 >
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    onChange={(e) => setToolReadOnly(tool, e.target.checked)}
-                    className="mt-0.5"
-                  />
                   <div className="min-w-0">
-                    <div className="mono text-sm font-medium leading-tight break-all">
-                      {tool.name}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {isOverridden && <StatusDot tone="info" size="xs" title="Overridden from default" />}
+                      <label htmlFor={`tool-ro-${tool.name}`} className="mono text-xs font-medium cursor-pointer">
+                        {tool.name}
+                      </label>
                     </div>
-                    <div className="text-xs mt-0.5" style={{ color: "var(--muted)" }}>
-                      {tool.category} · default {tool.default_read_only ? "read-only" : "read-write"}
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] mt-1" style={{ color: "var(--muted)" }}>
+                      <span className="chip px-1.5 py-0 text-[11px]">{tool.category}</span>
+                      <span>default: {tool.default_read_only ? "read-only" : "read-write"}</span>
                     </div>
                   </div>
-                </label>
+                  <Switch
+                    id={`tool-ro-${tool.name}`}
+                    checked={checked}
+                    onChange={(next) => setToolReadOnly(tool, next)}
+                  />
+                </div>
               );
             })}
           </div>
@@ -1139,7 +1573,8 @@ export function PolicyView({
 
       {/* Shell & Workspace Limits */}
       <details
-        className="card p-5 group scroll-mt-24"
+        id="policy-limits"
+        className="card p-5 group scroll-mt-48"
         open={openSections.limits}
         onToggle={(e) => {
           const next = e.currentTarget.open;
@@ -1153,21 +1588,21 @@ export function PolicyView({
               style={{ color: "var(--muted)" }}
               aria-hidden="true"
             />
-            <span>Shell &amp; Workspace Limits</span>
+            <span>Shell &amp; workspace limits</span>
           </span>
           <span className="text-xs tabular-nums" style={{ color: "var(--muted)" }}>
             {draft.shell.default_timeout_seconds}s / {draft.shell.max_timeout_seconds}s ·{" "}
-            {formatBytes(draft.shell.max_output_bytes)} · {draft.workspace.max_workspaces} workspaces
+            {formatBytes(draft.shell.max_output_bytes)} · {draft.workspace.max_workspaces} ws
           </span>
         </summary>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 pt-4 text-xs">
-          <div>
-            <div className="flex items-baseline justify-between gap-2 mb-1">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-4 pt-4 text-xs">
+          <div className="space-y-1.5 lg:col-span-2">
+            <div className="flex items-baseline justify-between gap-2">
               <label htmlFor="shell-default-to" className="font-medium">
-                Default Timeout (s)
+                Default timeout (s)
               </label>
-              <span className="tabular-nums" style={{ color: "var(--muted)" }}>
+              <span className="mono tabular-nums text-[11px]" style={{ color: "var(--muted)" }}>
                 {formatDuration(draft.shell.default_timeout_seconds)}
               </span>
             </div>
@@ -1184,18 +1619,34 @@ export function PolicyView({
                 })
               }
             />
+            <div className="flex flex-wrap gap-1">
+              {[30, 60, 120, 300].map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() =>
+                    updateDraft((c) => {
+                      c.shell.default_timeout_seconds = preset;
+                      return c;
+                    })
+                  }
+                  className="chip cursor-pointer text-[11px] mono hover:bg-[var(--surface)]"
+                >
+                  {preset}s
+                </button>
+              ))}
+            </div>
             {defaultTimeoutError && (
-              <p id="shell-default-to-err" className="text-danger mt-1">
-                {defaultTimeoutError}
-              </p>
+              <p id="shell-default-to-err" className="text-danger">{defaultTimeoutError}</p>
             )}
           </div>
-          <div>
-            <div className="flex items-baseline justify-between gap-2 mb-1">
+
+          <div className="space-y-1.5 lg:col-span-2">
+            <div className="flex items-baseline justify-between gap-2">
               <label htmlFor="shell-max-to" className="font-medium">
-                Max Timeout (s)
+                Max timeout (s)
               </label>
-              <span className="tabular-nums" style={{ color: "var(--muted)" }}>
+              <span className="mono tabular-nums text-[11px]" style={{ color: "var(--muted)" }}>
                 {formatDuration(draft.shell.max_timeout_seconds)}
               </span>
             </div>
@@ -1212,18 +1663,34 @@ export function PolicyView({
                 })
               }
             />
+            <div className="flex flex-wrap gap-1">
+              {[120, 300, 600, 1800].map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() =>
+                    updateDraft((c) => {
+                      c.shell.max_timeout_seconds = preset;
+                      return c;
+                    })
+                  }
+                  className="chip cursor-pointer text-[11px] mono hover:bg-[var(--surface)]"
+                >
+                  {formatDuration(preset)}
+                </button>
+              ))}
+            </div>
             {maxTimeoutError && (
-              <p id="shell-max-to-err" className="text-danger mt-1">
-                {maxTimeoutError}
-              </p>
+              <p id="shell-max-to-err" className="text-danger">{maxTimeoutError}</p>
             )}
           </div>
-          <div>
-            <div className="flex items-baseline justify-between gap-2 mb-1">
+
+          <div className="space-y-1.5 lg:col-span-2">
+            <div className="flex items-baseline justify-between gap-2">
               <label htmlFor="shell-max-bytes" className="font-medium">
-                Max Output Bytes
+                Max output bytes
               </label>
-              <span className="tabular-nums" style={{ color: "var(--muted)" }}>
+              <span className="mono tabular-nums text-[11px]" style={{ color: "var(--muted)" }}>
                 {formatBytes(draft.shell.max_output_bytes)}
               </span>
             </div>
@@ -1240,15 +1707,31 @@ export function PolicyView({
                 })
               }
             />
+            <div className="flex flex-wrap gap-1">
+              {[16384, 32768, 65536, 262144].map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() =>
+                    updateDraft((c) => {
+                      c.shell.max_output_bytes = preset;
+                      return c;
+                    })
+                  }
+                  className="chip cursor-pointer text-[11px] mono hover:bg-[var(--surface)]"
+                >
+                  {formatBytes(preset).replace(" ", "")}
+                </button>
+              ))}
+            </div>
             {maxOutputBytesError && (
-              <p id="shell-max-bytes-err" className="text-danger mt-1">
-                {maxOutputBytesError}
-              </p>
+              <p id="shell-max-bytes-err" className="text-danger">{maxOutputBytesError}</p>
             )}
           </div>
-          <div>
-            <label htmlFor="ws-max" className="font-medium block mb-1">
-              Max Workspaces
+
+          <div className="space-y-1.5 lg:col-span-3">
+            <label htmlFor="ws-max" className="font-medium block">
+              Max workspaces
             </label>
             <LimitNumberInput
               id="ws-max"
@@ -1263,18 +1746,34 @@ export function PolicyView({
                 })
               }
             />
+            <div className="flex flex-wrap gap-1">
+              {[4, 8, 16, 32].map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() =>
+                    updateDraft((c) => {
+                      c.workspace.max_workspaces = preset;
+                      return c;
+                    })
+                  }
+                  className="chip cursor-pointer text-[11px] mono hover:bg-[var(--surface)]"
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
             {maxWorkspacesError && (
-              <p id="ws-max-err" className="text-danger mt-1">
-                {maxWorkspacesError}
-              </p>
+              <p id="ws-max-err" className="text-danger">{maxWorkspacesError}</p>
             )}
           </div>
-          <div>
-            <div className="flex items-baseline justify-between gap-2 mb-1">
+
+          <div className="space-y-1.5 lg:col-span-3">
+            <div className="flex items-baseline justify-between gap-2">
               <label htmlFor="ws-ttl" className="font-medium">
-                Workspace Idle TTL (s)
+                Workspace idle TTL (s)
               </label>
-              <span className="tabular-nums" style={{ color: "var(--muted)" }}>
+              <span className="mono tabular-nums text-[11px]" style={{ color: "var(--muted)" }}>
                 {draft.workspace.idle_ttl_seconds === 0
                   ? "never expires"
                   : formatDuration(draft.workspace.idle_ttl_seconds)}
@@ -1295,10 +1794,31 @@ export function PolicyView({
                 })
               }
             />
+            <div className="flex flex-wrap gap-1">
+              {[
+                { label: "never", value: 0 },
+                { label: "15m", value: 900 },
+                { label: "30m", value: 1800 },
+                { label: "1h", value: 3600 },
+                { label: "4h", value: 14400 },
+              ].map((preset) => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  onClick={() =>
+                    updateDraft((c) => {
+                      c.workspace.idle_ttl_seconds = preset.value;
+                      return c;
+                    })
+                  }
+                  className="chip cursor-pointer text-[11px] mono hover:bg-[var(--surface)]"
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
             {idleTtlError && (
-              <p id="ws-ttl-err" className="text-danger mt-1">
-                {idleTtlError}
-              </p>
+              <p id="ws-ttl-err" className="text-danger">{idleTtlError}</p>
             )}
           </div>
         </div>
@@ -1306,7 +1826,8 @@ export function PolicyView({
 
       {/* Extra Allowed Emails */}
       <details
-        className="card p-5 group scroll-mt-24"
+        id="policy-emails"
+        className="card p-5 group scroll-mt-48"
         open={openSections.emails}
         onToggle={(e) => {
           const next = e.currentTarget.open;
@@ -1320,7 +1841,7 @@ export function PolicyView({
               style={{ color: "var(--muted)" }}
               aria-hidden="true"
             />
-            <span>Additional Allowed Emails</span>
+            <span>Additional allowed emails</span>
           </span>
           <span className="text-xs tabular-nums" style={{ color: "var(--muted)" }}>
             {draft.allowed_emails.length}{" "}
@@ -1330,16 +1851,13 @@ export function PolicyView({
 
         <div className="space-y-3 pt-4">
           <p className="text-xs" style={{ color: "var(--muted)" }}>
-            Combined with <code>ALLOWED_EMAIL</code> in <code>secrets.env</code> (<code>config.toml</code>{" "}
-            is hot-reloaded on every tool call).
+            Combined with <code className="mono">ALLOWED_EMAIL</code> in{" "}
+            <code className="mono">secrets.env</code> (<code className="mono">config.toml</code> is hot-reloaded on every tool call).
           </p>
           {draft.allowed_emails.length > 0 && (
             <div className="flex flex-wrap gap-1.5">
               {draft.allowed_emails.map((email) => (
-                <span
-                  key={email}
-                  className="chip px-2 py-0.5 mono"
-                >
+                <span key={email} className="chip mono">
                   {email}
                   <button
                     type="button"
@@ -1367,7 +1885,7 @@ export function PolicyView({
               type="text"
               inputMode="email"
               placeholder="user@gmail.com"
-              className="input-ctrl text-sm"
+              className="input-ctrl text-xs"
               autoCorrect="off"
               autoCapitalize="none"
               spellCheck={false}
@@ -1382,7 +1900,7 @@ export function PolicyView({
             />
             <button
               type="button"
-              className="btn-secondary text-sm shrink-0"
+              className="btn-secondary text-xs shrink-0"
               onClick={addAllowedEmail}
             >
               Add Email
@@ -1390,6 +1908,21 @@ export function PolicyView({
           </div>
         </div>
       </details>
-    </form>
+      </form>
+
+      <PolicyDiffDialog
+        open={diffOpen}
+        before={snapshot.config}
+        after={draft}
+        configPath={snapshot.config_path}
+        saving={saving}
+        onClose={() => setDiffOpen(false)}
+        onConfirmSave={async () => {
+          await submitSave();
+          setDiffOpen(false);
+        }}
+        onNotify={onNotify}
+      />
+    </>
   );
 }

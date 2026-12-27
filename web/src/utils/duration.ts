@@ -24,7 +24,11 @@ function getDurationFormatCtor(): DurationFormatConstructor | null {
   return typeof ctor === "function" ? ctor : null;
 }
 
-function formatFallback(parts: DurationParts, style: "narrow" | "long"): string {
+function formatFallback(
+  parts: DurationParts,
+  style: "narrow" | "long",
+  alwaysShowSeconds = false,
+): string {
   const ordered: [keyof DurationParts, string, string][] = [
     ["days", "d", "day"],
     ["hours", "h", "hour"],
@@ -35,7 +39,8 @@ function formatFallback(parts: DurationParts, style: "narrow" | "long"): string 
   for (const [key, shortUnit, longUnit] of ordered) {
     const val = parts[key];
     if (val === undefined) continue;
-    if (val === 0 && !(key === "seconds" && tokens.length === 0)) continue;
+    const keepZeroSeconds = key === "seconds" && (tokens.length === 0 || alwaysShowSeconds);
+    if (val === 0 && !keepZeroSeconds) continue;
     tokens.push(
       style === "long"
         ? `${val} ${longUnit}${val === 1 ? "" : "s"}`
@@ -96,7 +101,7 @@ export function formatDuration(
   const { parts, alwaysShowSeconds } = decomposeDuration(totalSeconds, style === "long");
   const Ctor = getDurationFormatCtor();
   if (!Ctor) {
-    return formatFallback(parts, style);
+    return formatFallback(parts, style, alwaysShowSeconds);
   }
 
   try {
@@ -105,8 +110,8 @@ export function formatDuration(
       ...(alwaysShowSeconds ? { secondsDisplay: "always" } : {}),
     });
     const formatted = formatter.format(parts);
-    return formatted || formatFallback(parts, style);
+    return formatted || formatFallback(parts, style, alwaysShowSeconds);
   } catch {
-    return formatFallback(parts, style);
+    return formatFallback(parts, style, alwaysShowSeconds);
   }
 }
