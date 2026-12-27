@@ -170,12 +170,7 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
 
   return (
     <div className="space-y-5">
-      <div>
-        <h1 className="text-xl font-semibold tracking-tight">Setup &amp; Secrets</h1>
-        <p className="text-xs sm:text-sm mt-0.5" style={{ color: "var(--muted)" }}>
-          Initialize runtime files, Google OAuth credentials, Tailscale callback URLs, and cryptographic keys.
-        </p>
-      </div>
+      <h1 className="text-xl font-semibold tracking-tight">Setup &amp; Secrets</h1>
 
       {serve.restart_required_for_secrets && (
         <div

@@ -762,27 +762,39 @@ export function App() {
             onMouseLeave={() => setToastPaused(false)}
             onFocusCapture={() => setToastPaused(true)}
             onBlurCapture={() => setToastPaused(false)}
-            className="pointer-events-auto toast-enter surface-elevated px-3.5 py-2.5 flex items-start gap-2.5 text-xs"
+            className="pointer-events-auto toast-enter surface-elevated overflow-hidden"
             style={{
               borderColor: toast.isError ? "var(--danger-border)" : "var(--border-strong)",
             }}
           >
-            {toast.isError ? (
-              <AlertCircle className="w-4 h-4 text-danger shrink-0 mt-0.5" aria-hidden="true" />
-            ) : (
-              <CheckCircle2 className="w-4 h-4 text-success shrink-0 mt-0.5" aria-hidden="true" />
-            )}
-            <span className="min-w-0 flex-1 font-medium leading-snug break-words" style={{ color: "var(--text)" }}>
-              {toast.msg}
-            </span>
-            <button
-              type="button"
-              onClick={() => setToast(null)}
-              aria-label="Dismiss notification"
-              className="btn-ghost min-h-5 h-5 w-5 p-0 shrink-0"
-            >
-              <X className="w-3.5 h-3.5" aria-hidden="true" />
-            </button>
+            <div className="px-3.5 py-2.5 flex items-start gap-2.5 text-xs">
+              {toast.isError ? (
+                <AlertCircle className="w-4 h-4 text-danger shrink-0 mt-0.5" aria-hidden="true" />
+              ) : (
+                <CheckCircle2 className="w-4 h-4 text-success shrink-0 mt-0.5" aria-hidden="true" />
+              )}
+              <span className="min-w-0 flex-1 font-medium leading-snug break-words" style={{ color: "var(--text)" }}>
+                {toast.msg}
+              </span>
+              <button
+                type="button"
+                onClick={() => setToast(null)}
+                aria-label="Dismiss notification"
+                className="btn-ghost min-h-5 h-5 w-5 p-0 shrink-0"
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            </div>
+            <div className="h-[2px] w-full" style={{ backgroundColor: "var(--border)" }} aria-hidden="true">
+              <div
+                className="h-full toast-progress"
+                style={{
+                  backgroundColor: toast.isError ? "var(--danger)" : "var(--success)",
+                  animationDuration: toast.isError ? "6000ms" : "4200ms",
+                  animationPlayState: toastPaused ? "paused" : "running",
+                }}
+              />
+            </div>
           </div>
         )}
       </div>

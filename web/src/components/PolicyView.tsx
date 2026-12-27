@@ -4,6 +4,7 @@ import {
   ArrowDownAZ,
   Box,
   ChevronRight,
+  FileDiff,
   Plus,
   Save,
   Search,
@@ -22,8 +23,10 @@ import type {
   ToolMetadata,
   WorkspacePolicyOverride,
 } from "../types";
+import { computeConfigDiff } from "../utils/diff";
 import { formatDuration } from "../utils/duration";
 import { formatBytes, resolveDraftModeRule } from "../utils/policy";
+import { PolicyDiffDialog } from "./PolicyDiffDialog";
 import {
   WorkspacePolicyEditor,
   compactPolicyOverride,
@@ -172,6 +175,8 @@ export function PolicyView({
   const [draft, setDraft] = useState<McpTermConfig>(() => structuredClone(snapshot.config));
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [activeSection, setActiveSection] = useState<string>("policy-mode");
 
   const [openSections, setOpenSections] = useState<Record<SectionKey, boolean>>(() => ({
     allowlist: snapshot.config.mode === "allowlist",
@@ -201,6 +206,40 @@ export function PolicyView({
     source: string;
     evaluatedOn: "draft" | "saved";
   } | null>(null);
+
+  const pendingChanges = useMemo(
+    () => (dirty ? computeConfigDiff(snapshot.config, draft) : []),
+    [dirty, snapshot.config, draft],
+  );
+
+  useEffect(() => {
+    const ids = [
+      "policy-mode",
+      "policy-rules",
+      "policy-allowlist",
+      "policy-sandbox",
+      "policy-tools",
+      "policy-limits",
+      "policy-emails",
+    ];
+    if (typeof IntersectionObserver === "undefined") return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        const visible = entries
+          .filter((e) => e.isIntersecting)
+          .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
+        if (visible[0]?.target.id) {
+          setActiveSection(visible[0].target.id);
+        }
+      },
+      { rootMargin: "-140px 0px -55% 0px", threshold: 0 },
+    );
+    for (const id of ids) {
+      const el = document.getElementById(id);
+      if (el) io.observe(el);
+    }
+    return () => io.disconnect();
+  }, []);
 
   useEffect(() => {
     onDirtyChange?.(dirty);
@@ -408,6 +447,32 @@ export function PolicyView({
     onNotify("Removed shell-escape binaries from draft allowlist. Save to apply.");
   }
 
+  function addPresetCommands(label: string, commands: string[]) {
+    const existing = new Set(draft.allowlist.commands);
+    const toAdd = commands.filter((cmd) => !existing.has(cmd));
+    const added = toAdd.length;
+    if (added === 0) {
+      onNotify(`${label} commands are already in the allowlist.`);
+      return;
+    }
+    updateDraft((c) => {
+      const set = new Set(c.allowlist.commands);
+      for (const cmd of toAdd) {
+        if (!set.has(cmd)) {
+          c.allowlist.commands.push(cmd);
+          set.add(cmd);
+        }
+      }
+      return c;
+    });
+    const riskyAdded = toAdd.filter((cmd) => escapeSet.has(cmd));
+    onNotify(
+      riskyAdded.length > 0
+        ? `Added ${added} ${label} command(s) (includes shell-escape: ${riskyAdded.join(", ")}). Save to apply.`
+        : `Added ${added} ${label} command(s) to draft allowlist. Save to apply.`,
+    );
+  }
+
   function addModeRule() {
     const cleaned = newRulePath.trim();
     if (!cleaned) return;
@@ -516,12 +581,13 @@ export function PolicyView({
       : null;
 
   return (
-    <form
-      ref={formRef}
-      onSubmit={handleSave}
-      className="space-y-5"
-      aria-label="Security Policy and Configuration"
-    >
+    <>
+      <form
+        ref={formRef}
+        onSubmit={handleSave}
+        className="space-y-5"
+        aria-label="Security Policy and Configuration"
+      >
       <div ref={stickySentinelRef} className="h-px -mb-5 pointer-events-none" aria-hidden="true" />
 
       {/* Sticky save & jump bar */}
@@ -554,18 +620,28 @@ export function PolicyView({
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             {dirty && (
-              <button
-                type="button"
-                className="btn-secondary text-xs min-h-8 h-8 px-3"
-                onClick={() => {
-                  setDraft(structuredClone(snapshot.config));
-                  setDirty(false);
-                }}
-              >
-                Discard
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="btn-secondary text-xs min-h-8 h-8 px-3"
+                  onClick={() => {
+                    setDraft(structuredClone(snapshot.config));
+                    setDirty(false);
+                  }}
+                >
+                  Discard
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary text-xs min-h-8 h-8 px-3"
+                  onClick={() => setDiffOpen(true)}
+                >
+                  <FileDiff className="w-3.5 h-3.5" aria-hidden="true" />
+                  Review ({pendingChanges.length})
+                </button>
+              </>
             )}
             <button
               type="submit"
@@ -573,13 +649,13 @@ export function PolicyView({
               className={dirty ? "btn-primary text-xs min-h-8 h-8 px-3" : "btn-secondary text-xs min-h-8 h-8 px-3"}
             >
               <Save className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>{saving ? "Saving..." : dirty ? "Save Changes" : "Saved"}</span>
+              <span>{saving ? "Saving..." : dirty ? "Save changes" : "Saved"}</span>
               {dirty && <span className="hidden sm:inline opacity-75"><Kbd>⌘S</Kbd></span>}
             </button>
           </div>
         </div>
 
-        {/* Section jump rail */}
+        {/* Section jump rail with scroll-spy highlight */}
         <nav aria-label="Policy sections" className="flex flex-wrap items-center gap-1.5 pb-0.5">
           {[
             { id: "policy-mode", label: "Mode" },
@@ -611,19 +687,27 @@ export function PolicyView({
               dotTitle: hasShellWorkspaceLimitErrors ? "Validation error in limits" : undefined,
             },
             { id: "policy-emails", label: `Emails (${draft.allowed_emails.length})`, section: "emails" as SectionKey },
-          ].map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              title={item.dotTitle}
-              onClick={() => jumpToSection(item.id, item.section)}
-              className="chip shrink-0 cursor-pointer hover:bg-[var(--surface)] transition-colors py-1 px-2.5 text-[11px] font-medium tabular-nums"
-              style={{ color: "var(--muted)" }}
-            >
-              {item.dot && <StatusDot tone={item.dot as "danger" | "warning" | "info"} size="xs" title={item.dotTitle} />}
-              <span>{item.label}</span>
-            </button>
-          ))}
+          ].map((item) => {
+            const isActive = activeSection === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                title={item.dotTitle}
+                aria-current={isActive ? "location" : undefined}
+                onClick={() => jumpToSection(item.id, item.section)}
+                className="chip shrink-0 cursor-pointer hover:bg-[var(--surface)] transition-colors py-1 px-2.5 text-xs font-medium tabular-nums"
+                style={{
+                  color: isActive ? "var(--text)" : "var(--muted)",
+                  backgroundColor: isActive ? "var(--surface)" : "var(--surface-2)",
+                  borderColor: isActive ? "var(--border-strong)" : "var(--border)",
+                }}
+              >
+                {item.dot && <StatusDot tone={item.dot as "danger" | "warning" | "info"} size="xs" title={item.dotTitle} />}
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
         </nav>
       </div>
 
@@ -1070,6 +1154,31 @@ export function PolicyView({
               >
                 Add
               </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span style={{ color: "var(--muted)" }}>Quick add:</span>
+              {[
+                { label: "Inspection", cmds: ["ls", "cat", "head", "tail", "wc", "rg", "grep", "find", "stat", "file"] },
+                { label: "Git", cmds: ["git"] },
+                { label: "Python", cmds: ["python3", "pytest", "uv", "ruff"], risky: true },
+                { label: "Node", cmds: ["node", "npm", "npx", "pnpm"], risky: true },
+              ].map((pack) => (
+                <button
+                  key={pack.label}
+                  type="button"
+                  onClick={() => addPresetCommands(pack.label, pack.cmds)}
+                  className="chip cursor-pointer hover:bg-[var(--surface)] transition-colors py-0.5 px-2"
+                  title={`Add ${pack.cmds.join(", ")}${pack.risky ? " (contains shell-escape binaries)" : ""}`}
+                >
+                  <span>+ {pack.label}</span>
+                  {pack.risky && (
+                    <span className="text-warning" aria-label="contains shell-escape binaries">
+                      *
+                    </span>
+                  )}
+                </button>
+              ))}
             </div>
           </div>
 
@@ -1780,6 +1889,21 @@ export function PolicyView({
           </div>
         </div>
       </details>
-    </form>
+      </form>
+
+      <PolicyDiffDialog
+        open={diffOpen}
+        before={snapshot.config}
+        after={draft}
+        configPath={snapshot.config_path}
+        saving={saving}
+        onClose={() => setDiffOpen(false)}
+        onConfirmSave={async () => {
+          await submitSave();
+          setDiffOpen(false);
+        }}
+        onNotify={onNotify}
+      />
+    </>
   );
 }

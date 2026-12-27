@@ -66,6 +66,7 @@ export function WorkspacesView({
   const [createOpen, setCreateOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [modeFilter, setModeFilter] = useState<"all" | SecurityMode>("all");
+  const [sortBy, setSortBy] = useState<"active" | "commands" | "ttl" | "newest">("active");
 
   const [editingWsId, setEditingWsId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState<WorkspacePolicyOverride>({});
@@ -103,6 +104,20 @@ export function WorkspacesView({
     return map;
   }, [telemetry]);
 
+  const wsSummary = useMemo(() => {
+    let sessions = 0;
+    let running = 0;
+    let expiring = 0;
+    for (const ws of snapshot.workspaces) {
+      sessions += ws.sessions.length;
+      if (ws.in_flight > 0 || ws.sessions.some((s) => s.running)) running += 1;
+      else if (Math.max(0, ws.ttl_remaining_seconds - elapsedSec) < 300 && snapshot.config.workspace.idle_ttl_seconds > 0) {
+        expiring += 1;
+      }
+    }
+    return { sessions, running, expiring };
+  }, [snapshot.workspaces, elapsedSec, snapshot.config.workspace.idle_ttl_seconds]);
+
   const recentClosedStats = useMemo(() => {
     const activeIds = new Set(snapshot.workspaces.map((w) => w.workspace_id));
     return (telemetry?.workspace_command_stats ?? [])
@@ -112,13 +127,29 @@ export function WorkspacesView({
 
   const filteredWorkspaces = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return snapshot.workspaces.filter((ws) => {
+    const list = snapshot.workspaces.filter((ws) => {
       if (modeFilter !== "all" && ws.effective_mode !== modeFilter) return false;
       if (!q) return true;
       const hay = `${ws.workspace_id} ${ws.key ?? ""} ${ws.cwd} ${ws.host_root_path ?? ""} ${ws.loaded_skills.join(" ")}`.toLowerCase();
       return hay.includes(q);
     });
-  }, [snapshot.workspaces, search, modeFilter]);
+    return [...list].sort((a, b) => {
+      if (sortBy === "commands") {
+        return (commandStatsByWorkspace.get(b.workspace_id)?.total_commands ?? 0) -
+          (commandStatsByWorkspace.get(a.workspace_id)?.total_commands ?? 0);
+      }
+      if (sortBy === "ttl") {
+        return a.ttl_remaining_seconds - b.ttl_remaining_seconds;
+      }
+      if (sortBy === "newest") {
+        return (a.age_seconds ?? Number.MAX_SAFE_INTEGER) - (b.age_seconds ?? Number.MAX_SAFE_INTEGER);
+      }
+      const aBusy = a.in_flight > 0 || a.sessions.some((s) => s.running) ? 1 : 0;
+      const bBusy = b.in_flight > 0 || b.sessions.some((s) => s.running) ? 1 : 0;
+      if (bBusy !== aBusy) return bBusy - aBusy;
+      return a.workspace_id.localeCompare(b.workspace_id);
+    });
+  }, [snapshot.workspaces, search, modeFilter, sortBy, commandStatsByWorkspace]);
 
   async function runOp(key: string, fn: () => Promise<string | void>) {
     setBusyId(key);
@@ -217,15 +248,19 @@ export function WorkspacesView({
   return (
     <div className="space-y-5">
       {/* Header */}
-      <div className="flex flex-wrap items-end justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight tabular-nums">
             {online ? `Workspaces (${snapshot.workspaces.length})` : "Workspaces"}
           </h1>
-          <p className="text-xs sm:text-sm mt-0.5" style={{ color: "var(--muted)" }}>
-            Switch host workspaces live between <code className="mono">allowlist</code> and{" "}
-            <code className="mono">unrestricted</code>, tune per-workspace rules, and control PTY sessions.
-          </p>
+          {online && snapshot.workspaces.length > 0 && (
+            <p className="text-xs mt-0.5 mono tabular-nums" style={{ color: "var(--muted)" }}>
+              {wsSummary.sessions} PTY{wsSummary.sessions === 1 ? "" : "s"} · {wsSummary.running} running
+              {wsSummary.expiring > 0 ? (
+                <span className="text-warning"> · {wsSummary.expiring} expiring &lt; 5m</span>
+              ) : null}
+            </p>
+          )}
         </div>
         {online && (
           <div className="flex flex-wrap items-center gap-2">
@@ -262,7 +297,7 @@ export function WorkspacesView({
         )}
       </div>
 
-      {/* Filter toolbar (when multiple workspaces exist) */}
+      {/* Filter & sort toolbar */}
       {online && snapshot.workspaces.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-2.5">
           <div className="relative flex-1 min-w-48 max-w-sm">
@@ -292,17 +327,30 @@ export function WorkspacesView({
             )}
           </div>
 
-          <SegmentedControl<"all" | SecurityMode>
-            ariaLabel="Filter workspaces by security mode"
-            value={modeFilter}
-            onChange={setModeFilter}
-            options={[
-              { value: "all", label: "All" },
-              { value: "allowlist", label: "allowlist" },
-              { value: "sandbox", label: "sandbox" },
-              { value: "unrestricted", label: "unrestricted" },
-            ]}
-          />
+          <div className="flex flex-wrap items-center gap-2">
+            <SegmentedControl<"all" | SecurityMode>
+              ariaLabel="Filter workspaces by security mode"
+              value={modeFilter}
+              onChange={setModeFilter}
+              options={[
+                { value: "all", label: "All" },
+                { value: "allowlist", label: "allowlist" },
+                { value: "sandbox", label: "sandbox" },
+                { value: "unrestricted", label: "unrestricted" },
+              ]}
+            />
+            <select
+              aria-label="Sort workspaces"
+              className="input-ctrl w-auto min-h-8 h-8 py-0 pl-2.5 pr-7 text-xs"
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as "active" | "commands" | "ttl" | "newest")}
+            >
+              <option value="active">Sort: Active first</option>
+              <option value="commands">Sort: Most commands</option>
+              <option value="ttl">Sort: Expiring soonest</option>
+              <option value="newest">Sort: Newest</option>
+            </select>
+          </div>
         </div>
       )}
 

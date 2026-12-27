@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import type { OverviewSnapshot } from "../types";
+import { getAuditStatus } from "../utils/audit";
 import { formatDuration } from "../utils/duration";
 import { type CommandTelemetry, mergeWorkspaceCommandRows } from "../utils/telemetry";
 import type { NavOptions, NavTabId } from "./CommandPalette";
@@ -136,13 +137,8 @@ export function OverviewView({
   return (
     <div className="space-y-5">
       {/* Header */}
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight">Overview</h1>
-          <p className="text-xs sm:text-sm mt-0.5" style={{ color: "var(--muted)" }}>
-            Server lifecycle, Tailscale Funnel ingress, security posture, and live command throughput.
-          </p>
-        </div>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-xl font-semibold tracking-tight">Overview</h1>
         <div className="flex items-center gap-2">
           <button
             type="button"
@@ -153,10 +149,15 @@ export function OverviewView({
                 ? "Disable Tailscale Funnel and terminate all mcp-term serve processes"
                 : "MCP Server and Tailscale Funnel are already stopped"
             }
-            className={anyActiveForKill ? "btn-danger text-xs min-h-8 h-8 px-3" : "btn-secondary text-xs min-h-8 h-8 px-3"}
+            className="btn-secondary text-xs min-h-8 h-8 px-3"
+            style={
+              anyActiveForKill
+                ? { color: "var(--danger)", borderColor: "var(--danger-border)" }
+                : undefined
+            }
           >
             <OctagonAlert className="w-3.5 h-3.5" aria-hidden="true" />
-            Kill Server + Funnel
+            Kill server + funnel
           </button>
         </div>
       </div>
@@ -262,7 +263,7 @@ export function OverviewView({
           <div className="space-y-3.5">
             <div className="flex items-start justify-between gap-2">
               <div>
-                <p className="section-eyebrow">MCP Server</p>
+                <p className="section-eyebrow">MCP server</p>
                 <div className="flex items-center gap-2 mt-1">
                   <StatusDot tone={serve.running ? "success" : "muted"} size="sm" />
                   <h2 className="text-base font-semibold tracking-tight">
@@ -418,7 +419,7 @@ export function OverviewView({
         <section className="card p-5 flex flex-col justify-between gap-4">
           <div className="space-y-3.5">
             <div>
-              <p className="section-eyebrow">Tailscale Tunnel</p>
+              <p className="section-eyebrow">Tailscale tunnel</p>
               <div className="flex items-center gap-2 mt-1">
                 <StatusDot
                   tone={tunnel.active ? "success" : tunnel.available ? "warning" : "muted"}
@@ -557,7 +558,7 @@ export function OverviewView({
         <section className="card p-5 flex flex-col justify-between gap-4">
           <div className="space-y-3.5">
             <div>
-              <p className="section-eyebrow">Security Posture</p>
+              <p className="section-eyebrow">Security posture</p>
               <h2 className="text-base font-semibold tracking-tight mt-1 tabular-nums">
                 {workspaces.length} Active Workspace{workspaces.length === 1 ? "" : "s"}
               </h2>
@@ -661,14 +662,9 @@ export function OverviewView({
       <section className="card overflow-hidden" aria-labelledby={cmdHeadingId}>
         <div className="p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 id={cmdHeadingId} className="text-base font-semibold tracking-tight">
-                Command Activity
-              </h2>
-              <p className="text-xs" style={{ color: "var(--muted)" }}>
-                Rolling throughput across <code className="mono">exec_command</code> calls and overall tool distribution.
-              </p>
-            </div>
+            <h2 id={cmdHeadingId} className="text-base font-semibold tracking-tight">
+              Command activity
+            </h2>
             <button
               type="button"
               onClick={() => onNavigate("audit", { auditAllowed: "all", auditWorkspace: "all" })}
@@ -686,6 +682,7 @@ export function OverviewView({
             commandsPerMinute1h={telemetry?.commands_per_minute_1h ?? 0}
             commandsPerMinute5m={telemetry?.commands_per_minute_5m ?? 0}
             toolCounts={audit_summary.tool_counts}
+            commandCounts={audit_summary.command_counts}
             fromFallback={telemetry?.fromFallback}
             totalRecords={audit_summary.total_records}
           />
@@ -695,7 +692,7 @@ export function OverviewView({
         <div>
           <div className="px-5 pt-1 pb-2.5 flex items-center justify-between gap-2">
             <h3 id={wsTableCaptionId} className="section-eyebrow">
-              Commands by Workspace ({mergedWorkspaces.length})
+              Commands by workspace ({mergedWorkspaces.length})
             </h3>
             {mergedWorkspaces.length > 0 && (
               <span className="text-[11px]" style={{ color: "var(--muted)" }}>
@@ -807,6 +804,66 @@ export function OverviewView({
           )}
         </div>
       </section>
+
+      {/* Recent events hairline list */}
+      {snapshot.recent_audit.length > 0 && (
+        <section className="card overflow-hidden" aria-label="Recent audit events">
+          <div className="px-5 py-3 flex items-center justify-between gap-2 border-b" style={{ borderColor: "var(--border)" }}>
+            <h2 className="text-sm font-semibold tracking-tight">
+              Recent events
+            </h2>
+            <button
+              type="button"
+              onClick={() => onNavigate("audit", { auditAllowed: "all", auditWorkspace: "all" })}
+              className="btn-ghost text-xs min-h-7 h-7 px-2"
+            >
+              View all
+              <ArrowUpRight className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          </div>
+          <div className="divide-y" style={{ borderColor: "var(--border)" }}>
+            {snapshot.recent_audit.slice(0, 5).map((rec, idx) => {
+              const status = getAuditStatus(rec);
+              const badgeClass =
+                status.tone === "danger"
+                  ? "badge-danger"
+                  : status.tone === "warning"
+                    ? "badge-warning"
+                    : status.tone === "info"
+                      ? "badge-info"
+                      : "badge-neutral";
+              const timePart = rec.timestamp.includes("T")
+                ? rec.timestamp.split("T")[1].slice(0, 8)
+                : rec.timestamp;
+              return (
+                <button
+                  key={`${rec.timestamp}-${rec.session_id ?? ""}-${idx}`}
+                  type="button"
+                  onClick={() =>
+                    onNavigate("audit", {
+                      auditAllowed: rec.allowed ? "all" : "false",
+                      auditWorkspace: rec.workspace_id || "all",
+                    })
+                  }
+                  className="w-full px-5 py-2.5 flex items-center justify-between gap-3 text-left text-xs hover:bg-[var(--surface-2)] cursor-pointer transition-colors"
+                  style={{ borderColor: "var(--border)" }}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className={`${badgeClass} shrink-0 tabular-nums`}>{status.label}</span>
+                    <span className="mono font-medium truncate" title={rec.command}>
+                      {rec.command || rec.tool || "—"}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-3 shrink-0 mono text-[11px] tabular-nums" style={{ color: "var(--muted)" }}>
+                    <span className="hidden sm:inline truncate max-w-[8rem]">{rec.workspace_id || "—"}</span>
+                    <span>{timePart}</span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {/* Upgraded Log Viewer */}
       <LogViewer

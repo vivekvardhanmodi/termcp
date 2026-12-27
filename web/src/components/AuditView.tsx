@@ -10,7 +10,9 @@ import {
 import {
   ChevronDown,
   ChevronRight,
+  Code2,
   Download,
+  FileCode2,
   Filter,
   Pause,
   Play,
@@ -21,6 +23,7 @@ import {
 import { api } from "../api";
 import type { AuditRecord, AuditSummary, OverviewSnapshot } from "../types";
 import { extractCompactTime, getAuditStatus } from "../utils/audit";
+import { formatAuditAsMarkdown, isUnifiedDiff } from "../utils/diff";
 import {
   auditRecordsToCsv,
   auditRecordsToJsonl,
@@ -35,6 +38,7 @@ import {
   isValidTimeZone,
   loadSavedTimeZonePref,
 } from "../utils/timezone";
+import { DiffViewer } from "./DiffViewer";
 import { CopyButton, ModeBadge, SegmentedControl, StatusDot } from "./ui";
 
 const STATUS_BADGE_CLASS = {
@@ -43,6 +47,8 @@ const STATUS_BADGE_CLASS = {
   info: "badge-info",
   success: "badge-success",
 } as const;
+
+type AnomalyFilter = "all" | "nonzero" | "timeout" | "truncated" | "diff";
 
 interface AuditViewProps {
   snapshot: OverviewSnapshot;
@@ -64,11 +70,13 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
   const [workspaceFilter, setWorkspaceFilter] = useState(
     () => filterPreset?.workspaceId ?? "all",
   );
+  const [anomalyFilter, setAnomalyFilter] = useState<AnomalyFilter>("all");
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [tail, setTail] = useState(100);
   const [paused, setPaused] = useState(false);
   const [wrapOutput, setWrapOutput] = useState(true);
+  const [rawDiffKeys, setRawDiffKeys] = useState<Record<string, boolean>>({});
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
   const [timezonePref, setTimezonePref] = useState<string>(() => loadSavedTimeZonePref());
   const [loading, setLoading] = useState(false);
@@ -131,12 +139,11 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
 
   useEffect(() => {
     if (!filterPreset) return;
-    if (filterPreset.allowed !== undefined) setAllowedFilter(filterPreset.allowed);
-    else setAllowedFilter("all");
-    if (filterPreset.workspaceId !== undefined) setWorkspaceFilter(filterPreset.workspaceId);
-    else setWorkspaceFilter("all");
+    setAllowedFilter(filterPreset.allowed ?? "all");
+    setWorkspaceFilter(filterPreset.workspaceId ?? "all");
     setModeFilter("all");
     setToolFilter("all");
+    setAnomalyFilter("all");
     setQuery("");
     setDebouncedQuery("");
     setExpandedKey(null);
@@ -189,11 +196,37 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
     };
   }, [fetchAudit, snapshot.audit_summary.total_records, paused]);
 
-  // Refetch immediately when filter controls change even while paused.
   useEffect(() => {
     if (!paused) return;
     fetchAudit();
   }, [fetchAudit]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const anomalyCounts = useMemo(() => {
+    let nonzero = 0;
+    let timeout = 0;
+    let truncated = 0;
+    let diff = 0;
+    for (const rec of records) {
+      if (rec.allowed && rec.exit_code !== null && rec.exit_code !== 0 && !rec.timed_out) nonzero += 1;
+      if (rec.timed_out) timeout += 1;
+      if (rec.truncated) truncated += 1;
+      if (isUnifiedDiff(rec.output)) diff += 1;
+    }
+    return { nonzero, timeout, truncated, diff };
+  }, [records]);
+
+  const visibleRecords = useMemo(() => {
+    if (anomalyFilter === "all") return records;
+    return records.filter((rec) => {
+      if (anomalyFilter === "nonzero") {
+        return rec.allowed && rec.exit_code !== null && rec.exit_code !== 0 && !rec.timed_out;
+      }
+      if (anomalyFilter === "timeout") return Boolean(rec.timed_out);
+      if (anomalyFilter === "truncated") return Boolean(rec.truncated);
+      if (anomalyFilter === "diff") return isUnifiedDiff(rec.output);
+      return true;
+    });
+  }, [records, anomalyFilter]);
 
   useEffect(() => {
     const el = tableWrapperRef.current;
@@ -204,7 +237,7 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
       ro.observe(el);
       return () => ro.disconnect();
     }
-  }, [records, expandedKey, updateScrollIndicators]);
+  }, [visibleRecords, expandedKey, updateScrollIndicators]);
 
   const rowKeyAt = useCallback((rec: AuditRecord, idx: number) => {
     return `${idx}|${rec.timestamp}|${rec.workspace_id ?? ""}|${rec.session_id}|${rec.command}`;
@@ -219,21 +252,21 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
       ) {
         return;
       }
-      if (e.metaKey || e.ctrlKey || e.altKey || records.length === 0) return;
+      if (e.metaKey || e.ctrlKey || e.altKey || visibleRecords.length === 0) return;
       if (e.key === "j" || e.key === "ArrowDown") {
         e.preventDefault();
-        setSelectedIdx((prev) => (prev === null ? 0 : Math.min(records.length - 1, prev + 1)));
+        setSelectedIdx((prev) => (prev === null ? 0 : Math.min(visibleRecords.length - 1, prev + 1)));
       } else if (e.key === "k" || e.key === "ArrowUp") {
         e.preventDefault();
         setSelectedIdx((prev) => (prev === null ? 0 : Math.max(0, prev - 1)));
-      } else if (e.key === "Enter" && selectedIdx !== null && records[selectedIdx]) {
-        const key = rowKeyAt(records[selectedIdx], selectedIdx);
+      } else if (e.key === "Enter" && selectedIdx !== null && visibleRecords[selectedIdx]) {
+        const key = rowKeyAt(visibleRecords[selectedIdx], selectedIdx);
         setExpandedKey((cur) => (cur === key ? null : key));
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [records, selectedIdx, rowKeyAt]);
+  }, [visibleRecords, selectedIdx, rowKeyAt]);
 
   const tools = Object.keys(snapshot.audit_summary.tool_counts);
   const workspaceIds = useMemo(() => {
@@ -254,12 +287,37 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
     workspaceFilter,
   ]);
 
-  const hasActiveFilters =
-    query.trim() !== "" ||
-    modeFilter !== "all" ||
-    allowedFilter !== "all" ||
-    toolFilter !== "all" ||
-    workspaceFilter !== "all";
+  const activeFilterChips = useMemo(() => {
+    const chips: { label: string; clear: () => void }[] = [];
+    if (allowedFilter !== "all") {
+      chips.push({
+        label: `decision: ${allowedFilter === "true" ? "allowed" : "blocked"}`,
+        clear: () => setAllowedFilter("all"),
+      });
+    }
+    if (modeFilter !== "all") {
+      chips.push({ label: `mode: ${modeFilter}`, clear: () => setModeFilter("all") });
+    }
+    if (toolFilter !== "all") {
+      chips.push({ label: `tool: ${toolFilter}`, clear: () => setToolFilter("all") });
+    }
+    if (workspaceFilter !== "all") {
+      chips.push({ label: `workspace: ${workspaceFilter}`, clear: () => setWorkspaceFilter("all") });
+    }
+    if (anomalyFilter !== "all") {
+      chips.push({ label: `slice: ${anomalyFilter}`, clear: () => setAnomalyFilter("all") });
+    }
+    if (query.trim()) {
+      chips.push({
+        label: `q: "${query.trim()}"`,
+        clear: () => {
+          setQuery("");
+          setDebouncedQuery("");
+        },
+      });
+    }
+    return chips;
+  }, [allowedFilter, modeFilter, toolFilter, workspaceFilter, anomalyFilter, query]);
 
   function resetFilters() {
     setQuery("");
@@ -268,30 +326,31 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
     setAllowedFilter("all");
     setToolFilter("all");
     setWorkspaceFilter("all");
+    setAnomalyFilter("all");
     setExpandedKey(null);
     setSelectedIdx(null);
   }
 
   function exportCsv() {
-    if (records.length === 0) return;
+    if (visibleRecords.length === 0) return;
     const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
     triggerFileDownload(
       `mcp-term-audit-${stamp}.csv`,
-      auditRecordsToCsv(records),
+      auditRecordsToCsv(visibleRecords),
       "text/csv;charset=utf-8",
     );
-    onNotify(`Exported ${records.length} record${records.length === 1 ? "" : "s"} to CSV.`);
+    onNotify(`Exported ${visibleRecords.length} record${visibleRecords.length === 1 ? "" : "s"} to CSV.`);
   }
 
   function exportJsonl() {
-    if (records.length === 0) return;
+    if (visibleRecords.length === 0) return;
     const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
     triggerFileDownload(
       `mcp-term-audit-${stamp}.jsonl`,
-      auditRecordsToJsonl(records),
+      auditRecordsToJsonl(visibleRecords),
       "application/x-ndjson;charset=utf-8",
     );
-    onNotify(`Exported ${records.length} record${records.length === 1 ? "" : "s"} to JSONL.`);
+    onNotify(`Exported ${visibleRecords.length} record${visibleRecords.length === 1 ? "" : "s"} to JSONL.`);
   }
 
   const totalBar = Math.max(1, summary.allowed + summary.blocked);
@@ -300,13 +359,8 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight">Audit Log</h1>
-          <p className="text-xs sm:text-sm mt-0.5" style={{ color: "var(--muted)" }}>
-            Inspect allowed, blocked, non-zero, and timed-out MCP tool invocations.
-          </p>
-        </div>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-xl font-semibold tracking-tight">Audit Log</h1>
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
@@ -319,7 +373,7 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
           </button>
           <button
             type="button"
-            disabled={records.length === 0}
+            disabled={visibleRecords.length === 0}
             className="btn-secondary min-h-8 h-8 px-2.5 text-xs"
             onClick={exportCsv}
           >
@@ -328,7 +382,7 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
           </button>
           <button
             type="button"
-            disabled={records.length === 0}
+            disabled={visibleRecords.length === 0}
             className="btn-secondary min-h-8 h-8 px-2.5 text-xs"
             onClick={exportJsonl}
           >
@@ -339,60 +393,60 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
       </div>
 
       {/* Telemetry Strip + labeled outcome bar */}
-      <section className="card overflow-hidden" aria-label="Audit Telemetry">
+      <section className="card overflow-hidden" aria-label="Audit telemetry">
         <div
           className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 divide-y sm:divide-y-0 sm:divide-x"
           style={{ borderColor: "var(--border)" }}
         >
           <div className="px-4 py-3" style={{ borderColor: "var(--border)" }}>
-            <div className="text-[11px]" style={{ color: "var(--muted)" }}>Matching Calls</div>
-            <div className="text-lg font-semibold mt-0.5 tabular-nums">{totalMatching}</div>
+            <div className="text-xs" style={{ color: "var(--muted)" }}>Matching calls</div>
+            <div className="text-xl font-semibold mt-0.5 tabular-nums">{totalMatching}</div>
           </div>
           <div className="px-4 py-3" style={{ borderColor: "var(--border)" }}>
-            <div className="text-[11px] flex items-center gap-1.5" style={{ color: "var(--muted)" }}>
+            <div className="text-xs flex items-center gap-1.5" style={{ color: "var(--muted)" }}>
               <StatusDot tone="success" size="xs" />
               Allowed
             </div>
-            <div className="text-lg font-semibold mt-0.5 tabular-nums">{summary.allowed}</div>
+            <div className="text-xl font-semibold mt-0.5 tabular-nums">{summary.allowed}</div>
           </div>
           <div className="px-4 py-3" style={{ borderColor: "var(--border)" }}>
-            <div className="text-[11px] flex items-center gap-1.5" style={{ color: "var(--muted)" }}>
+            <div className="text-xs flex items-center gap-1.5" style={{ color: "var(--muted)" }}>
               <StatusDot tone={summary.blocked > 0 ? "danger" : "muted"} size="xs" />
               Blocked
             </div>
-            <div className={`text-lg font-semibold mt-0.5 tabular-nums ${summary.blocked > 0 ? "text-danger" : ""}`}>
+            <div className={`text-xl font-semibold mt-0.5 tabular-nums ${summary.blocked > 0 ? "text-danger" : ""}`}>
               {summary.blocked}
             </div>
           </div>
           <div className="px-4 py-3" style={{ borderColor: "var(--border)" }}>
-            <div className="text-[11px] flex items-center gap-1.5" style={{ color: "var(--muted)" }}>
+            <div className="text-xs flex items-center gap-1.5" style={{ color: "var(--muted)" }}>
               <StatusDot tone={warnCount > 0 ? "warning" : "muted"} size="xs" />
-              Non-0 / Timeout
+              Non-0 / timeout
             </div>
-            <div className="text-lg font-semibold mt-0.5 tabular-nums">
+            <div className="text-xl font-semibold mt-0.5 tabular-nums">
               {summary.nonzero_exits} / {summary.timed_out}
             </div>
           </div>
           <div className="px-4 py-3" style={{ borderColor: "var(--border)" }}>
-            <div className="text-[11px]" style={{ color: "var(--muted)" }}>Latency p50</div>
-            <div className="text-lg font-semibold mt-0.5 mono tabular-nums">
+            <div className="text-xs" style={{ color: "var(--muted)" }}>Latency p50</div>
+            <div className="text-xl font-semibold mt-0.5 mono tabular-nums">
               {summary.p50_duration_ms !== null ? `${summary.p50_duration_ms}ms` : "—"}
             </div>
           </div>
           <div className="px-4 py-3" style={{ borderColor: "var(--border)" }}>
-            <div className="text-[11px]" style={{ color: "var(--muted)" }}>Latency p95</div>
-            <div className="text-lg font-semibold mt-0.5 mono tabular-nums">
+            <div className="text-xs" style={{ color: "var(--muted)" }}>Latency p95</div>
+            <div className="text-xl font-semibold mt-0.5 mono tabular-nums">
               {summary.p95_duration_ms !== null ? `${summary.p95_duration_ms}ms` : "—"}
             </div>
           </div>
         </div>
         {summary.total_records > 0 && (
           <div
-            className="px-4 py-2 border-t flex flex-wrap items-center gap-3 text-[11px]"
+            className="px-4 py-2 border-t flex flex-wrap items-center gap-3 text-xs"
             style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}
           >
             <span className="shrink-0 font-medium" style={{ color: "var(--muted)" }}>
-              Outcome Mix
+              Outcome mix
             </span>
             <div
               className="flex-1 min-w-28 h-1.5 rounded-full overflow-hidden flex gap-px"
@@ -419,40 +473,74 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
         )}
       </section>
 
-      {/* Primary Filter Bar */}
+      {/* Filter Bar */}
       <search>
         <form
           onSubmit={(e) => {
             e.preventDefault();
             fetchAudit();
           }}
-          className="card p-4 space-y-3"
+          className="space-y-3"
         >
           <div className="flex flex-wrap items-center justify-between gap-2.5">
-            <SegmentedControl<"all" | "true" | "false">
-              ariaLabel="Filter by decision"
-              value={allowedFilter}
-              onChange={setAllowedFilter}
-              options={[
-                { value: "all", label: "All decisions" },
-                { value: "true", label: "Allowed" },
-                { value: "false", label: "Blocked" },
-              ]}
-            />
-            {hasActiveFilters && (
+            <div className="flex flex-wrap items-center gap-2">
+              <SegmentedControl<"all" | "true" | "false">
+                ariaLabel="Filter by decision"
+                value={allowedFilter}
+                onChange={setAllowedFilter}
+                options={[
+                  { value: "all", label: "All" },
+                  { value: "true", label: "Allowed" },
+                  { value: "false", label: "Blocked" },
+                ]}
+              />
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {([
+                  { key: "nonzero" as const, label: `Non-0 (${anomalyCounts.nonzero})` },
+                  { key: "timeout" as const, label: `Timeout (${anomalyCounts.timeout})` },
+                  { key: "truncated" as const, label: `Truncated (${anomalyCounts.truncated})` },
+                  { key: "diff" as const, label: `Patches (${anomalyCounts.diff})` },
+                ] as const).map((item) => {
+                  const active = anomalyFilter === item.key;
+                  const count = anomalyCounts[item.key];
+                  if (count === 0 && !active) return null;
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setAnomalyFilter(active ? "all" : item.key)}
+                      className={`chip cursor-pointer py-1 px-2.5 font-medium tabular-nums transition-colors ${
+                        active ? "border-[var(--text)]" : ""
+                      }`}
+                      style={{
+                        backgroundColor: active ? "var(--primary-bg)" : "var(--surface)",
+                        color: active ? "var(--primary-fg)" : "var(--muted)",
+                        borderColor: active ? "var(--primary-bg)" : "var(--border)",
+                      }}
+                    >
+                      {item.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {activeFilterChips.length > 0 && (
               <button
                 type="button"
                 className="btn-ghost text-xs min-h-7 h-7 px-2.5"
                 onClick={resetFilters}
               >
-                Reset filters
+                Clear all
               </button>
             )}
           </div>
 
           <div className="flex flex-wrap items-end gap-2.5">
-            <div className="flex-1 min-w-52">
-              <label htmlFor="audit-search" className="text-[11px] font-medium block mb-1" style={{ color: "var(--muted)" }}>
+            <div className="flex-1 min-w-56">
+              <label htmlFor="audit-search" className="sr-only">
                 Search command, output, or path
               </label>
               <div className="relative">
@@ -464,7 +552,7 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
                 <input
                   id="audit-search"
                   type="search"
-                  placeholder="git status, Blocked, /workspace..."
+                  placeholder="Search command, output, or path..."
                   className="input-ctrl pl-8 pr-7 text-xs mono"
                   autoCorrect="off"
                   autoCapitalize="none"
@@ -489,74 +577,80 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
               </div>
             </div>
 
-            <div>
-              <label htmlFor="audit-mode" className="text-[11px] font-medium block mb-1" style={{ color: "var(--muted)" }}>
-                Mode
-              </label>
-              <select
-                id="audit-mode"
-                className="input-ctrl w-auto min-w-32 text-xs mono"
-                value={modeFilter}
-                onChange={(e) => setModeFilter(e.target.value)}
-              >
-                <option value="all">All modes</option>
-                <option value="allowlist">allowlist</option>
-                <option value="sandbox">sandbox</option>
-                <option value="unrestricted">unrestricted</option>
-              </select>
-            </div>
+            <select
+              id="audit-mode"
+              aria-label="Filter by mode"
+              className="input-ctrl w-auto min-w-32 text-xs mono"
+              value={modeFilter}
+              onChange={(e) => setModeFilter(e.target.value)}
+            >
+              <option value="all">All modes</option>
+              <option value="allowlist">allowlist</option>
+              <option value="sandbox">sandbox</option>
+              <option value="unrestricted">unrestricted</option>
+            </select>
 
-            <div>
-              <label htmlFor="audit-tool" className="text-[11px] font-medium block mb-1" style={{ color: "var(--muted)" }}>
-                Tool
-              </label>
-              <select
-                id="audit-tool"
-                className="input-ctrl w-auto min-w-32 text-xs mono"
-                value={toolFilter}
-                onChange={(e) => setToolFilter(e.target.value)}
-              >
-                <option value="all">All tools</option>
-                {tools.map((t) => (
-                  <option key={t} value={t}>{t}</option>
-                ))}
-              </select>
-            </div>
+            <select
+              id="audit-tool"
+              aria-label="Filter by tool"
+              className="input-ctrl w-auto min-w-32 text-xs mono"
+              value={toolFilter}
+              onChange={(e) => setToolFilter(e.target.value)}
+            >
+              <option value="all">All tools</option>
+              {tools.map((t) => (
+                <option key={t} value={t}>{t}</option>
+              ))}
+            </select>
 
             {workspaceIds.length > 0 && (
-              <div>
-                <label htmlFor="audit-workspace" className="text-[11px] font-medium block mb-1" style={{ color: "var(--muted)" }}>
-                  Workspace
-                </label>
-                <select
-                  id="audit-workspace"
-                  className="input-ctrl w-auto min-w-36 max-w-52 mono text-xs"
-                  value={workspaceFilter}
-                  onChange={(e) => setWorkspaceFilter(e.target.value)}
-                >
-                  <option value="all">All workspaces</option>
-                  {workspaceIds.map((wsId) => (
-                    <option key={wsId} value={wsId}>{wsId}</option>
-                  ))}
-                </select>
-              </div>
+              <select
+                id="audit-workspace"
+                aria-label="Filter by workspace"
+                className="input-ctrl w-auto min-w-36 max-w-52 mono text-xs"
+                value={workspaceFilter}
+                onChange={(e) => setWorkspaceFilter(e.target.value)}
+              >
+                <option value="all">All workspaces</option>
+                {workspaceIds.map((wsId) => (
+                  <option key={wsId} value={wsId}>{wsId}</option>
+                ))}
+              </select>
             )}
           </div>
+
+          {activeFilterChips.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {activeFilterChips.map((chip) => (
+                <span key={chip.label} className="chip mono">
+                  <span>{chip.label}</span>
+                  <button
+                    type="button"
+                    aria-label={`Remove filter ${chip.label}`}
+                    onClick={chip.clear}
+                    className="hover:text-[var(--danger)] cursor-pointer"
+                  >
+                    <X className="w-3 h-3" aria-hidden="true" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
         </form>
       </search>
 
       {/* Utility Row */}
       <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
         <span className="tabular-nums" style={{ color: "var(--muted)" }}>
-          Showing {records.length} of {totalMatching} matching records
-          {paused ? " · Live updates paused" : loading ? " · Updating..." : ""}
+          Showing {visibleRecords.length} of {totalMatching} record{totalMatching === 1 ? "" : "s"}
+          {paused ? " · Live paused" : loading ? " · Updating..." : ""}
         </span>
         <div className="flex flex-wrap items-center gap-3">
           <div className="flex items-center gap-1.5">
             <label htmlFor="audit-tail" style={{ color: "var(--muted)" }}>Limit</label>
             <select
               id="audit-tail"
-              className="input-ctrl w-auto min-h-7 h-7 py-0 px-2 text-xs tabular-nums"
+              className="input-ctrl w-auto min-h-7 h-7 py-0 pl-2 pr-7 text-xs tabular-nums"
               value={tail}
               onChange={(e) => setTail(Number(e.target.value))}
             >
@@ -570,7 +664,7 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
             <label htmlFor="audit-timezone" style={{ color: "var(--muted)" }}>Timezone</label>
             <select
               id="audit-timezone"
-              className="input-ctrl w-auto max-w-44 min-h-7 h-7 py-0 px-2 text-xs"
+              className="input-ctrl w-auto max-w-44 min-h-7 h-7 py-0 pl-2 pr-7 text-xs"
               value={timezonePref}
               onChange={(e) => handleTimezoneChange(e.target.value)}
             >
@@ -618,7 +712,7 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
             <thead>
               <tr>
                 <th scope="col">Time</th>
-                <th scope="col">Tool / Workspace</th>
+                <th scope="col">Tool / workspace</th>
                 <th scope="col" className="col-mode">Mode</th>
                 <th scope="col">Command</th>
                 <th scope="col">Status</th>
@@ -626,20 +720,22 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
               </tr>
             </thead>
             <tbody>
-              {records.length === 0 ? (
+              {visibleRecords.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="text-center py-10 text-xs" style={{ color: "var(--muted)" }}>
                     No matching audit records found.
                   </td>
                 </tr>
               ) : (
-                records.map((rec, idx) => {
+                visibleRecords.map((rec, idx) => {
                   const rowKey = rowKeyAt(rec, idx);
                   const isExpanded = expandedKey === rowKey;
                   const isSelected = selectedIdx === idx;
                   const formattedTime = formatAuditTimestamp(rec.timestamp, activeTimeZone);
                   const compactTime = extractCompactTime(formattedTime.dateTime);
                   const status = getAuditStatus(rec);
+                  const hasDiff = isUnifiedDiff(rec.output);
+                  const showRawDiff = Boolean(rawDiffKeys[rowKey]);
                   return (
                     <Fragment key={rowKey}>
                       <tr
@@ -672,9 +768,9 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
                             <span className="tabular-nums">{compactTime}</span>
                           </button>
                         </td>
-                        <td data-label="Tool / Workspace" className="mono text-xs whitespace-nowrap">
+                        <td data-label="Tool / workspace" className="mono text-xs whitespace-nowrap">
                           <div className="font-medium">{rec.tool || "exec_command"}</div>
-                          <div className="text-[11px]" style={{ color: "var(--muted)" }}>
+                          <div className="text-xs" style={{ color: "var(--muted)" }}>
                             <span>{rec.workspace_id || "—"}</span>
                             <span className="audit-inline-mode"> · {rec.mode}</span>
                           </div>
@@ -687,8 +783,11 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
                             <span className="audit-cmd-text max-w-md truncate" title={rec.command}>
                               {rec.command}
                             </span>
+                            {hasDiff && (
+                              <span className="badge-info py-0 px-1.5 shrink-0">diff</span>
+                            )}
                             {rec.truncated && (
-                              <span className="badge-neutral text-[10px] py-0 px-1.5 shrink-0">trunc</span>
+                              <span className="badge-neutral py-0 px-1.5 shrink-0">trunc</span>
                             )}
                           </div>
                         </td>
@@ -723,14 +822,14 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
                                     </span>
                                   )}
                                   {rec.spillover_id && (
-                                    <span className="chip mono text-[11px]">spillover={rec.spillover_id}</span>
+                                    <span className="chip mono">spillover={rec.spillover_id}</span>
                                   )}
                                 </div>
                                 <div className="flex flex-wrap items-center gap-1.5">
                                   {rec.workspace_id && (
                                     <button
                                       type="button"
-                                      className="btn-secondary min-h-6 h-6 px-2 py-0 text-[11px]"
+                                      className="btn-secondary min-h-7 h-7 px-2 py-0 text-xs"
                                       onClick={() => setWorkspaceFilter(rec.workspace_id!)}
                                     >
                                       <Filter className="w-3 h-3" aria-hidden="true" />
@@ -739,16 +838,31 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
                                   )}
                                   <button
                                     type="button"
-                                    className="btn-secondary min-h-6 h-6 px-2 py-0 text-[11px]"
+                                    className="btn-secondary min-h-7 h-7 px-2 py-0 text-xs"
                                     onClick={() => setToolFilter(rec.tool || "exec_command")}
                                   >
                                     <Filter className="w-3 h-3" aria-hidden="true" />
                                     This tool
                                   </button>
+                                  <CopyButton
+                                    value={formatAuditAsMarkdown(rec)}
+                                    label="record as Markdown"
+                                    text="Markdown"
+                                    onNotify={onNotify}
+                                  />
+                                  <CopyButton
+                                    value={JSON.stringify(rec, null, 2)}
+                                    label="record JSON"
+                                    text="JSON"
+                                    onNotify={onNotify}
+                                  />
                                 </div>
                               </div>
 
-                              <dl className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-1.5 p-3 rounded-lg border" style={{ borderColor: "var(--border)", backgroundColor: "var(--surface)" }}>
+                              <dl
+                                className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-1.5 py-2.5 border-y"
+                                style={{ borderColor: "var(--border)" }}
+                              >
                                 <div className="flex items-baseline gap-2 min-w-0">
                                   <dt className="shrink-0" style={{ color: "var(--muted)" }}>Time</dt>
                                   <dd className="mono truncate" title={rec.timestamp || undefined}>{formattedTime.full}</dd>
@@ -794,16 +908,41 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
                               )}
 
                               <div className="space-y-1">
-                                <div className="flex items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
                                   <span className="section-eyebrow">
-                                    Output
+                                    {hasDiff && !showRawDiff ? "Patch diff" : "Output"}
                                     {rec.total_bytes ? ` · ${formatBytes(rec.total_bytes)}` : ""}
                                   </span>
                                   <div className="flex items-center gap-1.5">
+                                    {hasDiff && (
+                                      <button
+                                        type="button"
+                                        aria-pressed={!showRawDiff}
+                                        className="btn-secondary min-h-7 h-7 px-2 py-0 text-xs"
+                                        onClick={() =>
+                                          setRawDiffKeys((prev) => ({
+                                            ...prev,
+                                            [rowKey]: !showRawDiff,
+                                          }))
+                                        }
+                                      >
+                                        {showRawDiff ? (
+                                          <>
+                                            <FileCode2 className="w-3 h-3" aria-hidden="true" />
+                                            Diff view
+                                          </>
+                                        ) : (
+                                          <>
+                                            <Code2 className="w-3 h-3" aria-hidden="true" />
+                                            Raw text
+                                          </>
+                                        )}
+                                      </button>
+                                    )}
                                     <button
                                       type="button"
                                       aria-pressed={wrapOutput}
-                                      className={`min-h-6 h-6 px-2 py-0 text-[11px] ${
+                                      className={`min-h-7 h-7 px-2 py-0 text-xs ${
                                         wrapOutput ? "btn-secondary" : "btn-ghost"
                                       }`}
                                       onClick={() => setWrapOutput((w) => !w)}
@@ -816,14 +955,19 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
                                     )}
                                   </div>
                                 </div>
-                                <pre
-                                  className={`p-3 rounded-lg border mono overflow-auto scroller max-h-72 ${
-                                    wrapOutput ? "whitespace-pre-wrap break-words" : "whitespace-pre"
-                                  }`}
-                                  style={{ backgroundColor: "var(--code-bg)", borderColor: "var(--border)" }}
-                                >
-                                  {rec.output || "[No stdout/stderr recorded]"}
-                                </pre>
+
+                                {hasDiff && !showRawDiff ? (
+                                  <DiffViewer text={rec.output} wrap={wrapOutput} />
+                                ) : (
+                                  <pre
+                                    className={`p-3 rounded-lg border mono overflow-auto scroller max-h-72 ${
+                                      wrapOutput ? "whitespace-pre-wrap break-words" : "whitespace-pre"
+                                    }`}
+                                    style={{ backgroundColor: "var(--code-bg)", borderColor: "var(--border)" }}
+                                  >
+                                    {rec.output || "[No stdout/stderr recorded]"}
+                                  </pre>
+                                )}
                               </div>
                             </div>
                           </td>
