@@ -197,7 +197,7 @@ export function OverviewView({
               })
             }
           >
-            {busyAction === "restart" ? "Restarting..." : "Restart Server Now"}
+            {busyAction === "restart" ? "Restarting..." : "Restart server now"}
           </button>
         </div>
       )}
@@ -281,8 +281,14 @@ export function OverviewView({
             <dl className="divide-y border-y text-xs" style={{ borderColor: "var(--border)" }}>
               <div className="py-2 flex items-center justify-between gap-3" style={{ borderColor: "var(--border)" }}>
                 <dt style={{ color: "var(--muted)" }}>Endpoint</dt>
-                <dd className="mono font-medium tabular-nums">
-                  {serve.host}:{serve.port}
+                <dd className="inline-flex items-center gap-1.5 mono font-medium tabular-nums">
+                  <span>{serve.host}:{serve.port}</span>
+                  <CopyButton
+                    value={`http://${serve.host}:${serve.port}/mcp`}
+                    label="local MCP endpoint"
+                    className="min-h-6 h-6 px-1.5"
+                    onNotify={onNotify}
+                  />
                 </dd>
               </div>
               <div className="py-2 flex items-center justify-between gap-3" style={{ borderColor: "var(--border)" }}>
@@ -292,13 +298,13 @@ export function OverviewView({
                 </dd>
               </div>
               <div className="py-2 flex items-center justify-between gap-3" style={{ borderColor: "var(--border)" }}>
-                <dt style={{ color: "var(--muted)" }}>Default Mode</dt>
+                <dt style={{ color: "var(--muted)" }}>Default mode</dt>
                 <dd>
                   <ModeBadge mode={config.mode} />
                 </dd>
               </div>
               <div className="py-2 flex items-center justify-between gap-3" style={{ borderColor: "var(--border)" }}>
-                <dt style={{ color: "var(--muted)" }}>Control Socket</dt>
+                <dt style={{ color: "var(--muted)" }}>Control socket</dt>
                 <dd className="inline-flex items-center gap-1.5 font-medium">
                   <StatusDot tone={serve.control_socket_connected ? "success" : "muted"} size="xs" />
                   {serve.control_socket_connected ? "Connected" : "Offline"}
@@ -355,7 +361,7 @@ export function OverviewView({
                     }
                   >
                     <Play className="w-3.5 h-3.5" aria-hidden="true" />
-                    {busyAction === "start" ? "Starting..." : "Start Server"}
+                    {busyAction === "start" ? "Starting..." : "Start server"}
                   </button>
                 </>
               ) : (
@@ -426,7 +432,7 @@ export function OverviewView({
                   size="sm"
                 />
                 <h2 className="text-base font-semibold tracking-tight">
-                  {tunnel.active ? "Funnel Active" : tunnel.available ? "Inactive" : "Unavailable"}
+                  {tunnel.active ? "Funnel active" : tunnel.available ? "Inactive" : "Unavailable"}
                 </h2>
               </div>
             </div>
@@ -444,7 +450,7 @@ export function OverviewView({
                 <div className="py-2 flex items-center justify-between gap-2" style={{ borderColor: "var(--border)" }}>
                   <div className="min-w-0">
                     <dt className="text-[11px]" style={{ color: "var(--muted)" }}>
-                      MCP Server URL
+                      MCP server URL
                     </dt>
                     <dd className="mono font-medium truncate mt-0.5" title={tunnel.mcp_url}>
                       {tunnel.mcp_url}
@@ -452,7 +458,7 @@ export function OverviewView({
                   </div>
                   <CopyButton
                     value={tunnel.mcp_url}
-                    label="MCP Server URL"
+                    label="MCP server URL"
                     onNotify={onNotify}
                   />
                 </div>
@@ -461,7 +467,7 @@ export function OverviewView({
                 <div className="py-2 flex items-center justify-between gap-2" style={{ borderColor: "var(--border)" }}>
                   <div className="min-w-0">
                     <dt className="text-[11px]" style={{ color: "var(--muted)" }}>
-                      OAuth Callback URL
+                      OAuth callback URL
                     </dt>
                     <dd className="mono font-medium truncate mt-0.5" title={tunnel.callback_url}>
                       {tunnel.callback_url}
@@ -469,7 +475,7 @@ export function OverviewView({
                   </div>
                   <CopyButton
                     value={tunnel.callback_url}
-                    label="OAuth Callback URL"
+                    label="OAuth callback URL"
                     onNotify={onNotify}
                   />
                 </div>
@@ -519,7 +525,7 @@ export function OverviewView({
                   })
                 }
               >
-                {busyAction === "tunnel-up" ? "Enabling..." : "Enable Funnel"}
+                {busyAction === "tunnel-up" ? "Enabling..." : "Enable funnel"}
               </button>
             ) : (
               <button
@@ -536,7 +542,7 @@ export function OverviewView({
                   })
                 }
               >
-                {busyAction === "tunnel-down" ? "Disabling..." : "Disable Funnel"}
+                {busyAction === "tunnel-down" ? "Disabling..." : "Disable funnel"}
               </button>
             )}
             <button
@@ -560,13 +566,13 @@ export function OverviewView({
             <div>
               <p className="section-eyebrow">Security posture</p>
               <h2 className="text-base font-semibold tracking-tight mt-1 tabular-nums">
-                {workspaces.length} Active Workspace{workspaces.length === 1 ? "" : "s"}
+                {workspaces.length} active workspace{workspaces.length === 1 ? "" : "s"}
               </h2>
             </div>
 
             <dl className="divide-y border-y text-xs" style={{ borderColor: "var(--border)" }}>
               <div className="py-2 flex items-center justify-between gap-3" style={{ borderColor: "var(--border)" }}>
-                <dt style={{ color: "var(--muted)" }}>Audit Calls</dt>
+                <dt style={{ color: "var(--muted)" }}>Audit calls</dt>
                 <dd>
                   <button
                     type="button"
@@ -579,7 +585,7 @@ export function OverviewView({
                 </dd>
               </div>
               <div className="py-2 flex items-center justify-between gap-3" style={{ borderColor: "var(--border)" }}>
-                <dt style={{ color: "var(--muted)" }}>Blocked Calls</dt>
+                <dt style={{ color: "var(--muted)" }}>Blocked calls</dt>
                 <dd>
                   <button
                     type="button"
@@ -599,7 +605,7 @@ export function OverviewView({
                 </dd>
               </div>
               <div className="py-2 flex items-center justify-between gap-3" style={{ borderColor: "var(--border)" }}>
-                <dt style={{ color: "var(--muted)" }}>Mode Rules / Allowlist</dt>
+                <dt style={{ color: "var(--muted)" }}>Mode rules / allowlist</dt>
                 <dd>
                   <button
                     type="button"
@@ -612,7 +618,7 @@ export function OverviewView({
                 </dd>
               </div>
               <div className="py-2 flex items-center justify-between gap-3" style={{ borderColor: "var(--border)" }}>
-                <dt style={{ color: "var(--muted)" }}>OAuth Status</dt>
+                <dt style={{ color: "var(--muted)" }}>OAuth status</dt>
                 <dd>
                   {secrets.oauth_configured ? (
                     <span className="inline-flex items-center gap-1.5 text-success font-medium">
@@ -636,7 +642,7 @@ export function OverviewView({
             {riskyAllowed.length > 0 && (
               <button
                 type="button"
-                onClick={() => onNavigate("policy")}
+                onClick={() => onNavigate("policy", { policySection: "allowlist" })}
                 className="w-full px-3 py-2 rounded-lg border bg-warning-surface flex items-start gap-2 text-left text-[11px] cursor-pointer hover:opacity-90 transition-opacity"
               >
                 <AlertTriangle className="w-3.5 h-3.5 text-warning shrink-0 mt-0.5" aria-hidden="true" />
@@ -653,7 +659,7 @@ export function OverviewView({
             onClick={() => onNavigate("workspaces")}
             className="btn-secondary w-full text-xs min-h-8 h-8"
           >
-            Manage Workspaces
+            Manage workspaces
           </button>
         </section>
       </div>
@@ -670,7 +676,7 @@ export function OverviewView({
               onClick={() => onNavigate("audit", { auditAllowed: "all", auditWorkspace: "all" })}
               className="btn-secondary text-xs min-h-8 h-8 px-3"
             >
-              Open Audit Log
+              Open audit log
             </button>
           </div>
 

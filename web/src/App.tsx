@@ -72,6 +72,10 @@ export function App() {
     query?: string;
     seq: number;
   } | null>(null);
+  const [policySectionPreset, setPolicySectionPreset] = useState<{
+    section: "allowlist" | "sandbox" | "tools" | "limits" | "emails";
+    seq: number;
+  } | null>(null);
   const [theme, setTheme] = useState<ThemePref>(() => {
     const saved = localStorage.getItem("mcp_term_theme");
     return saved === "light" || saved === "dark" ? saved : "system";
@@ -98,6 +102,16 @@ export function App() {
 
   useEffect(() => {
     policyDirtyRef.current = policyDirty;
+  }, [policyDirty]);
+
+  useEffect(() => {
+    if (!policyDirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
   }, [policyDirty]);
 
   useEffect(() => {
@@ -251,6 +265,12 @@ export function App() {
     }
     if (nextTab === "workspaces" && options?.openCreateWorkspace) {
       setCreateWorkspaceSeq((n) => n + 1);
+    }
+    if (nextTab === "policy" && options?.policySection) {
+      setPolicySectionPreset((prev) => ({
+        section: options.policySection!,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
     }
   }, []);
 
@@ -653,6 +673,7 @@ export function App() {
                 onNotify={notify}
                 onRefresh={refresh}
                 onDirtyChange={setPolicyDirty}
+                sectionPreset={policySectionPreset}
               />
             )}
             {tab === "audit" && (

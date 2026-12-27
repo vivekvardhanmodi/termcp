@@ -278,7 +278,21 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
       ) {
         return;
       }
-      if (e.metaKey || e.ctrlKey || e.altKey || visibleRecords.length === 0) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === "/") {
+        e.preventDefault();
+        e.stopPropagation();
+        window.requestAnimationFrame(() => {
+          document.getElementById("audit-search")?.focus();
+        });
+        return;
+      }
+      if (e.key === "Escape" && expandedKey !== null) {
+        e.preventDefault();
+        setExpandedKey(null);
+        return;
+      }
+      if (visibleRecords.length === 0) return;
       if (e.key === "j" || e.key === "ArrowDown") {
         e.preventDefault();
         setSelectedIdx((prev) => (prev === null ? 0 : Math.min(visibleRecords.length - 1, prev + 1)));
@@ -292,7 +306,7 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [visibleRecords, selectedIdx, rowKeyAt]);
+  }, [visibleRecords, selectedIdx, expandedKey, rowKeyAt]);
 
   const tools = Object.keys(snapshot.audit_summary.tool_counts);
   const workspaceIds = useMemo(() => {
@@ -386,7 +400,7 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-xl font-semibold tracking-tight">Audit Log</h1>
+        <h1 className="text-xl font-semibold tracking-tight">Audit log</h1>
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"

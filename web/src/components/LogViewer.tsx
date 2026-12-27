@@ -3,12 +3,14 @@ import {
   ArrowDownToLine,
   ChevronDown,
   ChevronRight,
+  Download,
   Maximize2,
   Minimize2,
   Search,
   WrapText,
   X,
 } from "lucide-react";
+import { triggerFileDownload } from "../utils/export";
 import { CopyButton, SegmentedControl } from "./ui";
 
 interface LogViewerProps {
@@ -176,6 +178,23 @@ export function LogViewer({
                 ) : (
                   <Maximize2 className="w-3.5 h-3.5" aria-hidden="true" />
                 )}
+              </button>
+              <button
+                type="button"
+                className="btn-secondary min-h-7 h-7 w-7 p-0"
+                aria-label="Download filtered logs"
+                title="Download filtered logs (.log)"
+                disabled={filtered.length === 0}
+                onClick={() => {
+                  triggerFileDownload(
+                    "mcp-term-serve.log",
+                    filtered.map((f) => f.text).join("\n"),
+                    "text/plain;charset=utf-8",
+                  );
+                  onNotify(`Downloaded ${filtered.length} log line(s).`);
+                }}
+              >
+                <Download className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
               <CopyButton
                 value={filtered.map((f) => f.text).join("\n")}

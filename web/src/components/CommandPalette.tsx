@@ -26,6 +26,7 @@ export interface NavOptions {
   auditWorkspace?: string;
   auditTool?: string;
   auditQuery?: string;
+  policySection?: "allowlist" | "sandbox" | "tools" | "limits" | "emails";
   openCreateWorkspace?: boolean;
 }
 
@@ -491,6 +492,8 @@ export function ShortcutsDialog({ open, onClose }: { open: boolean; onClose: () 
     { keys: ["G", "S"], label: "Go to setup & secrets" },
     { keys: ["⌘", "S"], label: "Save policy changes (when dirty)" },
     { keys: ["J", "K"], label: "Move between audit rows" },
+    { keys: ["/"], label: "Focus audit search input" },
+    { keys: ["Esc"], label: "Close dialog or collapse expanded audit row" },
     { keys: ["?"], label: "Show this keyboard shortcut guide" },
   ];
 

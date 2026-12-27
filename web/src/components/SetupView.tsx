@@ -65,7 +65,7 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
   const missingOAuthParts: string[] = [];
   if (!secrets.google_client_id_set) missingOAuthParts.push("Client ID");
   if (!secrets.google_client_secret_set) missingOAuthParts.push("Client Secret");
-  if (!secrets.allowed_email) missingOAuthParts.push("Allowed Email");
+  if (!secrets.allowed_email) missingOAuthParts.push("Allowed email");
   if (!secrets.base_url || secrets.base_url.includes("<machine>")) {
     missingOAuthParts.push("Base URL");
   }
@@ -171,7 +171,7 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
 
   return (
     <div className="space-y-5">
-      <h1 className="text-xl font-semibold tracking-tight">Setup &amp; Secrets</h1>
+      <h1 className="text-xl font-semibold tracking-tight">Setup &amp; secrets</h1>
 
       {serve.restart_required_for_secrets && (
         <div
@@ -191,7 +191,7 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
             disabled={anyBusy}
             onClick={handleRestartServer}
           >
-            {restartBusy ? "Restarting..." : "Restart Server"}
+            {restartBusy ? "Restarting..." : "Restart server"}
           </button>
         </div>
       )}
@@ -249,7 +249,7 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
                   </span>
                 )}
                 <div className="min-w-0">
-                  <div className="font-semibold">1. Runtime Files</div>
+                  <div className="font-semibold">1. Runtime files</div>
                   <div className="text-[11px]" style={{ color: "var(--muted)" }}>
                     {secrets.exists ? "secrets.env ready (0600)" : "Initialize config & secrets"}
                   </div>
@@ -275,7 +275,7 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
                   <AlertCircle className="w-4 h-4 text-warning shrink-0" aria-hidden="true" />
                 )}
                 <div className="min-w-0">
-                  <div className="font-semibold">2. Tailscale Node</div>
+                  <div className="font-semibold">2. Tailscale node</div>
                   <div className="mono text-[11px] truncate" style={{ color: "var(--muted)" }}>
                     {tunnel.dns_name ?? "Not connected"}
                   </div>
@@ -324,14 +324,14 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
                 <dl className="border rounded-lg divide-y text-xs" style={{ borderColor: "var(--border)" }}>
                   <div className="px-3.5 py-2.5 flex items-center justify-between gap-2" style={{ borderColor: "var(--border)" }}>
                     <div className="min-w-0">
-                      <dt className="text-[11px]" style={{ color: "var(--muted)" }}>Google Authorized Redirect URI</dt>
+                      <dt className="text-[11px]" style={{ color: "var(--muted)" }}>Google authorized redirect URI</dt>
                       <dd className="mono truncate font-medium mt-0.5" title={redirectUri}>{redirectUri}</dd>
                     </div>
                     <CopyButton value={redirectUri} label="Redirect URI" onNotify={onNotify} />
                   </div>
                   <div className="px-3.5 py-2.5 flex items-center justify-between gap-2" style={{ borderColor: "var(--border)" }}>
                     <div className="min-w-0">
-                      <dt className="text-[11px]" style={{ color: "var(--muted)" }}>MCP Server URL</dt>
+                      <dt className="text-[11px]" style={{ color: "var(--muted)" }}>MCP server URL</dt>
                       <dd className="mono truncate font-medium mt-0.5" title={mcpUrl}>{mcpUrl}</dd>
                     </div>
                     <CopyButton value={mcpUrl} label="MCP URL" onNotify={onNotify} />
@@ -427,7 +427,7 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <label htmlFor="sec-client-id" className="text-xs font-medium">
-                    Google Client ID
+                    Google client ID
                   </label>
                   <span className={secrets.google_client_id_set ? "badge-success" : "badge-neutral"}>
                     {secrets.google_client_id_set ? "Set" : "Missing"}
@@ -459,7 +459,7 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <label htmlFor="sec-client-secret" className="text-xs font-medium">
-                    Google Client Secret
+                    Google client secret
                   </label>
                   <span className={secrets.google_client_secret_set ? "badge-success" : "badge-neutral"}>
                     {secrets.google_client_secret_set ? "Set" : "Missing"}
@@ -502,7 +502,7 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
 
               <div className="space-y-1.5">
                 <label htmlFor="sec-allowed-email" className="text-xs font-medium block">
-                  Allowed Email
+                  Allowed email
                 </label>
                 <input
                   id="sec-allowed-email"
@@ -538,7 +538,7 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <label htmlFor="sec-base-url" className="text-xs font-medium">
-                    Public Base URL
+                    Public base URL
                   </label>
                   {tunnel.dns_name && (!trimmedBase || hasPlaceholderBase) && (
                     <button
@@ -607,7 +607,7 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
                 disabled={anyBusy || !hasChanges}
               >
                 <Save className="w-3.5 h-3.5" aria-hidden="true" />
-                {saving ? "Saving..." : hasChanges ? "Save Secrets" : "Saved"}
+                {saving ? "Saving..." : hasChanges ? "Save secrets" : "Saved"}
               </button>
             </div>
           </form>
@@ -621,7 +621,7 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
                   style={{ color: "var(--muted)" }}
                   aria-hidden="true"
                 />
-                <span>Advanced: Cryptographic Keys</span>
+                <span>Advanced: cryptographic keys</span>
               </span>
               <span className={keysConfigured ? "badge-success" : "badge-neutral"}>
                 {keysConfigured ? "Configured" : "Unconfigured"}
@@ -632,7 +632,7 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
               <dl className="border rounded-lg divide-y text-xs" style={{ borderColor: "var(--border)" }}>
                 <div className="px-3.5 py-2.5 flex items-center justify-between gap-3" style={{ borderColor: "var(--border)" }}>
                   <div>
-                    <dt className="font-medium">JWT Signing Key</dt>
+                    <dt className="font-medium">JWT signing key</dt>
                     <dd className="mono text-[11px]" style={{ color: "var(--muted)" }}>JWT_SIGNING_KEY</dd>
                   </div>
                   <span className={secrets.jwt_signing_key_set ? "badge-success" : "badge-neutral"}>
@@ -641,7 +641,7 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
                 </div>
                 <div className="px-3.5 py-2.5 flex items-center justify-between gap-3" style={{ borderColor: "var(--border)" }}>
                   <div>
-                    <dt className="font-medium">Storage Encryption Key</dt>
+                    <dt className="font-medium">Storage encryption key</dt>
                     <dd className="mono text-[11px]" style={{ color: "var(--muted)" }}>STORAGE_ENCRYPTION_KEY</dd>
                   </div>
                   <span className={secrets.storage_encryption_key_set ? "badge-success" : "badge-neutral"}>
@@ -662,7 +662,7 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
                   onClick={() => setRegenOpen(true)}
                 >
                   <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
-                  Regenerate Keys
+                  Regenerate keys
                 </button>
               </div>
             </div>
@@ -674,7 +674,7 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
         open={regenOpen}
         title="Regenerate Cryptographic Keys?"
         description="This replaces JWT_SIGNING_KEY and STORAGE_ENCRYPTION_KEY in secrets.env. Existing OAuth tokens stored on disk will become invalid and you will need to reconnect after restarting the server."
-        confirmLabel="Regenerate Keys"
+        confirmLabel="Regenerate keys"
         busy={saving}
         onCancel={() => {
           if (!saving) setRegenOpen(false);

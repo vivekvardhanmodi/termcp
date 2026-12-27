@@ -275,7 +275,7 @@ export function WorkspacesView({
               onClick={() => setCreateOpen(true)}
             >
               <FolderPlus className="w-3.5 h-3.5" aria-hidden="true" />
-              New Workspace
+              New workspace
             </button>
             <button
               type="button"
@@ -295,7 +295,7 @@ export function WorkspacesView({
               onClick={() => setResetAllOpen(true)}
               className="btn-secondary text-xs min-h-8 h-8 px-3 text-danger"
             >
-              Close All
+              Close all
             </button>
           </div>
         )}
@@ -377,7 +377,7 @@ export function WorkspacesView({
                 onClick={handleStartServer}
               >
                 <Play className="w-3.5 h-3.5" aria-hidden="true" />
-                {busyId === "start-serve" ? "Starting..." : "Start MCP Server"}
+                {busyId === "start-serve" ? "Starting..." : "Start MCP server"}
               </button>
             </div>
           </div>
@@ -386,7 +386,7 @@ export function WorkspacesView({
             <section className="card overflow-hidden">
               <div className="px-5 py-3.5 border-b" style={{ borderColor: "var(--border)" }}>
                 <h2 className="text-sm font-semibold tracking-tight">
-                  Recent Closed Workspaces ({recentClosedStats.length})
+                  Recent closed workspaces ({recentClosedStats.length})
                 </h2>
               </div>
               <div className="divide-y text-xs" style={{ borderColor: "var(--border)" }}>
@@ -446,7 +446,7 @@ export function WorkspacesView({
                 onClick={() => setCreateOpen(true)}
               >
                 <FolderPlus className="w-3.5 h-3.5" aria-hidden="true" />
-                New Workspace
+                New workspace
               </button>
             </div>
           </div>
@@ -455,7 +455,7 @@ export function WorkspacesView({
             <section className="card overflow-hidden">
               <div className="px-5 py-3.5 border-b" style={{ borderColor: "var(--border)" }}>
                 <h2 className="text-sm font-semibold tracking-tight">
-                  Recent Closed Workspaces ({recentClosedStats.length})
+                  Recent closed workspaces ({recentClosedStats.length})
                 </h2>
               </div>
               <div className="divide-y text-xs" style={{ borderColor: "var(--border)" }}>
@@ -497,7 +497,7 @@ export function WorkspacesView({
               setModeFilter("all");
             }}
           >
-            Clear Filters
+            Clear filters
           </button>
         </div>
       ) : (
@@ -923,9 +923,9 @@ export function WorkspacesView({
 
       <ConfirmDialog
         open={resetAllOpen}
-        title="Close All Active Workspaces?"
+        title="Close all active workspaces?"
         description="This terminates every active Task Workspace and PTY session across all connected AI clients."
-        confirmLabel="Close All"
+        confirmLabel="Close all"
         busy={busyId === "reset-all"}
         onCancel={() => {
           if (busyId !== "reset-all") setResetAllOpen(false);

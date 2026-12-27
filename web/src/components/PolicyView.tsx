@@ -39,6 +39,10 @@ interface PolicyViewProps {
   onNotify: (msg: string, isError?: boolean) => void;
   onRefresh: () => Promise<boolean>;
   onDirtyChange?: (dirty: boolean) => void;
+  sectionPreset?: {
+    section: SectionKey;
+    seq: number;
+  } | null;
 }
 
 const MODE_META: Record<
@@ -166,6 +170,7 @@ export function PolicyView({
   onNotify,
   onRefresh,
   onDirtyChange,
+  sectionPreset,
 }: PolicyViewProps) {
   const defaultModeHeadingId = useId();
   const stickySentinelRef = useRef<HTMLDivElement | null>(null);
@@ -245,6 +250,17 @@ export function PolicyView({
       window.removeEventListener("resize", updateActive);
     };
   }, []);
+
+  useEffect(() => {
+    if (!sectionPreset) return;
+    const targetId = `policy-${sectionPreset.section}`;
+    setOpenSections((prev) => ({ ...prev, [sectionPreset.section]: true }));
+    setActiveSection(targetId);
+    const id = window.setTimeout(() => {
+      document.getElementById(targetId)?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 60);
+    return () => window.clearTimeout(id);
+  }, [sectionPreset]);
 
   useEffect(() => {
     onDirtyChange?.(dirty);
@@ -629,27 +645,25 @@ export function PolicyView({
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             {dirty && (
-              <>
-                <button
-                  type="button"
-                  className="btn-secondary text-xs min-h-8 h-8 px-3"
-                  onClick={() => {
-                    setDraft(structuredClone(snapshot.config));
-                    setDirty(false);
-                  }}
-                >
-                  Discard
-                </button>
-                <button
-                  type="button"
-                  className="btn-secondary text-xs min-h-8 h-8 px-3"
-                  onClick={() => setDiffOpen(true)}
-                >
-                  <FileDiff className="w-3.5 h-3.5" aria-hidden="true" />
-                  Review ({pendingChanges.length})
-                </button>
-              </>
+              <button
+                type="button"
+                className="btn-secondary text-xs min-h-8 h-8 px-3"
+                onClick={() => {
+                  setDraft(structuredClone(snapshot.config));
+                  setDirty(false);
+                }}
+              >
+                Discard
+              </button>
             )}
+            <button
+              type="button"
+              className="btn-secondary text-xs min-h-8 h-8 px-3"
+              onClick={() => setDiffOpen(true)}
+            >
+              <FileDiff className="w-3.5 h-3.5" aria-hidden="true" />
+              {dirty ? `Review (${pendingChanges.length})` : "Preview TOML"}
+            </button>
             <button
               type="submit"
               disabled={saving || !dirty}
@@ -718,7 +732,7 @@ export function PolicyView({
         </nav>
       </div>
 
-      {/* Default Security Mode */}
+      {/* Default security mode */}
       <section
         id="policy-mode"
         className="card p-5 space-y-3 scroll-mt-48"
@@ -726,7 +740,7 @@ export function PolicyView({
       >
         <div>
           <h2 id={defaultModeHeadingId} className="text-base font-semibold tracking-tight">
-            Default Security Mode
+            Default security mode
           </h2>
           <p className="text-xs mt-0.5" style={{ color: "var(--muted)" }}>
             Applied to new Task Workspaces that do not match a directory Mode Rule below.
@@ -803,7 +817,7 @@ export function PolicyView({
       {/* Per-Folder Mode Rules */}
       <section id="policy-rules" className="card p-5 space-y-4 scroll-mt-48">
         <div>
-          <h2 className="text-base font-semibold tracking-tight">Mode Rules</h2>
+          <h2 className="text-base font-semibold tracking-tight">Mode rules</h2>
           <p className="text-xs mt-0.5" style={{ color: "var(--muted)" }}>
             Pin directories to a Security Mode and optional policy overrides (longest matching path wins).
             Folders pinned to <code className="mono">sandbox</code> mount as <code className="mono">/workspace</code>.
@@ -1018,7 +1032,7 @@ export function PolicyView({
               style={{ color: "var(--muted)" }}
               aria-hidden="true"
             />
-            <span>Allowlist Policy</span>
+            <span>Allowlist policy</span>
           </span>
           <span className="text-xs tabular-nums flex items-center gap-2" style={{ color: "var(--muted)" }}>
             <span>
@@ -1056,7 +1070,7 @@ export function PolicyView({
           <div className="space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-medium" style={{ color: "var(--muted)" }}>
-                Allowed Commands ({filteredCommands.length}
+                Allowed commands ({filteredCommands.length}
                 {cmdSearch || cmdOnlyRisky ? ` of ${draft.allowlist.commands.length}` : ""})
               </span>
               <div className="flex flex-wrap items-center gap-2">
@@ -1192,7 +1206,7 @@ export function PolicyView({
           {/* Allowed Roots */}
           <div className="space-y-2 pt-2 border-t" style={{ borderColor: "var(--border)" }}>
             <span className="text-xs font-medium" style={{ color: "var(--muted)" }}>
-              Allowed Roots (empty = all host directories except protected config/data dirs)
+              Allowed roots (empty = all host directories except protected config/data dirs)
             </span>
             {draft.allowlist.allowed_roots.length > 0 && (
               <div className="border rounded-lg divide-y" style={{ borderColor: "var(--border)" }}>
@@ -1395,7 +1409,7 @@ export function PolicyView({
               style={{ color: "var(--muted)" }}
               aria-hidden="true"
             />
-            <span>Sandbox &amp; Unrestricted</span>
+            <span>Sandbox &amp; unrestricted</span>
           </span>
           <span className="text-xs mono" style={{ color: "var(--muted)" }}>
             net {draft.sandbox.share_net ? "on" : "off"} · sudo{" "}
@@ -1480,7 +1494,7 @@ export function PolicyView({
               style={{ color: "var(--muted)" }}
               aria-hidden="true"
             />
-            <span>MCP Tool Read-Only Hints</span>
+            <span>MCP tool read-only hints</span>
           </span>
           <span className="text-xs tabular-nums" style={{ color: "var(--muted)" }}>
             {readOnlyCount} / {toolMetadata.length} read-only
@@ -1574,7 +1588,7 @@ export function PolicyView({
               style={{ color: "var(--muted)" }}
               aria-hidden="true"
             />
-            <span>Shell &amp; Workspace Limits</span>
+            <span>Shell &amp; workspace limits</span>
           </span>
           <span className="text-xs tabular-nums" style={{ color: "var(--muted)" }}>
             {draft.shell.default_timeout_seconds}s / {draft.shell.max_timeout_seconds}s ·{" "}
@@ -1586,7 +1600,7 @@ export function PolicyView({
           <div className="space-y-1.5 lg:col-span-2">
             <div className="flex items-baseline justify-between gap-2">
               <label htmlFor="shell-default-to" className="font-medium">
-                Default Timeout (s)
+                Default timeout (s)
               </label>
               <span className="mono tabular-nums text-[11px]" style={{ color: "var(--muted)" }}>
                 {formatDuration(draft.shell.default_timeout_seconds)}
@@ -1630,7 +1644,7 @@ export function PolicyView({
           <div className="space-y-1.5 lg:col-span-2">
             <div className="flex items-baseline justify-between gap-2">
               <label htmlFor="shell-max-to" className="font-medium">
-                Max Timeout (s)
+                Max timeout (s)
               </label>
               <span className="mono tabular-nums text-[11px]" style={{ color: "var(--muted)" }}>
                 {formatDuration(draft.shell.max_timeout_seconds)}
@@ -1674,7 +1688,7 @@ export function PolicyView({
           <div className="space-y-1.5 lg:col-span-2">
             <div className="flex items-baseline justify-between gap-2">
               <label htmlFor="shell-max-bytes" className="font-medium">
-                Max Output Bytes
+                Max output bytes
               </label>
               <span className="mono tabular-nums text-[11px]" style={{ color: "var(--muted)" }}>
                 {formatBytes(draft.shell.max_output_bytes)}
@@ -1717,7 +1731,7 @@ export function PolicyView({
 
           <div className="space-y-1.5 lg:col-span-3">
             <label htmlFor="ws-max" className="font-medium block">
-              Max Workspaces
+              Max workspaces
             </label>
             <LimitNumberInput
               id="ws-max"
@@ -1757,7 +1771,7 @@ export function PolicyView({
           <div className="space-y-1.5 lg:col-span-3">
             <div className="flex items-baseline justify-between gap-2">
               <label htmlFor="ws-ttl" className="font-medium">
-                Workspace Idle TTL (s)
+                Workspace idle TTL (s)
               </label>
               <span className="mono tabular-nums text-[11px]" style={{ color: "var(--muted)" }}>
                 {draft.workspace.idle_ttl_seconds === 0
@@ -1827,7 +1841,7 @@ export function PolicyView({
               style={{ color: "var(--muted)" }}
               aria-hidden="true"
             />
-            <span>Additional Allowed Emails</span>
+            <span>Additional allowed emails</span>
           </span>
           <span className="text-xs tabular-nums" style={{ color: "var(--muted)" }}>
             {draft.allowed_emails.length}{" "}

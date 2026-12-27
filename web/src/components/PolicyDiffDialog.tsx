@@ -68,18 +68,18 @@ export function PolicyDiffDialog({
   const titleId = useId();
   const [view, setView] = useState<"summary" | "toml">("summary");
 
+  const changes = useMemo(() => computeConfigDiff(before, after), [before, after]);
+
   useEffect(() => {
     const el = dialogRef.current;
     if (!el) return;
     if (open && !el.open) {
-      setView("summary");
+      setView(changes.length === 0 ? "toml" : "summary");
       el.showModal();
     } else if (!open && el.open) {
       el.close();
     }
-  }, [open]);
-
-  const changes = useMemo(() => computeConfigDiff(before, after), [before, after]);
+  }, [open, changes.length]);
   const counts = useMemo(() => {
     let added = 0;
     let changed = 0;
@@ -114,7 +114,9 @@ export function PolicyDiffDialog({
         >
           <div className="min-w-0">
             <h1 id={titleId} className="text-base font-semibold tracking-tight">
-              Review policy changes ({changes.length})
+              {changes.length === 0
+                ? "Current config.toml"
+                : `Review policy changes (${changes.length})`}
             </h1>
             <p className="text-xs mono truncate mt-0.5" style={{ color: "var(--muted)" }} title={configPath}>
               {configPath}
@@ -225,13 +227,21 @@ export function PolicyDiffDialog({
           className="px-5 py-3.5 border-t flex items-center justify-end gap-2 shrink-0"
           style={{ borderColor: "var(--border)", backgroundColor: "var(--surface-2)" }}
         >
-          <button type="button" className="btn-secondary text-xs" disabled={saving} onClick={onClose}>
-            Keep editing
-          </button>
-          <button type="button" className="btn-primary text-xs" disabled={saving} onClick={onConfirmSave}>
-            <Save className="w-3.5 h-3.5" aria-hidden="true" />
-            {saving ? "Saving..." : "Confirm & save"}
-          </button>
+          {changes.length === 0 ? (
+            <button type="button" className="btn-secondary text-xs" onClick={onClose}>
+              Close
+            </button>
+          ) : (
+            <>
+              <button type="button" className="btn-secondary text-xs" disabled={saving} onClick={onClose}>
+                Keep editing
+              </button>
+              <button type="button" className="btn-primary text-xs" disabled={saving} onClick={onConfirmSave}>
+                <Save className="w-3.5 h-3.5" aria-hidden="true" />
+                {saving ? "Saving..." : "Confirm & save"}
+              </button>
+            </>
+          )}
         </div>
       </div>
     </dialog>
