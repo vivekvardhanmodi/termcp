@@ -127,10 +127,10 @@ export function CreateWorkspaceDialog({
         >
           <div>
             <h1 id={titleId} className="text-base font-semibold tracking-tight">
-              Create Task Workspace
+              Create task workspace
             </h1>
             <p className="text-xs mt-0.5" style={{ color: "var(--muted)" }}>
-              Anchor an isolated workspace at a host directory with optional mode and policy overrides.
+              Anchor a workspace at a host directory with optional mode and policy overrides.
             </p>
           </div>
           <button
@@ -148,7 +148,7 @@ export function CreateWorkspaceDialog({
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div className="sm:col-span-2 space-y-1">
               <label htmlFor="create-ws-path" className="block text-xs font-medium">
-                Directory Path
+                Directory path
               </label>
               <input
                 ref={pathInputRef}
@@ -166,7 +166,7 @@ export function CreateWorkspaceDialog({
             </div>
             <div className="space-y-1">
               <label htmlFor="create-ws-key" className="block text-xs font-medium">
-                Optional Key
+                Optional key
               </label>
               <input
                 id="create-ws-key"
@@ -184,7 +184,7 @@ export function CreateWorkspaceDialog({
           </div>
 
           <div className="space-y-2">
-            <span className="block text-xs font-medium">Security Mode</span>
+            <span className="block text-xs font-medium">Security mode</span>
             <div className="flex flex-wrap items-center gap-3">
               <SegmentedControl<SecurityMode | "auto">
                 ariaLabel="Workspace security mode"
@@ -221,11 +221,11 @@ export function CreateWorkspaceDialog({
               checked={createSaveRule || sandboxRequiresRule}
               disabled={submitting || sandboxRequiresRule}
               onChange={setCreateSaveRule}
-              label="Save as persistent Mode Rule"
+              label="Save as persistent mode rule"
               description={
                 sandboxRequiresRule
                   ? "Required when pinning a directory to sandbox outside the default mode."
-                  : "Future Task Workspaces opened under this path will inherit this mode and policy."
+                  : "Future workspaces opened under this path inherit this mode and policy."
               }
             />
 
@@ -235,7 +235,7 @@ export function CreateWorkspaceDialog({
               onClick={() => setShowSettings((prev) => !prev)}
             >
               <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
-              {showSettings ? "Hide Overrides" : "Policy Overrides"}
+              {showSettings ? "Hide overrides" : "Policy overrides"}
               {overrideCount > 0 && (
                 <span className="badge-info tabular-nums">{overrideCount}</span>
               )}

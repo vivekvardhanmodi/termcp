@@ -656,10 +656,10 @@ export function WorkspacesView({
                     >
                       <div>
                         <h3 className="text-sm font-semibold">
-                          Workspace Permissions &amp; Overrides
+                          Workspace permissions &amp; overrides
                         </h3>
                         <p className="text-xs mt-0.5" style={{ color: "var(--muted)" }}>
-                          Changes apply live to <code className="mono">{ws.workspace_id}</code>, or persist as a Mode Rule for{" "}
+                          Changes apply live to <code className="mono">{ws.workspace_id}</code>, or persist as a mode rule for{" "}
                           <code className="mono">{ws.host_root_path || ws.root_path}</code>.
                         </p>
                       </div>
@@ -684,7 +684,7 @@ export function WorkspacesView({
                           disabled={busyId !== null}
                           onClick={() => handleResetWorkspacePolicy(ws)}
                         >
-                          Reset Live Overrides
+                          Reset live overrides
                         </button>
                         <div className="flex flex-wrap items-center gap-2">
                           <button
@@ -693,7 +693,7 @@ export function WorkspacesView({
                             disabled={busyId !== null}
                             onClick={() => handleApplyWorkspacePolicy(ws, true)}
                           >
-                            Save as Path Rule
+                            Save as path rule
                           </button>
                           <button
                             type="button"
@@ -701,7 +701,7 @@ export function WorkspacesView({
                             disabled={busyId !== null}
                             onClick={() => handleApplyWorkspacePolicy(ws, false)}
                           >
-                            Apply to Workspace
+                            Apply to workspace
                           </button>
                         </div>
                       </div>
@@ -718,7 +718,7 @@ export function WorkspacesView({
                       style={{ borderColor: "var(--border)" }}
                       title={wsAge !== null ? `Workspace age: ${formatDuration(wsAge, "long")}` : undefined}
                     >
-                      <div className="text-[11px]" style={{ color: "var(--muted)" }}>Age / Idle</div>
+                      <div className="text-[11px]" style={{ color: "var(--muted)" }}>Age / idle</div>
                       <div className="font-semibold tabular-nums mt-0.5 mono">
                         {formatDuration(wsAge)} / {formatDuration(wsIdle)}
                       </div>
@@ -727,7 +727,7 @@ export function WorkspacesView({
                     <div className="px-3.5 py-2.5 space-y-1.5" style={{ borderColor: "var(--border)" }}>
                       <div className="flex items-center justify-between gap-2 text-[11px]" style={{ color: "var(--muted)" }}>
                         <span className="sm:hidden">TTL</span>
-                        <span className="hidden sm:inline">TTL Remaining</span>
+                        <span className="hidden sm:inline">TTL remaining</span>
                         <span className={`font-semibold mono tabular-nums shrink-0 ${ttlLow ? "text-warning" : ""}`} style={!ttlLow ? { color: "var(--text)" } : undefined}>
                           {idleTtlTotal === 0 ? "∞" : formatDuration(wsTtl)}
                         </span>
@@ -744,7 +744,7 @@ export function WorkspacesView({
                     </div>
 
                     <div className="px-3.5 py-2.5" style={{ borderColor: "var(--border)" }}>
-                      <div className="text-[11px]" style={{ color: "var(--muted)" }}>In-Flight</div>
+                      <div className="text-[11px]" style={{ color: "var(--muted)" }}>In-flight</div>
                       <div
                         className={`font-semibold mono tabular-nums mt-0.5 ${ws.in_flight > 0 ? "text-warning" : ""}`}
                       >
@@ -753,7 +753,7 @@ export function WorkspacesView({
                     </div>
 
                     <div className="px-3.5 py-2.5" style={{ borderColor: "var(--border)" }}>
-                      <div className="text-[11px]" style={{ color: "var(--muted)" }}>Commands / Blocked</div>
+                      <div className="text-[11px]" style={{ color: "var(--muted)" }}>Commands / blocked</div>
                       <div className="font-semibold mono tabular-nums mt-0.5 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
                         <span>{totalCmds}</span>
                         <span className="font-normal text-[11px]" style={{ color: "var(--muted)" }}>
@@ -785,7 +785,7 @@ export function WorkspacesView({
                 >
                   <div className="px-5 py-2 flex items-center justify-between">
                     <h2 className="section-eyebrow">
-                      PTY Sessions ({ws.sessions.length})
+                      PTY sessions ({ws.sessions.length})
                     </h2>
                   </div>
                   {ws.sessions.length === 0 ? (
@@ -866,7 +866,8 @@ export function WorkspacesView({
                               </button>
                               <button
                                 type="button"
-                                className="btn-danger px-2.5 py-0 min-h-7 h-7 text-xs"
+                                className="btn-secondary px-2.5 py-0 min-h-7 h-7 text-xs"
+                                style={{ color: "var(--danger)", borderColor: "var(--danger-border)" }}
                                 title="Send SIGKILL"
                                 disabled={busyId !== null}
                                 onClick={() => {

@@ -54,6 +54,8 @@ interface AuditViewProps {
   filterPreset?: {
     allowed?: "all" | "true" | "false";
     workspaceId?: string;
+    tool?: string;
+    query?: string;
     seq: number;
   } | null;
 }
@@ -64,13 +66,13 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
   const [allowedFilter, setAllowedFilter] = useState<"all" | "true" | "false">(
     () => filterPreset?.allowed ?? "all",
   );
-  const [toolFilter, setToolFilter] = useState("all");
+  const [toolFilter, setToolFilter] = useState(() => filterPreset?.tool ?? "all");
   const [workspaceFilter, setWorkspaceFilter] = useState(
     () => filterPreset?.workspaceId ?? "all",
   );
   const [anomalyFilter, setAnomalyFilter] = useState<AnomalyFilter>("all");
-  const [query, setQuery] = useState("");
-  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [query, setQuery] = useState(() => filterPreset?.query ?? "");
+  const [debouncedQuery, setDebouncedQuery] = useState(() => (filterPreset?.query ?? "").trim());
   const [tail, setTail] = useState(100);
   const [paused, setPaused] = useState(false);
   const [wrapOutput, setWrapOutput] = useState(true);
@@ -140,10 +142,11 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
     setAllowedFilter(filterPreset.allowed ?? "all");
     setWorkspaceFilter(filterPreset.workspaceId ?? "all");
     setModeFilter("all");
-    setToolFilter("all");
+    setToolFilter(filterPreset.tool ?? "all");
     setAnomalyFilter("all");
-    setQuery("");
-    setDebouncedQuery("");
+    const nextQ = filterPreset.query ?? "";
+    setQuery(nextQ);
+    setDebouncedQuery(nextQ.trim());
     setExpandedKey(null);
     setSelectedIdx(null);
   }, [filterPreset]);

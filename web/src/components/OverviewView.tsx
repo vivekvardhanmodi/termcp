@@ -685,6 +685,22 @@ export function OverviewView({
             commandCounts={audit_summary.command_counts}
             fromFallback={telemetry?.fromFallback}
             totalRecords={audit_summary.total_records}
+            onSelectTool={(tool) =>
+              onNavigate("audit", {
+                auditAllowed: "all",
+                auditWorkspace: "all",
+                auditTool: tool,
+                auditQuery: "",
+              })
+            }
+            onSelectCommand={(cmd) =>
+              onNavigate("audit", {
+                auditAllowed: "all",
+                auditWorkspace: "all",
+                auditTool: "all",
+                auditQuery: cmd,
+              })
+            }
           />
         </div>
 

@@ -68,6 +68,8 @@ export function App() {
   const [auditFilterPreset, setAuditFilterPreset] = useState<{
     allowed?: "all" | "true" | "false";
     workspaceId?: string;
+    tool?: string;
+    query?: string;
     seq: number;
   } | null>(null);
   const [theme, setTheme] = useState<ThemePref>(() => {
@@ -234,11 +236,16 @@ export function App() {
   const applyNavOptions = useCallback((nextTab: NavTabId, options?: NavOptions) => {
     if (
       nextTab === "audit" &&
-      (options?.auditAllowed !== undefined || options?.auditWorkspace !== undefined)
+      (options?.auditAllowed !== undefined ||
+        options?.auditWorkspace !== undefined ||
+        options?.auditTool !== undefined ||
+        options?.auditQuery !== undefined)
     ) {
       setAuditFilterPreset((prev) => ({
         allowed: options?.auditAllowed,
         workspaceId: options?.auditWorkspace,
+        tool: options?.auditTool,
+        query: options?.auditQuery,
         seq: (prev?.seq ?? 0) + 1,
       }));
     }

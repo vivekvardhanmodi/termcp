@@ -24,6 +24,8 @@ export type NavTabId = "overview" | "workspaces" | "audit" | "policy" | "setup";
 export interface NavOptions {
   auditAllowed?: "all" | "true" | "false";
   auditWorkspace?: string;
+  auditTool?: string;
+  auditQuery?: string;
   openCreateWorkspace?: boolean;
 }
 

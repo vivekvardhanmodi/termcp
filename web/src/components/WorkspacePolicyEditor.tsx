@@ -449,7 +449,7 @@ export function WorkspacePolicyEditor({
             className="w-3.5 h-3.5 shrink-0 transition-transform group-open:rotate-90"
             aria-hidden="true"
           />
-          <span>Shell Timeout &amp; Output Overrides</span>
+          <span>Shell timeout &amp; output overrides</span>
           {shellOverrideCount > 0 && (
             <span className="badge-info tabular-nums">{shellOverrideCount} set</span>
           )}

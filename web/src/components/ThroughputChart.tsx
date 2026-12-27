@@ -11,6 +11,8 @@ interface ThroughputChartProps {
   commandCounts?: Record<string, number>;
   fromFallback?: boolean;
   totalRecords: number;
+  onSelectTool?: (tool: string) => void;
+  onSelectCommand?: (cmd: string) => void;
 }
 
 const TOOL_TONES = [
@@ -41,6 +43,8 @@ export function ThroughputChart({
   commandCounts = {},
   fromFallback,
   totalRecords,
+  onSelectTool,
+  onSelectCommand,
 }: ThroughputChartProps) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
@@ -256,22 +260,44 @@ export function ThroughputChart({
                   />
                 ))}
               </div>
-              <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs">
-                {sortedTools.entries.map(([tool, count], i) => (
-                  <div key={tool} className="flex items-center justify-between gap-2 tabular-nums min-w-0">
-                    <span className="inline-flex items-center gap-1.5 min-w-0">
-                      <span
-                        className="w-2 h-2 rounded-[2px] shrink-0"
-                        style={{ backgroundColor: TOOL_TONES[i % TOOL_TONES.length] }}
-                        aria-hidden="true"
-                      />
-                      <span className="mono truncate">{tool}</span>
-                    </span>
-                    <span className="mono shrink-0" style={{ color: "var(--muted)" }}>
-                      {count} ({Math.round((count / sortedTools.total) * 100)}%)
-                    </span>
-                  </div>
-                ))}
+              <div className="grid grid-cols-2 gap-x-2 gap-y-1 text-xs">
+                {sortedTools.entries.map(([tool, count], i) =>
+                  onSelectTool ? (
+                    <button
+                      key={tool}
+                      type="button"
+                      onClick={() => onSelectTool(tool)}
+                      title={`Filter Audit log to ${tool}`}
+                      className="flex items-center justify-between gap-2 tabular-nums min-w-0 px-1.5 py-0.5 -mx-1.5 rounded-md hover:bg-[var(--surface-2)] cursor-pointer transition-colors text-left"
+                    >
+                      <span className="inline-flex items-center gap-1.5 min-w-0">
+                        <span
+                          className="w-2 h-2 rounded-[2px] shrink-0"
+                          style={{ backgroundColor: TOOL_TONES[i % TOOL_TONES.length] }}
+                          aria-hidden="true"
+                        />
+                        <span className="mono truncate">{tool}</span>
+                      </span>
+                      <span className="mono shrink-0" style={{ color: "var(--muted)" }}>
+                        {count} ({Math.round((count / sortedTools.total) * 100)}%)
+                      </span>
+                    </button>
+                  ) : (
+                    <div key={tool} className="flex items-center justify-between gap-2 tabular-nums min-w-0 px-1.5 py-0.5 -mx-1.5">
+                      <span className="inline-flex items-center gap-1.5 min-w-0">
+                        <span
+                          className="w-2 h-2 rounded-[2px] shrink-0"
+                          style={{ backgroundColor: TOOL_TONES[i % TOOL_TONES.length] }}
+                          aria-hidden="true"
+                        />
+                        <span className="mono truncate">{tool}</span>
+                      </span>
+                      <span className="mono shrink-0" style={{ color: "var(--muted)" }}>
+                        {count} ({Math.round((count / sortedTools.total) * 100)}%)
+                      </span>
+                    </div>
+                  ),
+                )}
               </div>
             </div>
           )}
@@ -286,11 +312,34 @@ export function ThroughputChart({
                   exec_command
                 </span>
               </div>
-              <div className="space-y-2">
+              <div className="space-y-1">
                 {topCommands.entries.map(([cmd, count]) => {
                   const pct = topCommands.max > 0 ? Math.max(4, Math.round((count / topCommands.max) * 100)) : 0;
-                  return (
-                    <div key={cmd} className="grid grid-cols-[5.5rem_1fr_2.5rem] items-center gap-2.5 text-xs">
+                  return onSelectCommand ? (
+                    <button
+                      key={cmd}
+                      type="button"
+                      onClick={() => onSelectCommand(cmd)}
+                      title={`Search Audit log for ${cmd}`}
+                      className="w-full grid grid-cols-[5.5rem_1fr_2.5rem] items-center gap-2.5 text-xs px-1.5 py-1 -mx-1.5 rounded-md hover:bg-[var(--surface-2)] cursor-pointer transition-colors text-left"
+                    >
+                      <span className="mono font-medium truncate">{cmd}</span>
+                      <div
+                        className="h-1.5 w-full rounded-full overflow-hidden"
+                        style={{ backgroundColor: "var(--surface-2)" }}
+                        aria-hidden="true"
+                      >
+                        <div
+                          className="h-full rounded-full"
+                          style={{ width: `${pct}%`, backgroundColor: "var(--accent)" }}
+                        />
+                      </div>
+                      <span className="mono text-right tabular-nums" style={{ color: "var(--muted)" }}>
+                        {count}
+                      </span>
+                    </button>
+                  ) : (
+                    <div key={cmd} className="grid grid-cols-[5.5rem_1fr_2.5rem] items-center gap-2.5 text-xs px-1.5 py-1 -mx-1.5">
                       <span className="mono font-medium truncate">{cmd}</span>
                       <div
                         className="h-1.5 w-full rounded-full overflow-hidden"

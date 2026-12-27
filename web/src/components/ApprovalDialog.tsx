@@ -173,7 +173,7 @@ export function ApprovalDialog({
                 />
                 <div>
                   <h1 id={titleId} className="text-base font-semibold tracking-tight leading-tight">
-                    Allowlist Approval Required
+                    Allowlist approval required
                   </h1>
                   <p className="text-xs mt-0.5" style={{ color: "var(--muted)" }}>
                     {current.reason}
@@ -262,7 +262,6 @@ export function ApprovalDialog({
                 ref={denyBtnRef}
                 type="button"
                 className="btn-danger text-xs"
-                autoFocus
                 disabled={busyDecision !== null}
                 onClick={() => decide("deny")}
               >
@@ -280,7 +279,7 @@ export function ApprovalDialog({
                   disabled={busyDecision !== null}
                   onClick={() => decide("allow_once")}
                 >
-                  {busyDecision === "allow_once" ? "Allowing..." : "Allow Once"}
+                  {busyDecision === "allow_once" ? "Allowing..." : "Allow once"}
                 </button>
                 {current.can_always_allow && (
                   <>
@@ -306,7 +305,7 @@ export function ApprovalDialog({
                     >
                       {busyDecision === "always_allow"
                         ? "Saving..."
-                        : `Always Allow (${current.missing_commands.join(", ")})`}
+                        : `Always allow (${current.missing_commands.join(", ")})`}
                     </button>
                   </>
                 )}
