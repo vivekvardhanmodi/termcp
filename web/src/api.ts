@@ -12,10 +12,14 @@ import type {
 } from "./types";
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (init?.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
   const res = await fetch(url, {
     ...init,
     headers: {
-      "Content-Type": "application/json",
+      ...headers,
       ...(init?.headers ?? {}),
     },
   });
@@ -98,6 +102,12 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ host, port }),
     });
+  },
+
+  getServeLogs(tail = 500) {
+    return requestJson<{ log_path: string; lines: string[] }>(
+      `/api/serve/logs?tail=${encodeURIComponent(String(tail))}`,
+    );
   },
 
   tunnelUp(port = 8000) {

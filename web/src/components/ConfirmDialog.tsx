@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef } from "react";
+import { AlertCircle, AlertTriangle } from "lucide-react";
 
 interface ConfirmDialogProps {
   open: boolean;
@@ -48,18 +49,30 @@ export function ConfirmDialog({
         if (dialogRef.current) dialogRef.current.returnValue = "";
         if (open && !busy) onCancel();
       }}
+      onClick={(e) => {
+        if (e.target === dialogRef.current && !busy) onCancel();
+      }}
     >
       <div className="p-5 space-y-4">
-        <h1 id={titleId} className="text-base font-semibold tracking-tight">
-          {title}
-        </h1>
-        <p className="text-sm" style={{ color: "var(--muted)" }}>
-          {description}
-        </p>
+        <div className="flex items-start gap-3">
+          {danger ? (
+            <AlertTriangle className="w-5 h-5 text-danger shrink-0 mt-0.5" aria-hidden="true" />
+          ) : (
+            <AlertCircle className="w-5 h-5 text-warning shrink-0 mt-0.5" aria-hidden="true" />
+          )}
+          <div className="space-y-1.5">
+            <h1 id={titleId} className="text-base font-semibold tracking-tight leading-snug">
+              {title}
+            </h1>
+            <p className="text-xs leading-relaxed" style={{ color: "var(--muted)" }}>
+              {description}
+            </p>
+          </div>
+        </div>
         <div className="flex justify-end gap-2 pt-2">
           <button
             type="button"
-            className="btn-secondary"
+            className="btn-secondary text-xs"
             autoFocus
             disabled={busy}
             onClick={onCancel}
@@ -70,7 +83,7 @@ export function ConfirmDialog({
             type="button"
             disabled={busy}
             onClick={onConfirm}
-            className={danger ? "btn-danger" : "btn-primary"}
+            className={`${danger ? "btn-danger" : "btn-primary"} text-xs`}
           >
             {busy ? "Working..." : confirmLabel}
           </button>

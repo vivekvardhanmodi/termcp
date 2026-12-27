@@ -5,9 +5,12 @@ import {
   OctagonX,
   Play,
   RefreshCw,
+  ScrollText,
+  Search,
   SlidersHorizontal,
   TerminalSquare,
   Trash2,
+  X,
 } from "lucide-react";
 import { api } from "../api";
 import type {
@@ -18,29 +21,28 @@ import type {
   WorkspacePolicyOverride,
 } from "../types";
 import { formatDuration } from "../utils/duration";
-import { resolveDraftModeRule } from "../utils/policy";
 import type { CommandTelemetry } from "../utils/telemetry";
+import type { NavOptions, NavTabId } from "./CommandPalette";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { CreateWorkspaceDialog } from "./CreateWorkspaceDialog";
 import {
   WorkspacePolicyEditor,
   applyPolicyOverrideToConfig,
   compactPolicyOverride,
+  countPolicyOverrides,
   hasPolicyOverride,
   mergePolicyOverrides,
 } from "./WorkspacePolicyEditor";
+import { CopyButton, ModeBadge, SegmentedControl, StatusDot } from "./ui";
 
 interface WorkspacesViewProps {
   snapshot: OverviewSnapshot;
   telemetry: CommandTelemetry | null;
   onNotify: (msg: string, isError?: boolean) => void;
   onRefresh: () => Promise<boolean>;
+  onNavigate?: (tab: NavTabId, options?: NavOptions) => void;
+  openCreateSeq?: number;
 }
-
-const MODE_BADGE: Record<string, string> = {
-  allowlist: "badge-info",
-  sandbox: "badge-success",
-  unrestricted: "badge-danger",
-};
 
 type PendingConfirm =
   | { kind: "close-ws"; ws: WorkspaceInfo }
@@ -52,6 +54,8 @@ export function WorkspacesView({
   telemetry,
   onNotify,
   onRefresh,
+  onNavigate,
+  openCreateSeq = 0,
 }: WorkspacesViewProps) {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [resetAllOpen, setResetAllOpen] = useState(false);
@@ -60,12 +64,8 @@ export function WorkspacesView({
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const [createOpen, setCreateOpen] = useState(false);
-  const [createPath, setCreatePath] = useState("");
-  const [createKey, setCreateKey] = useState("");
-  const [createMode, setCreateMode] = useState<SecurityMode | "auto">("auto");
-  const [createSaveRule, setCreateSaveRule] = useState(false);
-  const [createShowSettings, setCreateShowSettings] = useState(false);
-  const [createOverride, setCreateOverride] = useState<WorkspacePolicyOverride>({});
+  const [search, setSearch] = useState("");
+  const [modeFilter, setModeFilter] = useState<"all" | SecurityMode>("all");
 
   const [editingWsId, setEditingWsId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState<WorkspacePolicyOverride>({});
@@ -76,6 +76,12 @@ export function WorkspacesView({
     Number(window.location.port) || (window.location.protocol === "https:" ? 443 : 80);
 
   useEffect(() => {
+    if (openCreateSeq > 0 && online) {
+      setCreateOpen(true);
+    }
+  }, [openCreateSeq, online]);
+
+  useEffect(() => {
     const now = Date.now();
     setSnapshotAtMs(now);
     setNowMs(now);
@@ -83,9 +89,7 @@ export function WorkspacesView({
 
   useEffect(() => {
     if (snapshot.workspaces.length === 0) return;
-    const id = window.setInterval(() => {
-      setNowMs(Date.now());
-    }, 1000);
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, [snapshot.workspaces.length]);
 
@@ -105,6 +109,16 @@ export function WorkspacesView({
       .filter((st) => !activeIds.has(st.workspace_id))
       .slice(0, 6);
   }, [snapshot.workspaces, telemetry]);
+
+  const filteredWorkspaces = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return snapshot.workspaces.filter((ws) => {
+      if (modeFilter !== "all" && ws.effective_mode !== modeFilter) return false;
+      if (!q) return true;
+      const hay = `${ws.workspace_id} ${ws.key ?? ""} ${ws.cwd} ${ws.host_root_path ?? ""} ${ws.loaded_skills.join(" ")}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [snapshot.workspaces, search, modeFilter]);
 
   async function runOp(key: string, fn: () => Promise<string | void>) {
     setBusyId(key);
@@ -141,44 +155,8 @@ export function WorkspacesView({
       setEditingWsId(null);
       return;
     }
-    const initial = structuredClone(ws.policy_override ?? {});
-    setEditDraft(initial);
+    setEditDraft(structuredClone(ws.policy_override ?? {}));
     setEditingWsId(ws.workspace_id);
-  }
-
-  async function handleCreateWorkspace() {
-    const cleanedPath = createPath.trim();
-    if (!cleanedPath) {
-      onNotify("Enter an absolute directory path (e.g. /home/user/project).", true);
-      return;
-    }
-    const modeVal = createMode === "auto" ? null : createMode;
-    const needsRuleForSandbox =
-      modeVal === "sandbox" && snapshot.config.mode !== "sandbox";
-    const saveAsRule = createSaveRule || needsRuleForSandbox;
-    const compacted = compactPolicyOverride(createOverride);
-
-    await runOp("create-workspace", async () => {
-      const res = await api.createWorkspace({
-        path: cleanedPath,
-        key: createKey.trim() || null,
-        reuse_existing: false,
-        mode: modeVal,
-        policy_override: compacted,
-        save_as_rule: saveAsRule,
-      });
-      setCreateOpen(false);
-      setCreatePath("");
-      setCreateKey("");
-      setCreateMode("auto");
-      setCreateSaveRule(false);
-      setCreateShowSettings(false);
-      setCreateOverride({});
-      const wid = res.workspace?.workspace_id ?? "workspace";
-      return saveAsRule
-        ? `Created workspace ${wid} and saved path rule.`
-        : `Created workspace ${wid}.`;
-    });
   }
 
   async function handleApplyWorkspacePolicy(ws: WorkspaceInfo, saveAsRule: boolean) {
@@ -213,15 +191,6 @@ export function WorkspacesView({
     });
   }
 
-  const createResolvedRule =
-    createMode === "auto" && createPath.trim()
-      ? resolveDraftModeRule(createPath, snapshot.config)
-      : null;
-  const createEffectiveMode: SecurityMode =
-    createMode === "auto" ? (createResolvedRule?.effective_mode ?? snapshot.config.mode) : createMode;
-  const createSandboxRequiresRule =
-    createMode === "sandbox" && snapshot.config.mode !== "sandbox";
-
   async function handleStartServer() {
     await runOp("start-serve", async () => {
       const configuredPort = snapshot.serve.port || 8000;
@@ -243,37 +212,40 @@ export function WorkspacesView({
     });
   }
 
+  const idleTtlTotal = Math.max(0, snapshot.config.workspace.idle_ttl_seconds);
+
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      {/* Header */}
+      <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight tabular-nums">
             {online ? `Workspaces (${snapshot.workspaces.length})` : "Workspaces"}
           </h1>
-          <p className="text-xs sm:text-sm" style={{ color: "var(--muted)" }}>
-            Non-sandbox Task Workspaces can switch live between <code>allowlist</code> and{" "}
-            <code>unrestricted</code>. Sandbox Task Workspaces must be closed and reopened to change isolation.
+          <p className="text-xs sm:text-sm mt-0.5" style={{ color: "var(--muted)" }}>
+            Switch host workspaces live between <code className="mono">allowlist</code> and{" "}
+            <code className="mono">unrestricted</code>, tune per-workspace rules, and control PTY sessions.
           </p>
         </div>
         {online && (
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              className="btn-primary text-sm"
+              className="btn-primary text-xs min-h-8 h-8 px-3"
               disabled={busyId !== null}
-              onClick={() => setCreateOpen((prev) => !prev)}
+              onClick={() => setCreateOpen(true)}
             >
-              <FolderPlus className="w-4 h-4" aria-hidden="true" />
+              <FolderPlus className="w-3.5 h-3.5" aria-hidden="true" />
               New Workspace
             </button>
             <button
               type="button"
-              className="btn-secondary text-sm"
+              className="btn-secondary text-xs min-h-8 h-8 px-3"
               disabled={busyId !== null}
-              onClick={() => runOp("refresh", async () => {})}
+              onClick={() => runOp("refresh", async () => "Workspaces refreshed.")}
             >
               <RefreshCw
-                className={`w-4 h-4 ${busyId === "refresh" ? "animate-spin" : ""}`}
+                className={`w-3.5 h-3.5 ${busyId === "refresh" ? "animate-spin" : ""}`}
                 aria-hidden="true"
               />
               Refresh
@@ -282,186 +254,167 @@ export function WorkspacesView({
               type="button"
               disabled={snapshot.workspaces.length === 0 || busyId !== null}
               onClick={() => setResetAllOpen(true)}
-              className="btn-danger text-sm"
+              className="btn-secondary text-xs min-h-8 h-8 px-3 text-danger"
             >
-              Close All Workspaces
+              Close All
             </button>
           </div>
         )}
       </div>
 
-      {online && createOpen && (
-        <section
-          aria-label="Create Workspace"
-          className="card p-5 space-y-4 border-2"
-          style={{ borderColor: "var(--border-strong)" }}
-        >
-          <div className="flex items-center justify-between gap-2">
-            <div>
-              <h2 className="text-base font-semibold tracking-tight">Create Workspace</h2>
-              <p className="text-xs" style={{ color: "var(--muted)" }}>
-                Create an isolated workspace with its own mode and permissions without changing
-                global defaults or other workspaces.
-              </p>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div className="sm:col-span-2 space-y-1">
-              <label htmlFor="create-ws-path" className="block text-xs font-medium">
-                Directory Path
-              </label>
-              <input
-                id="create-ws-path"
-                type="text"
-                placeholder="/home/user/Projects/my-app"
-                className="input-ctrl mono text-sm"
-                disabled={busyId !== null}
-                value={createPath}
-                onChange={(e) => setCreatePath(e.target.value)}
-              />
-            </div>
-            <div className="space-y-1">
-              <label htmlFor="create-ws-key" className="block text-xs font-medium">
-                Optional Key
-              </label>
-              <input
-                id="create-ws-key"
-                type="text"
-                placeholder="e.g. my-app"
-                className="input-ctrl mono text-sm"
-                disabled={busyId !== null}
-                value={createKey}
-                onChange={(e) => setCreateKey(e.target.value)}
-              />
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-end gap-4">
-            <div className="space-y-1">
-              <label htmlFor="create-ws-mode" className="block text-xs font-medium">
-                Security Mode
-              </label>
-              <select
-                id="create-ws-mode"
-                className="input-ctrl w-auto min-w-52 text-xs py-1.5 min-h-9 h-9 mono"
-                disabled={busyId !== null}
-                value={createMode}
-                onChange={(e) => {
-                  const next = e.target.value as SecurityMode | "auto";
-                  setCreateMode(next);
-                  if (next === "sandbox" && snapshot.config.mode !== "sandbox") {
-                    setCreateSaveRule(true);
-                  }
-                }}
+      {/* Filter toolbar (when multiple workspaces exist) */}
+      {online && snapshot.workspaces.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="relative flex-1 min-w-48 max-w-sm">
+            <Search
+              className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+              style={{ color: "var(--muted)" }}
+              aria-hidden="true"
+            />
+            <input
+              type="text"
+              aria-label="Filter workspaces"
+              placeholder="Filter by ID, key, directory, or skill..."
+              className="input-ctrl min-h-8 h-8 py-0 pl-8 pr-7 text-xs"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+            {search && (
+              <button
+                type="button"
+                aria-label="Clear workspace filter"
+                onClick={() => setSearch("")}
+                className="absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer"
+                style={{ color: "var(--muted)" }}
               >
-                <option value="auto">Auto (default: {snapshot.config.mode})</option>
-                <option value="allowlist">allowlist</option>
-                <option value="sandbox">sandbox</option>
-                <option value="unrestricted">unrestricted</option>
-              </select>
-            </div>
-
-            <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer pb-2">
-              <input
-                type="checkbox"
-                disabled={busyId !== null || createSandboxRequiresRule}
-                checked={createSaveRule || createSandboxRequiresRule}
-                onChange={(e) => setCreateSaveRule(e.target.checked)}
-              />
-              <span>
-                Save as persistent Path Rule
-                {createSandboxRequiresRule ? " (required for sandbox)" : ""}
-              </span>
-            </label>
-
-            <button
-              type="button"
-              className="btn-secondary text-xs min-h-8 h-8 px-2.5 ml-auto"
-              onClick={() => setCreateShowSettings((prev) => !prev)}
-            >
-              <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
-              {createShowSettings ? "Hide Custom Settings" : "Custom Settings"}
-            </button>
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            )}
           </div>
 
-          {createShowSettings && (
-            <div
-              className="p-4 rounded-lg border"
-              style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
-            >
-              <WorkspacePolicyEditor
-                effectiveMode={createEffectiveMode}
-                baseConfig={snapshot.config}
-                escapeBinaries={snapshot.escape_binaries}
-                value={createOverride}
-                onChange={setCreateOverride}
-                disabled={busyId !== null}
-                idPrefix="create-ws"
-              />
-            </div>
-          )}
-
-          <div className="flex flex-wrap justify-end gap-2 pt-1">
-            <button
-              type="button"
-              className="btn-secondary text-sm"
-              disabled={busyId !== null}
-              onClick={() => setCreateOpen(false)}
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              className="btn-primary text-sm"
-              disabled={busyId !== null || !createPath.trim()}
-              onClick={handleCreateWorkspace}
-            >
-              {busyId === "create-workspace" ? "Creating..." : "Create Workspace"}
-            </button>
-          </div>
-        </section>
+          <SegmentedControl<"all" | SecurityMode>
+            ariaLabel="Filter workspaces by security mode"
+            value={modeFilter}
+            onChange={setModeFilter}
+            options={[
+              { value: "all", label: "All" },
+              { value: "allowlist", label: "allowlist" },
+              { value: "sandbox", label: "sandbox" },
+              { value: "unrestricted", label: "unrestricted" },
+            ]}
+          />
+        </div>
       )}
 
       {!online ? (
         <div className="space-y-4">
-          <div className="card p-8 text-center space-y-3">
-            <TerminalSquare className="w-8 h-8 mx-auto" style={{ color: "var(--muted)" }} aria-hidden="true" />
+          <div className="card p-10 text-center space-y-3">
+            <TerminalSquare className="w-8 h-8 mx-auto" style={{ color: "var(--subtle)" }} aria-hidden="true" />
             <h2 className="text-base font-semibold tracking-tight">
               MCP Server Control Socket Offline
             </h2>
-            <p className="text-sm max-w-md mx-auto" style={{ color: "var(--muted)" }}>
-              Start <code>mcp-term serve</code> to inspect live Task Workspaces, toggle per-workspace
+            <p className="text-xs sm:text-sm max-w-md mx-auto" style={{ color: "var(--muted)" }}>
+              Start <code className="mono">mcp-term serve</code> to inspect live Task Workspaces, toggle per-workspace
               Mode Overrides, or manage running PTY sessions.
             </p>
             <div className="pt-1">
               <button
                 type="button"
-                className="btn-primary text-sm"
+                className="btn-primary text-xs"
                 disabled={busyId !== null}
                 onClick={handleStartServer}
               >
-                <Play className="w-4 h-4" aria-hidden="true" />
+                <Play className="w-3.5 h-3.5" aria-hidden="true" />
                 {busyId === "start-serve" ? "Starting..." : "Start MCP Server"}
               </button>
             </div>
           </div>
 
           {recentClosedStats.length > 0 && (
-            <section className="card p-5 space-y-3">
-              <h2 className="text-base font-semibold tracking-tight">
-                Recent Closed Workspaces ({recentClosedStats.length})
-              </h2>
-              <div
-                className="border rounded-lg divide-y divide-[var(--border)] text-xs"
-                style={{ borderColor: "var(--border)" }}
-              >
+            <section className="card overflow-hidden">
+              <div className="px-5 py-3.5 border-b" style={{ borderColor: "var(--border)" }}>
+                <h2 className="text-sm font-semibold tracking-tight">
+                  Recent Closed Workspaces ({recentClosedStats.length})
+                </h2>
+              </div>
+              <div className="divide-y text-xs" style={{ borderColor: "var(--border)" }}>
                 {recentClosedStats.map((st) => (
                   <div
                     key={st.workspace_id}
-                    className="px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+                    className="px-5 py-2.5 flex flex-wrap items-center justify-between gap-2 hover:bg-[var(--surface-2)] transition-colors"
+                    style={{ borderColor: "var(--border)" }}
                   >
-                    <div className="min-w-0 flex items-center gap-2">
+                    <div className="min-w-0 flex items-center gap-2.5">
+                      <StatusDot tone="muted" size="xs" />
+                      <span className="mono font-semibold">{st.workspace_id}</span>
+                      <span className="mono truncate" style={{ color: "var(--muted)" }}>
+                        {st.last_cwd || "—"}
+                      </span>
+                    </div>
+                    <div className="mono tabular-nums flex items-center gap-3 shrink-0">
+                      <span>{st.total_commands} cmds</span>
+                      {st.blocked_commands > 0 && (
+                        <span className="text-danger font-semibold">
+                          {st.blocked_commands} blocked
+                        </span>
+                      )}
+                      {onNavigate && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onNavigate("audit", {
+                              auditAllowed: "all",
+                              auditWorkspace: st.workspace_id,
+                            })
+                          }
+                          className="btn-ghost min-h-6 h-6 px-2 py-0 text-[11px]"
+                        >
+                          Audit
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+        </div>
+      ) : snapshot.workspaces.length === 0 ? (
+        <div className="space-y-4">
+          <div className="card p-10 text-center space-y-3 text-xs sm:text-sm" style={{ color: "var(--muted)" }}>
+            <TerminalSquare className="w-7 h-7 mx-auto" style={{ color: "var(--subtle)" }} aria-hidden="true" />
+            <p className="max-w-md mx-auto">
+              No active Task Workspaces right now. Create one here or let an AI client invoke{" "}
+              <code className="mono">create_workspace</code>.
+            </p>
+            <div>
+              <button
+                type="button"
+                className="btn-primary text-xs"
+                onClick={() => setCreateOpen(true)}
+              >
+                <FolderPlus className="w-3.5 h-3.5" aria-hidden="true" />
+                New Workspace
+              </button>
+            </div>
+          </div>
+
+          {recentClosedStats.length > 0 && (
+            <section className="card overflow-hidden">
+              <div className="px-5 py-3.5 border-b" style={{ borderColor: "var(--border)" }}>
+                <h2 className="text-sm font-semibold tracking-tight">
+                  Recent Closed Workspaces ({recentClosedStats.length})
+                </h2>
+              </div>
+              <div className="divide-y text-xs" style={{ borderColor: "var(--border)" }}>
+                {recentClosedStats.map((st) => (
+                  <div
+                    key={st.workspace_id}
+                    className="px-5 py-2.5 flex flex-wrap items-center justify-between gap-2"
+                    style={{ borderColor: "var(--border)" }}
+                  >
+                    <div className="min-w-0 flex items-center gap-2.5">
+                      <StatusDot tone="muted" size="xs" />
                       <span className="mono font-semibold">{st.workspace_id}</span>
                       <span className="mono truncate" style={{ color: "var(--muted)" }}>
                         {st.last_cwd || "—"}
@@ -481,24 +434,23 @@ export function WorkspacesView({
             </section>
           )}
         </div>
-      ) : snapshot.workspaces.length === 0 ? (
-        <div className="card p-8 text-center space-y-3 text-sm" style={{ color: "var(--muted)" }}>
-          <p>
-            No active Task Workspaces right now. Create one here or let an AI client call{" "}
-            <code>create_workspace</code>.
-          </p>
+      ) : filteredWorkspaces.length === 0 ? (
+        <div className="card p-8 text-center space-y-2 text-xs" style={{ color: "var(--muted)" }}>
+          <p>No active workspaces match the current filter.</p>
           <button
             type="button"
-            className="btn-primary text-sm"
-            onClick={() => setCreateOpen(true)}
+            className="btn-secondary text-xs min-h-7 h-7 px-2.5"
+            onClick={() => {
+              setSearch("");
+              setModeFilter("all");
+            }}
           >
-            <FolderPlus className="w-4 h-4" aria-hidden="true" />
-            New Workspace
+            Clear Filters
           </button>
         </div>
       ) : (
         <div className="space-y-4">
-          {snapshot.workspaces.map((ws) => {
+          {filteredWorkspaces.map((ws) => {
             const cmdStat = commandStatsByWorkspace.get(ws.workspace_id);
             const totalCmds = cmdStat?.total_commands ?? 0;
             const cmds1h = cmdStat?.commands_last_hour ?? 0;
@@ -513,266 +465,305 @@ export function WorkspacesView({
               ? ws.ttl_remaining_seconds
               : Math.max(0, ws.ttl_remaining_seconds - elapsedSec);
             const ttlLow = wsTtl < 300;
+            const ttlPct =
+              idleTtlTotal > 0 ? Math.max(0, Math.min(100, (wsTtl / idleTtlTotal) * 100)) : 100;
+            const liveOverrideCount = countPolicyOverrides(ws.policy_override);
+            const ruleOverrideCount = countPolicyOverrides(ws.rule_overrides);
             const hasCustomPolicy =
               hasPolicyOverride(ws.policy_override) || hasPolicyOverride(ws.rule_overrides);
             const isEditing = editingWsId === ws.workspace_id;
-            return (
-              <article key={ws.workspace_id} className="card p-5 space-y-4">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div className="space-y-1 min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="mono font-semibold text-base">{ws.workspace_id}</span>
-                      <span
-                        className={`px-2 py-0.5 ${MODE_BADGE[ws.effective_mode] ?? "badge-info"}`}
-                      >
-                        {ws.effective_mode}
-                      </span>
-                      {ws.mode_override && (
-                        <span className="badge-warning px-2 py-0.5">
-                          Override (rule: {ws.config_mode})
-                        </span>
-                      )}
-                      {hasCustomPolicy && (
-                        <span className="badge-info px-2 py-0.5">
-                          {hasPolicyOverride(ws.policy_override)
-                            ? "Custom live policy"
-                            : "Custom rule policy"}
-                        </span>
-                      )}
-                      {ws.key && (
-                        <span className="chip px-2 py-0.5 mono">key={ws.key}</span>
-                      )}
-                    </div>
-                    <p className="text-xs mono break-all" style={{ color: "var(--muted)" }}>
-                      cwd: {ws.cwd}
-                      {ws.is_sandbox && ws.sandbox_root
-                        ? ` (Sandbox Root: ${ws.sandbox_root})`
-                        : ""}
-                    </p>
-                  </div>
+            const isSandboxLocked = ws.is_sandbox || ws.config_mode === "sandbox";
 
-                  <div className="flex flex-wrap items-center gap-2">
-                    {ws.is_sandbox || ws.config_mode === "sandbox" ? (
-                      <span
-                        className="chip px-2.5 py-1.5"
-                        title={
-                          ws.is_sandbox
-                            ? "Sandbox containers isolate /workspace via Bubblewrap and cannot switch mid-flight."
-                            : "This workspace directory is pinned to sandbox by a Mode Rule. Close and reopen to enter sandbox."
-                        }
-                      >
-                        <FolderLock className="w-3.5 h-3.5" aria-hidden="true" />
-                        Sandbox locked
-                      </span>
-                    ) : (
-                      <div className="flex items-center gap-1.5">
-                        <label htmlFor={`mode-${ws.workspace_id}`} className="text-xs font-medium">
-                          Mode:
-                        </label>
-                        <select
-                          id={`mode-${ws.workspace_id}`}
-                          className="input-ctrl w-auto text-xs py-1 min-h-8 h-8"
-                          disabled={busyId !== null}
-                          value={ws.mode_override ?? "rule"}
-                          onChange={(e) =>
-                            handleModeChange(
-                              ws,
-                              e.target.value as "allowlist" | "unrestricted" | "rule",
-                            )
+            return (
+              <article key={ws.workspace_id} className="card overflow-hidden">
+                <div className="p-5 space-y-4">
+                  {/* Top row */}
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="space-y-1.5 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <StatusDot tone={isBusy ? "warning" : "success"} size="sm" title={isBusy ? "Command executing" : "Idle / Ready"} />
+                        <span className="mono font-semibold text-sm">{ws.workspace_id}</span>
+                        <ModeBadge mode={ws.effective_mode} />
+                        {ws.mode_override && (
+                          <span className="badge-warning">
+                            override (rule: {ws.config_mode})
+                          </span>
+                        )}
+                        {hasCustomPolicy && (
+                          <span className="badge-neutral tabular-nums">
+                            {liveOverrideCount > 0
+                              ? `${liveOverrideCount} live override${liveOverrideCount === 1 ? "" : "s"}`
+                              : `${ruleOverrideCount} rule override${ruleOverrideCount === 1 ? "" : "s"}`}
+                          </span>
+                        )}
+                        {ws.key && (
+                          <span className="chip mono py-0.5">{ws.key}</span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 text-xs mono" style={{ color: "var(--muted)" }}>
+                        <span className="break-all">{ws.cwd}</span>
+                        <CopyButton
+                          value={ws.cwd}
+                          label="workspace path"
+                          className="min-h-6 h-6 px-1.5"
+                          onNotify={onNotify}
+                        />
+                        {ws.is_sandbox && ws.sandbox_root && (
+                          <span className="text-[11px]">
+                            (host root: {ws.sandbox_root})
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {isSandboxLocked ? (
+                        <span
+                          className="chip py-1.5 px-2.5"
+                          title={
+                            ws.is_sandbox
+                              ? "Sandbox containers isolate /workspace via Bubblewrap and cannot switch mid-flight."
+                              : "This workspace directory is pinned to sandbox by a Mode Rule. Close and reopen to enter sandbox."
                           }
                         >
-                          <option value="rule">Auto ({ws.config_mode})</option>
-                          <option value="allowlist">Override: allowlist</option>
-                          <option value="unrestricted">Override: unrestricted</option>
-                        </select>
-                      </div>
-                    )}
+                          <FolderLock className="w-3.5 h-3.5" aria-hidden="true" />
+                          Sandbox locked
+                        </span>
+                      ) : (
+                        <SegmentedControl<"rule" | "allowlist" | "unrestricted">
+                          ariaLabel={`Security mode override for ${ws.workspace_id}`}
+                          disabled={busyId !== null}
+                          value={ws.mode_override ?? "rule"}
+                          onChange={(next) => handleModeChange(ws, next)}
+                          options={[
+                            {
+                              value: "rule",
+                              label: `Auto (${ws.config_mode})`,
+                              title: `Follow configured rule (${ws.config_mode})`,
+                            },
+                            { value: "allowlist", label: "allowlist" },
+                            { value: "unrestricted", label: "unrestricted" },
+                          ]}
+                        />
+                      )}
 
-                    <button
-                      type="button"
-                      className={`btn-secondary min-h-8 h-8 px-2.5 py-1 text-xs ${
-                        isEditing ? "border-strong" : ""
-                      }`}
-                      disabled={busyId !== null}
-                      onClick={() => openWorkspaceSettings(ws)}
-                    >
-                      <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
-                      Settings
-                    </button>
+                      {onNavigate && (
+                        <button
+                          type="button"
+                          className="btn-secondary min-h-8 h-8 px-2.5 py-0 text-xs"
+                          onClick={() =>
+                            onNavigate("audit", {
+                              auditAllowed: "all",
+                              auditWorkspace: ws.workspace_id,
+                            })
+                          }
+                        >
+                          <ScrollText className="w-3.5 h-3.5" aria-hidden="true" />
+                          Audit
+                        </button>
+                      )}
 
-                    <button
-                      type="button"
-                      className="btn-secondary min-h-8 h-8 px-2.5 py-1 text-xs text-danger"
-                      disabled={busyId !== null}
-                      onClick={() => {
-                        if (isBusy) {
-                          setPendingConfirm({ kind: "close-ws", ws });
-                        } else {
-                          runOp(`close:${ws.workspace_id}`, async () => {
-                            await api.closeWorkspace(ws.workspace_id);
-                            return `Closed workspace ${ws.workspace_id}.`;
-                          });
-                        }
-                      }}
-                    >
-                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                      Close
-                    </button>
-                  </div>
-                </div>
-
-                {isEditing && (
-                  <div
-                    className="p-4 rounded-lg border space-y-4"
-                    style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <h3 className="text-sm font-semibold">
-                          Workspace Permissions &amp; Settings
-                        </h3>
-                        <p className="text-xs" style={{ color: "var(--muted)" }}>
-                          Applies only to <code className="mono">{ws.workspace_id}</code> (or save
-                          as a Path Rule for{" "}
-                          <code className="mono">{ws.host_root_path || ws.root_path}</code>).
-                        </p>
-                      </div>
-                    </div>
-
-                    <WorkspacePolicyEditor
-                      effectiveMode={ws.effective_mode}
-                      baseConfig={applyPolicyOverrideToConfig(snapshot.config, ws.rule_overrides)}
-                      escapeBinaries={snapshot.escape_binaries}
-                      value={editDraft}
-                      onChange={setEditDraft}
-                      disabled={busyId !== null}
-                      idPrefix={`ws-${ws.workspace_id}`}
-                    />
-
-                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t" style={{ borderColor: "var(--border)" }}>
                       <button
                         type="button"
-                        className="btn-secondary text-xs min-h-8 h-8 px-2.5"
+                        className="btn-secondary min-h-8 h-8 px-2.5 py-0 text-xs"
+                        aria-expanded={isEditing}
                         disabled={busyId !== null}
-                        onClick={() => handleResetWorkspacePolicy(ws)}
+                        onClick={() => openWorkspaceSettings(ws)}
                       >
-                        Reset Live Overrides
+                        <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
+                        Settings
                       </button>
-                      <div className="flex flex-wrap items-center gap-2">
+
+                      <button
+                        type="button"
+                        className="btn-ghost min-h-8 h-8 px-2 py-0 text-xs text-danger"
+                        disabled={busyId !== null}
+                        aria-label={`Close workspace ${ws.workspace_id}`}
+                        onClick={() => {
+                          if (isBusy) {
+                            setPendingConfirm({ kind: "close-ws", ws });
+                          } else {
+                            runOp(`close:${ws.workspace_id}`, async () => {
+                              await api.closeWorkspace(ws.workspace_id);
+                              return `Closed workspace ${ws.workspace_id}.`;
+                            });
+                          }
+                        }}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span className="hidden sm:inline">Close</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Inline Settings Drawer */}
+                  {isEditing && (
+                    <div
+                      className="p-4 rounded-lg border space-y-4 view-enter"
+                      style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border-strong)" }}
+                    >
+                      <div>
+                        <h3 className="text-sm font-semibold">
+                          Workspace Permissions &amp; Overrides
+                        </h3>
+                        <p className="text-xs mt-0.5" style={{ color: "var(--muted)" }}>
+                          Changes apply live to <code className="mono">{ws.workspace_id}</code>, or persist as a Mode Rule for{" "}
+                          <code className="mono">{ws.host_root_path || ws.root_path}</code>.
+                        </p>
+                      </div>
+
+                      <WorkspacePolicyEditor
+                        effectiveMode={ws.effective_mode}
+                        baseConfig={applyPolicyOverrideToConfig(snapshot.config, ws.rule_overrides)}
+                        escapeBinaries={snapshot.escape_binaries}
+                        value={editDraft}
+                        onChange={setEditDraft}
+                        disabled={busyId !== null}
+                        idPrefix={`ws-${ws.workspace_id}`}
+                      />
+
+                      <div
+                        className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t"
+                        style={{ borderColor: "var(--border)" }}
+                      >
                         <button
                           type="button"
-                          className="btn-secondary text-xs min-h-8 h-8 px-3"
+                          className="btn-ghost text-xs min-h-8 h-8 px-2.5"
                           disabled={busyId !== null}
-                          onClick={() => handleApplyWorkspacePolicy(ws, true)}
+                          onClick={() => handleResetWorkspacePolicy(ws)}
                         >
-                          Save as Path Rule
+                          Reset Live Overrides
                         </button>
-                        <button
-                          type="button"
-                          className="btn-primary text-xs min-h-8 h-8 px-3"
-                          disabled={busyId !== null}
-                          onClick={() => handleApplyWorkspacePolicy(ws, false)}
-                        >
-                          Apply to Workspace
-                        </button>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            className="btn-secondary text-xs min-h-8 h-8 px-3"
+                            disabled={busyId !== null}
+                            onClick={() => handleApplyWorkspacePolicy(ws, true)}
+                          >
+                            Save as Path Rule
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-primary text-xs min-h-8 h-8 px-3"
+                            disabled={busyId !== null}
+                            onClick={() => handleApplyWorkspacePolicy(ws, false)}
+                          >
+                            Apply to Workspace
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 4-cell telemetry strip with TTL progress bar */}
+                  <div
+                    className="border rounded-lg grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x text-xs"
+                    style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}
+                  >
+                    <div
+                      className="px-3.5 py-2.5"
+                      style={{ borderColor: "var(--border)" }}
+                      title={wsAge !== null ? `Workspace age: ${formatDuration(wsAge, "long")}` : undefined}
+                    >
+                      <div className="text-[11px]" style={{ color: "var(--muted)" }}>Age / Idle</div>
+                      <div className="font-semibold tabular-nums mt-0.5 mono">
+                        {formatDuration(wsAge)} / {formatDuration(wsIdle)}
+                      </div>
+                    </div>
+
+                    <div className="px-3.5 py-2.5 space-y-1.5" style={{ borderColor: "var(--border)" }}>
+                      <div className="flex items-center justify-between gap-2 text-[11px]" style={{ color: "var(--muted)" }}>
+                        <span className="sm:hidden">TTL</span>
+                        <span className="hidden sm:inline">TTL Remaining</span>
+                        <span className={`font-semibold mono tabular-nums shrink-0 ${ttlLow ? "text-warning" : ""}`} style={!ttlLow ? { color: "var(--text)" } : undefined}>
+                          {idleTtlTotal === 0 ? "∞" : formatDuration(wsTtl)}
+                        </span>
+                      </div>
+                      <div className="h-1 w-full rounded-full overflow-hidden" style={{ backgroundColor: "var(--surface-2)" }} aria-hidden="true">
+                        <div
+                          className="h-full rounded-full transition-[width] duration-500"
+                          style={{
+                            width: idleTtlTotal === 0 ? "100%" : `${ttlPct}%`,
+                            backgroundColor: ttlLow ? "var(--warning)" : "var(--success)",
+                          }}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="px-3.5 py-2.5" style={{ borderColor: "var(--border)" }}>
+                      <div className="text-[11px]" style={{ color: "var(--muted)" }}>In-Flight</div>
+                      <div
+                        className={`font-semibold mono tabular-nums mt-0.5 ${ws.in_flight > 0 ? "text-warning" : ""}`}
+                      >
+                        {ws.in_flight}
+                      </div>
+                    </div>
+
+                    <div className="px-3.5 py-2.5" style={{ borderColor: "var(--border)" }}>
+                      <div className="text-[11px]" style={{ color: "var(--muted)" }}>Commands / Blocked</div>
+                      <div className="font-semibold mono tabular-nums mt-0.5 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                        <span>{totalCmds}</span>
+                        <span className="font-normal text-[11px]" style={{ color: "var(--muted)" }}>
+                          ({cmds1h} 1h · {cmds1m}/m)
+                        </span>
+                        {blockedCmds > 0 && (
+                          <span className="text-danger text-[11px]">{blockedCmds} blk</span>
+                        )}
                       </div>
                     </div>
                   </div>
-                )}
 
-                {/* 4-Cell Telemetry Strip */}
-                <div
-                  className="border rounded-lg grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-[var(--border)] text-xs"
-                  style={{ borderColor: "var(--border)" }}
-                >
-                  <div
-                    className="px-3 py-2"
-                    title={wsAge !== null ? `Workspace age: ${formatDuration(wsAge, "long")}` : undefined}
-                  >
-                    <div style={{ color: "var(--muted)" }}>Age / Idle</div>
-                    <div className="font-semibold tabular-nums mt-0.5">
-                      {formatDuration(wsAge)} / {formatDuration(wsIdle)}
+                  {ws.loaded_skills.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                      <span style={{ color: "var(--muted)" }}>Loaded skills:</span>
+                      {ws.loaded_skills.map((skill) => (
+                        <span key={skill} className="chip mono">
+                          {skill}
+                        </span>
+                      ))}
                     </div>
-                  </div>
-                  <div className="px-3 py-2">
-                    <div style={{ color: "var(--muted)" }}>TTL Remaining</div>
-                    <div
-                      className={`font-semibold tabular-nums mt-0.5 ${
-                        ttlLow ? "text-warning" : ""
-                      }`}
-                    >
-                      {formatDuration(wsTtl)}
-                    </div>
-                  </div>
-                  <div className="px-3 py-2">
-                    <div style={{ color: "var(--muted)" }}>In-Flight</div>
-                    <div
-                      className={`font-semibold tabular-nums mt-0.5 ${
-                        ws.in_flight > 0 ? "text-warning" : ""
-                      }`}
-                    >
-                      {ws.in_flight}
-                    </div>
-                  </div>
-                  <div className="px-3 py-2">
-                    <div style={{ color: "var(--muted)" }}>Commands / Blocked</div>
-                    <div className="font-semibold tabular-nums mt-0.5">
-                      <span>{totalCmds}</span>{" "}
-                      <span className="font-normal" style={{ color: "var(--muted)" }}>
-                        ({cmds1h} in 1h, {cmds1m}/m)
-                      </span>
-                      {blockedCmds > 0 && (
-                        <span className="text-danger"> · {blockedCmds} blocked</span>
-                      )}
-                    </div>
-                  </div>
+                  )}
                 </div>
 
-                {ws.loaded_skills.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                    <span style={{ color: "var(--muted)" }}>Loaded skills:</span>
-                    {ws.loaded_skills.map((skill) => (
-                      <span key={skill} className="chip px-2 py-0.5 mono">
-                        {skill}
-                      </span>
-                    ))}
+                {/* PTY Sessions footer */}
+                <div
+                  className="border-t"
+                  style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}
+                >
+                  <div className="px-5 py-2 flex items-center justify-between">
+                    <h2 className="section-eyebrow">
+                      PTY Sessions ({ws.sessions.length})
+                    </h2>
                   </div>
-                )}
-
-                {/* Active PTY Sessions */}
-                <div className="space-y-2">
-                  <h2
-                    className="text-xs uppercase tracking-wider font-semibold"
-                    style={{ color: "var(--muted)" }}
-                  >
-                    PTY Sessions ({ws.sessions.length})
-                  </h2>
                   {ws.sessions.length === 0 ? (
-                    <p className="text-xs" style={{ color: "var(--muted)" }}>
-                      No spawned PTY yet (spawns lazily on first <code>exec_command</code>).
+                    <p className="px-5 pb-3.5 text-xs" style={{ color: "var(--muted)" }}>
+                      No spawned PTY yet (spawns lazily on first <code className="mono">exec_command</code>).
                     </p>
                   ) : (
-                    <div
-                      className="border rounded-lg divide-y divide-[var(--border)]"
-                      style={{ borderColor: "var(--border)" }}
-                    >
+                    <div className="divide-y border-t" style={{ borderColor: "var(--border)" }}>
                       {ws.sessions.map((sess) => {
                         const sessAge =
                           typeof sess.age_seconds === "number"
                             ? sess.age_seconds + elapsedSec
                             : null;
+                        const statusTone = sess.running
+                          ? "warning"
+                          : sess.alive
+                            ? "success"
+                            : "muted";
                         return (
                           <div
                             key={sess.session_id}
-                            className="px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                            className="px-5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                            style={{ borderColor: "var(--border)" }}
                           >
                             <div className="min-w-0 space-y-0.5">
                               <div className="flex flex-wrap items-center gap-2">
+                                <StatusDot tone={statusTone} size="xs" />
                                 <span className="mono font-semibold">{sess.session_id}</span>
                                 {sess.is_primary && (
-                                  <span className="badge-info px-1.5 py-0.5 text-[11px] font-medium">
-                                    primary
-                                  </span>
+                                  <span className="badge-info">primary</span>
                                 )}
                                 <span
                                   className={
@@ -791,7 +782,7 @@ export function WorkspacesView({
                                   {sess.running ? "running" : sess.alive ? "idle" : "exited"}
                                 </span>
                                 <span
-                                  className="tabular-nums"
+                                  className="mono tabular-nums"
                                   style={{ color: "var(--muted)" }}
                                   title={
                                     sessAge !== null
@@ -799,17 +790,17 @@ export function WorkspacesView({
                                       : undefined
                                   }
                                 >
-                                  · age {formatDuration(sessAge)}
+                                  age {formatDuration(sessAge)}
                                 </span>
                               </div>
-                              <div className="mono truncate" style={{ color: "var(--muted)" }}>
+                              <div className="mono text-[11px] truncate" style={{ color: "var(--muted)" }}>
                                 pid={sess.pid ?? "—"} · {sess.spawned_mode} · {sess.cwd}
                               </div>
                             </div>
                             <div className="flex items-center gap-1.5 shrink-0">
                               <button
                                 type="button"
-                                className="btn-secondary px-2.5 py-1 min-h-8 h-8 text-xs"
+                                className="btn-secondary px-2.5 py-0 min-h-7 h-7 text-xs"
                                 title="Send SIGTERM"
                                 disabled={busyId !== null}
                                 onClick={() =>
@@ -823,7 +814,7 @@ export function WorkspacesView({
                               </button>
                               <button
                                 type="button"
-                                className="btn-danger px-2.5 py-1 min-h-8 h-8 text-xs"
+                                className="btn-danger px-2.5 py-0 min-h-7 h-7 text-xs"
                                 title="Send SIGKILL"
                                 disabled={busyId !== null}
                                 onClick={() => {
@@ -860,6 +851,22 @@ export function WorkspacesView({
           })}
         </div>
       )}
+
+      <CreateWorkspaceDialog
+        open={createOpen}
+        config={snapshot.config}
+        escapeBinaries={snapshot.escape_binaries}
+        onClose={() => setCreateOpen(false)}
+        onNotify={onNotify}
+        onCreated={async (msg) => {
+          const refreshed = await onRefresh();
+          if (!refreshed) {
+            onNotify("Workspace created, but failed to refresh state.", true);
+          } else {
+            onNotify(msg);
+          }
+        }}
+      />
 
       <ConfirmDialog
         open={resetAllOpen}

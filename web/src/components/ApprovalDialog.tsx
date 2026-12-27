@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { AlertTriangle, ShieldAlert } from "lucide-react";
 import { api } from "../api";
 import type { PendingApproval } from "../types";
+import { CopyButton } from "./ui";
 
 interface ApprovalDialogProps {
   pendingApprovals: PendingApproval[];
@@ -53,7 +54,7 @@ export function ApprovalDialog({
   useEffect(() => {
     if (!open) return;
     setNowSec(Date.now() / 1000);
-    const id = window.setInterval(() => setNowSec(Date.now() / 1000), 500);
+    const id = window.setInterval(() => setNowSec(Date.now() / 1000), 250);
     return () => window.clearInterval(id);
   }, [open, current?.approval_id]);
 
@@ -76,7 +77,7 @@ export function ApprovalDialog({
       }
     }
     if (
-      desktopNotificationsEnabled ||
+      !desktopNotificationsEnabled ||
       typeof Notification === "undefined" ||
       Notification.permission !== "granted"
     ) {
@@ -103,9 +104,11 @@ export function ApprovalDialog({
   const riskyMissing = current
     ? current.missing_commands.filter((cmd) => escapeSet.has(cmd))
     : [];
-  const remainingSec = current
-    ? Math.max(0, Math.ceil(current.expires_at - nowSec))
-    : 0;
+  const totalWindowSec = current ? Math.max(1, current.expires_at - current.created_at) : 1;
+  const remainingSec = current ? Math.max(0, current.expires_at - nowSec) : 0;
+  const remainingDisplay = Math.ceil(remainingSec);
+  const pctLeft = Math.max(0, Math.min(100, (remainingSec / totalWindowSec) * 100));
+  const urgent = remainingSec <= 10;
 
   async function decide(decision: ApprovalDecision) {
     if (!current || busyDecision !== null) return;
@@ -126,9 +129,7 @@ export function ApprovalDialog({
       } else {
         const added = res.added_commands.join(", ");
         onNotify(
-          added
-            ? `Allowed and saved to allowlist: ${added}`
-            : "Allowed command.",
+          added ? `Allowed and saved to allowlist: ${added}` : "Allowed command.",
         );
       }
       await onRefresh();
@@ -144,122 +145,173 @@ export function ApprovalDialog({
     <dialog
       ref={dialogRef}
       aria-labelledby={titleId}
-      className="max-w-xl w-[calc(100vw-2rem)]"
+      className="dialog-wide overflow-hidden"
       onCancel={(e) => {
         // Require an explicit choice so pressing Escape doesn't accidentally approve or dismiss.
         e.preventDefault();
       }}
     >
       {current && (
-        <div className="p-5 space-y-4">
-          <div className="flex items-start justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <ShieldAlert className="w-5 h-5 text-warning shrink-0" aria-hidden="true" />
-              <h1 id={titleId} className="text-base font-semibold tracking-tight">
-                Allowlist Approval Required
-              </h1>
-            </div>
-            <div className="text-xs tabular-nums shrink-0" style={{ color: "var(--muted)" }}>
-              {pendingApprovals.length > 1 && (
-                <span>1 of {pendingApprovals.length} · </span>
-              )}
-              <span>{remainingSec}s left</span>
-            </div>
-          </div>
-
-          <p className="text-sm" style={{ color: "var(--muted)" }}>
-            {current.reason}
-          </p>
-
-          <div
-            className="rounded-lg border p-3 space-y-2"
-            style={{
-              backgroundColor: "var(--surface-2)",
-              borderColor: "var(--border)",
-            }}
-          >
-            <div className="text-xs flex flex-wrap gap-x-4 gap-y-1" style={{ color: "var(--muted)" }}>
-              <span>
-                Workspace: <code className="mono">{current.workspace_id}</code>
-              </span>
-              <span className="break-all">
-                CWD: <code className="mono">{current.cwd}</code>
-              </span>
-            </div>
-            <pre
-              className="mono text-xs whitespace-pre-wrap break-all p-2.5 rounded border overflow-x-auto max-h-48"
+        <div>
+          {/* Live depleting urgency bar */}
+          <div className="h-1 w-full" style={{ backgroundColor: "var(--surface-2)" }} aria-hidden="true">
+            <div
+              className="h-full transition-[width,background-color] duration-200"
               style={{
-                backgroundColor: "var(--bg)",
-                borderColor: "var(--border)",
-                color: "var(--text)",
+                width: `${pctLeft}%`,
+                backgroundColor: urgent ? "var(--danger)" : "var(--warning)",
               }}
-            >
-              {current.command}
-            </pre>
+            />
           </div>
 
-          {riskyMissing.length > 0 && (
-            <div className="p-3 rounded-lg border bg-warning-surface flex items-start gap-2.5 text-xs">
-              <AlertTriangle className="w-4 h-4 text-warning shrink-0 mt-0.5" aria-hidden="true" />
-              <div>
-                <strong>Shell-escape binary:</strong>{" "}
-                <span className="mono">{riskyMissing.join(", ")}</span> can invoke arbitrary
-                commands if added to the allowlist.
+          <div className="p-5 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <ShieldAlert
+                  className={`w-5 h-5 shrink-0 ${urgent ? "text-danger" : "text-warning"}`}
+                  aria-hidden="true"
+                />
+                <div>
+                  <h1 id={titleId} className="text-base font-semibold tracking-tight leading-tight">
+                    Allowlist Approval Required
+                  </h1>
+                  <p className="text-xs mt-0.5" style={{ color: "var(--muted)" }}>
+                    {current.reason}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {pendingApprovals.length > 1 && (
+                  <span className="badge-neutral tabular-nums">
+                    1 of {pendingApprovals.length}
+                  </span>
+                )}
+                <span className={`${urgent ? "badge-danger" : "badge-warning"} mono tabular-nums`}>
+                  {remainingDisplay}s
+                </span>
               </div>
             </div>
-          )}
 
-          {!current.can_always_allow && (
-            <p className="text-xs" style={{ color: "var(--muted)" }}>
-              Workspace and permanent allow options are unavailable because this command uses
-              syntax or path rules outside the simple command allowlist. You can still allow this
-              invocation once.
-            </p>
-          )}
+            <div
+              className="rounded-lg border p-3.5 space-y-2.5"
+              style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex flex-wrap gap-x-4 gap-y-1 min-w-0" style={{ color: "var(--muted)" }}>
+                  <span>
+                    Workspace: <code className="mono font-medium" style={{ color: "var(--text)" }}>{current.workspace_id}</code>
+                  </span>
+                  <span className="break-all">
+                    CWD: <code className="mono font-medium" style={{ color: "var(--text)" }}>{current.cwd}</code>
+                  </span>
+                </div>
+                <CopyButton value={current.command} label="command" text="Copy" onNotify={onNotify} />
+              </div>
 
-          <div className="flex flex-wrap justify-end gap-2 pt-2">
-            <button
-              ref={denyBtnRef}
-              type="button"
-              className="btn-danger text-sm"
-              autoFocus
-              disabled={busyDecision !== null}
-              onClick={() => decide("deny")}
-            >
-              {busyDecision === "deny" ? "Denying..." : "Deny"}
-            </button>
-            <button
-              type="button"
-              className="btn-secondary text-sm"
-              disabled={busyDecision !== null}
-              onClick={() => decide("allow_once")}
-            >
-              {busyDecision === "allow_once" ? "Allowing..." : "Allow Once"}
-            </button>
-            {current.can_always_allow && (
-              <>
-                <button
-                  type="button"
-                  className="btn-secondary text-sm"
-                  disabled={busyDecision !== null}
-                  onClick={() => decide("allow_workspace")}
-                >
-                  {busyDecision === "allow_workspace"
-                    ? "Allowing..."
-                    : `Allow for Workspace (${current.missing_commands.join(", ")})`}
-                </button>
-                <button
-                  type="button"
-                  className="btn-primary text-sm"
-                  disabled={busyDecision !== null}
-                  onClick={() => decide("always_allow")}
-                >
-                  {busyDecision === "always_allow"
-                    ? "Saving..."
-                    : `Always Allow (${current.missing_commands.join(", ")})`}
-                </button>
-              </>
+              <pre
+                className="mono text-xs whitespace-pre-wrap break-all p-3 rounded-md border overflow-x-auto scroller max-h-48"
+                style={{
+                  backgroundColor: "var(--code-bg)",
+                  borderColor: "var(--border)",
+                  color: "var(--text)",
+                }}
+              >
+                <span className="select-none mr-1.5" style={{ color: "var(--subtle)" }}>$</span>
+                {current.command}
+              </pre>
+
+              {current.missing_commands.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <span style={{ color: "var(--muted)" }}>Unlisted:</span>
+                  {current.missing_commands.map((cmd) => (
+                    <span
+                      key={cmd}
+                      className={escapeSet.has(cmd) ? "badge-warning mono" : "chip mono"}
+                    >
+                      {cmd}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {riskyMissing.length > 0 && (
+              <div className="p-3 rounded-lg border bg-warning-surface flex items-start gap-2.5 text-xs">
+                <AlertTriangle className="w-4 h-4 text-warning shrink-0 mt-0.5" aria-hidden="true" />
+                <div>
+                  <strong>Shell-escape binary:</strong>{" "}
+                  <span className="mono">{riskyMissing.join(", ")}</span> can invoke arbitrary
+                  commands if added to the allowlist.
+                </div>
+              </div>
             )}
+
+            {!current.can_always_allow && (
+              <p className="text-xs" style={{ color: "var(--muted)" }}>
+                Workspace and permanent allow options are unavailable because this command uses
+                syntax or path rules outside the simple command allowlist. You can still allow this
+                invocation once.
+              </p>
+            )}
+
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t"
+              style={{ borderColor: "var(--border)" }}
+            >
+              <button
+                ref={denyBtnRef}
+                type="button"
+                className="btn-danger text-xs"
+                autoFocus
+                disabled={busyDecision !== null}
+                onClick={() => decide("deny")}
+              >
+                {busyDecision === "deny" ? "Denying..." : "Deny"}
+              </button>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  className={
+                    riskyMissing.length > 0 || !current.can_always_allow
+                      ? "btn-primary text-xs"
+                      : "btn-secondary text-xs"
+                  }
+                  disabled={busyDecision !== null}
+                  onClick={() => decide("allow_once")}
+                >
+                  {busyDecision === "allow_once" ? "Allowing..." : "Allow Once"}
+                </button>
+                {current.can_always_allow && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn-secondary text-xs"
+                      disabled={busyDecision !== null}
+                      onClick={() => decide("allow_workspace")}
+                    >
+                      {busyDecision === "allow_workspace"
+                        ? "Allowing..."
+                        : `Workspace (${current.missing_commands.join(", ")})`}
+                    </button>
+                    <button
+                      type="button"
+                      className={
+                        riskyMissing.length > 0
+                          ? "btn-secondary text-xs text-warning"
+                          : "btn-primary text-xs"
+                      }
+                      disabled={busyDecision !== null}
+                      onClick={() => decide("always_allow")}
+                    >
+                      {busyDecision === "always_allow"
+                        ? "Saving..."
+                        : `Always Allow (${current.missing_commands.join(", ")})`}
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
           </div>
         </div>
       )}
