@@ -15,8 +15,8 @@ interface ThroughputChartProps {
 
 const TOOL_TONES = [
   "var(--accent)",
-  "color-mix(in oklab, var(--accent) 58%, var(--muted))",
   "var(--text)",
+  "var(--success)",
   "var(--muted)",
   "var(--subtle)",
   "var(--border-strong)",
@@ -128,7 +128,7 @@ export function ThroughputChart({
         </div>
       </div>
 
-      {/* Interactive 60-minute chart with Y-axis labels */}
+      {/* Interactive 60-minute chart with pixel-aligned Y-axis labels */}
       <div className="space-y-1.5">
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs min-h-5">
           <span className="font-medium" style={{ color: "var(--muted)" }}>
@@ -144,21 +144,21 @@ export function ThroughputChart({
           </span>
         </div>
 
-        <div className="flex gap-2.5 items-stretch" onMouseLeave={() => setHoverIdx(null)}>
-          {/* Y-axis scale */}
-          <div
-            className="hidden sm:flex flex-col justify-between text-right mono text-xs tabular-nums pb-5 w-7 shrink-0 select-none"
-            style={{ color: "var(--subtle)" }}
-            aria-hidden="true"
-          >
-            <span>{peak}</span>
-            <span>{peak > 1 ? Math.round(peak / 2) : ""}</span>
-            <span>0</span>
-          </div>
-
-          <div className="flex-1 min-w-0">
+        <div className="space-y-1.5" onMouseLeave={() => setHoverIdx(null)}>
+          <div className="flex gap-2.5 items-stretch">
+            {/* Y-axis scale matched directly to the h-28 plot area */}
             <div
-              className="relative h-28 flex items-end gap-[2px] border-b"
+              className="hidden sm:flex flex-col justify-between text-right mono text-[11px] leading-none tabular-nums h-28 w-7 shrink-0 select-none"
+              style={{ color: "var(--subtle)" }}
+              aria-hidden="true"
+            >
+              <span className="-translate-y-1/2">{peak}</span>
+              <span>{peak > 1 ? Math.round(peak / 2) : ""}</span>
+              <span className="translate-y-1/2">0</span>
+            </div>
+
+            <div
+              className="relative flex-1 min-w-0 h-28 flex items-end gap-[2px] border-b"
               style={{ borderColor: "var(--border)" }}
               role="img"
               aria-label={`Commands per minute over the past 60 minutes, peak ${peak} commands per minute`}
@@ -207,16 +207,17 @@ export function ThroughputChart({
                 );
               })}
             </div>
-            <div
-              className="mt-1.5 flex items-center justify-between text-xs mono tabular-nums"
-              style={{ color: "var(--subtle)" }}
-            >
-              <span>-60m</span>
-              <span>-45m</span>
-              <span>-30m</span>
-              <span>-15m</span>
-              <span>now</span>
-            </div>
+          </div>
+
+          <div
+            className="sm:pl-[2.375rem] flex items-center justify-between text-[11px] mono tabular-nums"
+            style={{ color: "var(--subtle)" }}
+          >
+            <span>-60m</span>
+            <span>-45m</span>
+            <span>-30m</span>
+            <span>-15m</span>
+            <span>now</span>
           </div>
         </div>
       </div>
@@ -238,7 +239,7 @@ export function ThroughputChart({
                 </span>
               </div>
               <div
-                className="h-2 w-full rounded-full overflow-hidden flex gap-px"
+                className="h-2 w-full rounded-full overflow-hidden flex gap-[2px]"
                 style={{ backgroundColor: "var(--surface-2)" }}
                 role="img"
                 aria-label={`Tool call breakdown across ${sortedTools.entries.length} tools`}
@@ -250,7 +251,7 @@ export function ThroughputChart({
                     style={{
                       width: `${(count / sortedTools.total) * 100}%`,
                       backgroundColor: TOOL_TONES[i % TOOL_TONES.length],
-                      minWidth: "2px",
+                      minWidth: "3px",
                     }}
                   />
                 ))}

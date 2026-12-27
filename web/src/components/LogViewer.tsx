@@ -6,6 +6,7 @@ import {
   Maximize2,
   Minimize2,
   Search,
+  WrapText,
   X,
 } from "lucide-react";
 import { CopyButton, SegmentedControl } from "./ui";
@@ -52,6 +53,7 @@ export function LogViewer({
   const [search, setSearch] = useState("");
   const [level, setLevel] = useState<LevelFilter>("all");
   const [follow, setFollow] = useState(true);
+  const [wrap, setWrap] = useState(true);
   const [expanded, setExpanded] = useState(false);
   const [extendedLines, setExtendedLines] = useState<string[] | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -120,7 +122,7 @@ export function LogViewer({
               ) : (
                 <ChevronRight className="w-4 h-4 shrink-0" style={{ color: "var(--muted)" }} aria-hidden="true" />
               )}
-              <span>MCP Server Log Tail</span>
+              <span>MCP server log tail</span>
             </button>
             <span className="text-[11px] tabular-nums" style={{ color: "var(--muted)" }}>
               {sourceLines.length} lines
@@ -154,6 +156,16 @@ export function LogViewer({
               </button>
               <button
                 type="button"
+                className={`btn-ghost min-h-7 h-7 px-2 py-0 text-xs ${wrap ? "text-info font-semibold" : ""}`}
+                aria-pressed={wrap}
+                onClick={() => setWrap((w) => !w)}
+                title="Wrap long log lines"
+              >
+                <WrapText className="w-3.5 h-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">Wrap</span>
+              </button>
+              <button
+                type="button"
                 className="btn-ghost min-h-7 h-7 w-7 p-0"
                 aria-label={expanded ? "Shrink log viewer" : "Expand log viewer"}
                 title={expanded ? "Shrink height" : "Expand height"}
@@ -179,7 +191,7 @@ export function LogViewer({
             onClick={() => setToggle(!open)}
             className="btn-secondary min-h-7 h-7 px-2.5 py-0 text-xs"
           >
-            {open ? "Hide" : "Show Logs"}
+            {open ? "Hide" : "Show logs"}
           </button>
         </div>
       </div>
@@ -280,7 +292,7 @@ export function LogViewer({
                           {entry.lineNo}
                         </td>
                         <td
-                          className="pr-4 py-0.5 whitespace-pre-wrap break-words"
+                          className={`pr-4 py-0.5 ${wrap ? "whitespace-pre-wrap break-words" : "whitespace-pre"}`}
                           style={{ color: textColor }}
                         >
                           {renderHighlightedLine(entry.text, entry.level)}

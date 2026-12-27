@@ -309,7 +309,6 @@
     background-color: var(--bg);
     color: var(--text);
     font-family: "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     line-height: 1.5;
@@ -557,8 +556,21 @@ dialog::backdrop {
     display: block;
   }
 
+  .audit-log-table .audit-inline-mode {
+    display: none;
+  }
+
   .audit-log-table .audit-cmd-text {
     max-width: 100%;
+    white-space: normal;
+    word-break: break-word;
+  }
+}
+
+@media (max-width: 640px) {
+  .table-wrapper {
+    max-block-size: none;
+    overflow-y: visible;
   }
 }
 
@@ -752,8 +764,7 @@ dialog::backdrop {
   .btn-primary,
   .btn-secondary,
   .btn-ghost,
-  .btn-danger,
-  .btn-accent {
+  .btn-danger {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -770,8 +781,7 @@ dialog::backdrop {
 
   .btn-primary:active:not(:disabled),
   .btn-secondary:active:not(:disabled),
-  .btn-danger:active:not(:disabled),
-  .btn-accent:active:not(:disabled) {
+  .btn-danger:active:not(:disabled) {
     transform: translateY(0.5px);
   }
 
@@ -784,17 +794,6 @@ dialog::backdrop {
 
   .btn-primary:hover:not(:disabled) {
     opacity: 0.88;
-  }
-
-  .btn-accent {
-    background-color: var(--accent);
-    color: var(--accent-text);
-    font-weight: 600;
-    border: 1px solid transparent;
-  }
-
-  .btn-accent:hover:not(:disabled) {
-    filter: brightness(1.06);
   }
 
   .btn-secondary {
@@ -834,8 +833,7 @@ dialog::backdrop {
   .btn-primary:disabled,
   .btn-secondary:disabled,
   .btn-ghost:disabled,
-  .btn-danger:disabled,
-  .btn-accent:disabled {
+  .btn-danger:disabled {
     opacity: 0.45;
     cursor: not-allowed;
   }
@@ -943,7 +941,7 @@ dialog::backdrop {
   .nav-tab[aria-current="page"] {
     color: var(--text);
     font-weight: 600;
-    background-color: color-mix(in oklab, var(--surface-2) 78%, transparent);
+    background-color: transparent;
   }
 
   .nav-tab[aria-current="page"]::after {

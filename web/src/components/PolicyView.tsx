@@ -212,6 +212,8 @@ export function PolicyView({
     [dirty, snapshot.config, draft],
   );
 
+  const stickyBarRef = useRef<HTMLDivElement | null>(null);
+
   useEffect(() => {
     const ids = [
       "policy-mode",
@@ -222,23 +224,26 @@ export function PolicyView({
       "policy-limits",
       "policy-emails",
     ];
-    if (typeof IntersectionObserver === "undefined") return;
-    const io = new IntersectionObserver(
-      (entries) => {
-        const visible = entries
-          .filter((e) => e.isIntersecting)
-          .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
-        if (visible[0]?.target.id) {
-          setActiveSection(visible[0].target.id);
+    const updateActive = () => {
+      const stickyBottom = stickyBarRef.current?.getBoundingClientRect().bottom ?? 180;
+      const marker = stickyBottom + 48;
+      let current = ids[0];
+      for (const id of ids) {
+        const el = document.getElementById(id);
+        if (!el) continue;
+        if (el.getBoundingClientRect().top <= marker) {
+          current = id;
         }
-      },
-      { rootMargin: "-140px 0px -55% 0px", threshold: 0 },
-    );
-    for (const id of ids) {
-      const el = document.getElementById(id);
-      if (el) io.observe(el);
-    }
-    return () => io.disconnect();
+      }
+      setActiveSection(current);
+    };
+    updateActive();
+    document.addEventListener("scroll", updateActive, { passive: true, capture: true });
+    window.addEventListener("resize", updateActive, { passive: true });
+    return () => {
+      document.removeEventListener("scroll", updateActive, { capture: true });
+      window.removeEventListener("resize", updateActive);
+    };
   }, []);
 
   useEffect(() => {
@@ -404,6 +409,7 @@ export function PolicyView({
   });
 
   function jumpToSection(id: string, sectionKey?: SectionKey) {
+    setActiveSection(id);
     if (sectionKey) {
       setOpenSections((prev) => ({ ...prev, [sectionKey]: true }));
     }
@@ -592,6 +598,7 @@ export function PolicyView({
 
       {/* Sticky save & jump bar */}
       <div
+        ref={stickyBarRef}
         className={`sticky top-14 z-20 -mx-4 sm:-mx-6 px-4 sm:px-6 py-3 transition-colors space-y-2.5 ${
           isSticky ? "border-b backdrop-blur-md" : ""
         }`}
@@ -714,7 +721,7 @@ export function PolicyView({
       {/* Default Security Mode */}
       <section
         id="policy-mode"
-        className="card p-5 space-y-3 scroll-mt-36"
+        className="card p-5 space-y-3 scroll-mt-48"
         aria-labelledby={defaultModeHeadingId}
       >
         <div>
@@ -794,7 +801,7 @@ export function PolicyView({
       </section>
 
       {/* Per-Folder Mode Rules */}
-      <section id="policy-rules" className="card p-5 space-y-4 scroll-mt-36">
+      <section id="policy-rules" className="card p-5 space-y-4 scroll-mt-48">
         <div>
           <h2 className="text-base font-semibold tracking-tight">Mode Rules</h2>
           <p className="text-xs mt-0.5" style={{ color: "var(--muted)" }}>
@@ -997,7 +1004,7 @@ export function PolicyView({
       {/* Allowlist Policy */}
       <details
         id="policy-allowlist"
-        className="card p-5 group scroll-mt-36"
+        className="card p-5 group scroll-mt-48"
         open={openSections.allowlist}
         onToggle={(e) => {
           const next = e.currentTarget.open;
@@ -1287,24 +1294,24 @@ export function PolicyView({
           </div>
 
           <div
-            className="pt-3 border-t flex flex-wrap items-start justify-between gap-4"
+            className="pt-3 border-t space-y-3"
             style={{ borderColor: "var(--border)" }}
           >
-            <div className="space-y-3 flex-1 min-w-60">
-              <Switch
-                id="al-prompt-on-deny"
-                checked={draft.allowlist.prompt_on_deny}
-                label="Prompt in UI when a command is outside the allowlist"
-                description="Holds blocked tool calls open for live operator approval."
-                onChange={(checked) =>
-                  updateDraft((c) => {
-                    c.allowlist.prompt_on_deny = checked;
-                    return c;
-                  })
-                }
-              />
-              {draft.allowlist.prompt_on_deny && (
-                <div className="pl-11 flex flex-wrap items-center gap-3">
+            <Switch
+              id="al-prompt-on-deny"
+              checked={draft.allowlist.prompt_on_deny}
+              label="Prompt in UI when a command is outside the allowlist"
+              description="Holds blocked tool calls open for live operator approval."
+              onChange={(checked) =>
+                updateDraft((c) => {
+                  c.allowlist.prompt_on_deny = checked;
+                  return c;
+                })
+              }
+            />
+            {draft.allowlist.prompt_on_deny && (
+              <div className="pl-11 flex flex-wrap items-center justify-between gap-4">
+                <div className="flex flex-wrap items-center gap-3">
                   <Switch
                     id="al-desktop-notif"
                     checked={draft.allowlist.desktop_notifications}
@@ -1335,32 +1342,30 @@ export function PolicyView({
                     </button>
                   )}
                 </div>
-              )}
-            </div>
 
-            {draft.allowlist.prompt_on_deny && (
-              <div className="flex items-center gap-2 text-xs">
-                <label
-                  htmlFor="allowlist-approval-to"
-                  className="font-medium shrink-0"
-                  style={{ color: "var(--muted)" }}
-                >
-                  Approval Timeout (s)
-                </label>
-                <div className="w-24">
-                  <LimitNumberInput
-                    id="allowlist-approval-to"
-                    min={5}
-                    invalid={Boolean(approvalTimeoutError)}
-                    describedBy={approvalTimeoutError ? "allowlist-approval-to-err" : undefined}
-                    value={draft.allowlist.approval_timeout_seconds}
-                    onCommit={(v) =>
-                      updateDraft((c) => {
-                        c.allowlist.approval_timeout_seconds = Math.round(v);
-                        return c;
-                      })
-                    }
-                  />
+                <div className="flex items-center gap-2 text-xs">
+                  <label
+                    htmlFor="allowlist-approval-to"
+                    className="font-medium shrink-0"
+                    style={{ color: "var(--muted)" }}
+                  >
+                    Approval timeout (s)
+                  </label>
+                  <div className="w-24">
+                    <LimitNumberInput
+                      id="allowlist-approval-to"
+                      min={5}
+                      invalid={Boolean(approvalTimeoutError)}
+                      describedBy={approvalTimeoutError ? "allowlist-approval-to-err" : undefined}
+                      value={draft.allowlist.approval_timeout_seconds}
+                      onCommit={(v) =>
+                        updateDraft((c) => {
+                          c.allowlist.approval_timeout_seconds = Math.round(v);
+                          return c;
+                        })
+                      }
+                    />
+                  </div>
                 </div>
               </div>
             )}
@@ -1376,7 +1381,7 @@ export function PolicyView({
       {/* Sandbox & Unrestricted */}
       <details
         id="policy-sandbox"
-        className="card p-5 group scroll-mt-36"
+        className="card p-5 group scroll-mt-48"
         open={openSections.sandbox}
         onToggle={(e) => {
           const next = e.currentTarget.open;
@@ -1461,7 +1466,7 @@ export function PolicyView({
       {/* MCP Tool Read-Only Hints */}
       <details
         id="policy-tools"
-        className="card p-5 group scroll-mt-36"
+        className="card p-5 group scroll-mt-48"
         open={openSections.tools}
         onToggle={(e) => {
           const next = e.currentTarget.open;
@@ -1536,7 +1541,7 @@ export function PolicyView({
                       </label>
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5 text-[11px] mt-1" style={{ color: "var(--muted)" }}>
-                      <span className="chip px-1.5 py-0 text-[10px]">{tool.category}</span>
+                      <span className="chip px-1.5 py-0 text-[11px]">{tool.category}</span>
                       <span>default: {tool.default_read_only ? "read-only" : "read-write"}</span>
                     </div>
                   </div>
@@ -1555,7 +1560,7 @@ export function PolicyView({
       {/* Shell & Workspace Limits */}
       <details
         id="policy-limits"
-        className="card p-5 group scroll-mt-36"
+        className="card p-5 group scroll-mt-48"
         open={openSections.limits}
         onToggle={(e) => {
           const next = e.currentTarget.open;
@@ -1611,7 +1616,7 @@ export function PolicyView({
                       return c;
                     })
                   }
-                  className="chip cursor-pointer text-[10px] mono hover:bg-[var(--surface)]"
+                  className="chip cursor-pointer text-[11px] mono hover:bg-[var(--surface)]"
                 >
                   {preset}s
                 </button>
@@ -1655,7 +1660,7 @@ export function PolicyView({
                       return c;
                     })
                   }
-                  className="chip cursor-pointer text-[10px] mono hover:bg-[var(--surface)]"
+                  className="chip cursor-pointer text-[11px] mono hover:bg-[var(--surface)]"
                 >
                   {formatDuration(preset)}
                 </button>
@@ -1699,7 +1704,7 @@ export function PolicyView({
                       return c;
                     })
                   }
-                  className="chip cursor-pointer text-[10px] mono hover:bg-[var(--surface)]"
+                  className="chip cursor-pointer text-[11px] mono hover:bg-[var(--surface)]"
                 >
                   {formatBytes(preset).replace(" ", "")}
                 </button>
@@ -1738,7 +1743,7 @@ export function PolicyView({
                       return c;
                     })
                   }
-                  className="chip cursor-pointer text-[10px] mono hover:bg-[var(--surface)]"
+                  className="chip cursor-pointer text-[11px] mono hover:bg-[var(--surface)]"
                 >
                   {preset}
                 </button>
@@ -1792,7 +1797,7 @@ export function PolicyView({
                       return c;
                     })
                   }
-                  className="chip cursor-pointer text-[10px] mono hover:bg-[var(--surface)]"
+                  className="chip cursor-pointer text-[11px] mono hover:bg-[var(--surface)]"
                 >
                   {preset.label}
                 </button>
@@ -1808,7 +1813,7 @@ export function PolicyView({
       {/* Extra Allowed Emails */}
       <details
         id="policy-emails"
-        className="card p-5 group scroll-mt-36"
+        className="card p-5 group scroll-mt-48"
         open={openSections.emails}
         onToggle={(e) => {
           const next = e.currentTarget.open;

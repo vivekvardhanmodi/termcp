@@ -193,4 +193,16 @@ describe("renderConfigTomlPreview", () => {
     assert.match(toml, /\[\[mode_rules\]\]\npath = "\/srv\/repo"\nmode = "sandbox"/);
     assert.match(toml, /\[mode_rules\.overrides\.sandbox\]\nshare_net = true/);
   });
+
+  it("wraps long string arrays across indented lines", () => {
+    const cfg = makeConfig({
+      allowlist: {
+        ...makeConfig().allowlist,
+        commands: ["ls", "cat", "rg", "grep", "git", "head", "tail", "wc", "sed", "pwd", "echo", "python3"],
+      },
+    });
+    const toml = renderConfigTomlPreview(cfg);
+    assert.match(toml, /commands = \[\n  "ls"/);
+    assert.match(toml, /\n\]/);
+  });
 });

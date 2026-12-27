@@ -230,7 +230,22 @@ export function computeConfigDiff(before: McpTermConfig, after: McpTermConfig): 
 function tomlScalar(v: unknown): string {
   if (typeof v === "boolean" || typeof v === "number") return String(v);
   if (Array.isArray(v)) {
-    return `[${v.map((x) => JSON.stringify(String(x))).join(", ")}]`;
+    const encoded = v.map((x) => JSON.stringify(String(x)));
+    const inline = `[${encoded.join(", ")}]`;
+    if (encoded.length <= 6 && inline.length <= 68) return inline;
+    const rows: string[] = [];
+    let current = "  ";
+    for (const item of encoded) {
+      const next = current === "  " ? `  ${item},` : `${current} ${item},`;
+      if (current !== "  " && next.length > 68) {
+        rows.push(current);
+        current = `  ${item},`;
+      } else {
+        current = next;
+      }
+    }
+    if (current.trim()) rows.push(current);
+    return `[\n${rows.join("\n")}\n]`;
   }
   return JSON.stringify(String(v ?? ""));
 }

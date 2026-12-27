@@ -270,10 +270,7 @@ export function SkeletonOverview() {
   return (
     <div className="space-y-5" aria-busy="true" aria-label="Loading Control Plane">
       <div className="flex items-center justify-between gap-3">
-        <div className="space-y-2">
-          <div className="skeleton-line h-6 w-36" />
-          <div className="skeleton-line h-3.5 w-64" />
-        </div>
+        <div className="skeleton-line h-6 w-32" />
         <div className="skeleton-line h-8 w-40" />
       </div>
       <div className="skeleton-line h-14 w-full rounded-xl" />

@@ -748,7 +748,7 @@ export function OverviewView({
                             <span>{row.workspace_id}</span>
                             {row.effective_mode && <ModeBadge mode={row.effective_mode} compact />}
                             {row.key && (
-                              <span className="chip px-1.5 py-0 text-[10px] font-normal" style={{ color: "var(--muted)" }}>
+                              <span className="chip px-1.5 py-0 text-[11px] font-normal" style={{ color: "var(--muted)" }}>
                                 {row.key}
                               </span>
                             )}

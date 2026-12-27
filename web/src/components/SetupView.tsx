@@ -15,7 +15,7 @@ import { api } from "../api";
 import type { OverviewSnapshot } from "../types";
 import type { NavOptions, NavTabId } from "./CommandPalette";
 import { ConfirmDialog } from "./ConfirmDialog";
-import { CopyButton } from "./ui";
+import { CopyButton, SegmentedControl } from "./ui";
 
 interface SetupViewProps {
   snapshot: OverviewSnapshot;
@@ -38,6 +38,7 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
   const [initBusy, setInitBusy] = useState(false);
   const [restartBusy, setRestartBusy] = useState(false);
   const [regenOpen, setRegenOpen] = useState(false);
+  const [clientTab, setClientTab] = useState<"json" | "claude" | "curl">("json");
 
   useEffect(() => {
     if (!dirty) {
@@ -240,7 +241,7 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
                   <CheckCircle2 className="w-4 h-4 text-success shrink-0" aria-hidden="true" />
                 ) : (
                   <span
-                    className="w-4 h-4 rounded-full border flex items-center justify-center text-[10px] font-semibold tabular-nums shrink-0"
+                    className="w-4 h-4 rounded-full border flex items-center justify-center text-[11px] font-semibold tabular-nums shrink-0"
                     style={{ borderColor: "var(--border-strong)", color: "var(--muted)" }}
                     aria-hidden="true"
                   >
@@ -317,24 +318,91 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
           </ol>
 
           {effectiveBase && (
-            <div className="space-y-2">
-              <h3 className="section-eyebrow">OAuth &amp; Client Endpoints</h3>
-              <dl className="border rounded-lg divide-y text-xs" style={{ borderColor: "var(--border)" }}>
-                <div className="px-3.5 py-2.5 flex items-center justify-between gap-2" style={{ borderColor: "var(--border)" }}>
-                  <div className="min-w-0">
-                    <dt className="text-[11px]" style={{ color: "var(--muted)" }}>Google Authorized Redirect URI</dt>
-                    <dd className="mono truncate font-medium mt-0.5" title={redirectUri}>{redirectUri}</dd>
+            <div className="space-y-4">
+              <div className="space-y-2">
+                <h3 className="section-eyebrow">OAuth &amp; client endpoints</h3>
+                <dl className="border rounded-lg divide-y text-xs" style={{ borderColor: "var(--border)" }}>
+                  <div className="px-3.5 py-2.5 flex items-center justify-between gap-2" style={{ borderColor: "var(--border)" }}>
+                    <div className="min-w-0">
+                      <dt className="text-[11px]" style={{ color: "var(--muted)" }}>Google Authorized Redirect URI</dt>
+                      <dd className="mono truncate font-medium mt-0.5" title={redirectUri}>{redirectUri}</dd>
+                    </div>
+                    <CopyButton value={redirectUri} label="Redirect URI" onNotify={onNotify} />
                   </div>
-                  <CopyButton value={redirectUri} label="Redirect URI" onNotify={onNotify} />
-                </div>
-                <div className="px-3.5 py-2.5 flex items-center justify-between gap-2" style={{ borderColor: "var(--border)" }}>
-                  <div className="min-w-0">
-                    <dt className="text-[11px]" style={{ color: "var(--muted)" }}>MCP Server URL</dt>
-                    <dd className="mono truncate font-medium mt-0.5" title={mcpUrl}>{mcpUrl}</dd>
+                  <div className="px-3.5 py-2.5 flex items-center justify-between gap-2" style={{ borderColor: "var(--border)" }}>
+                    <div className="min-w-0">
+                      <dt className="text-[11px]" style={{ color: "var(--muted)" }}>MCP Server URL</dt>
+                      <dd className="mono truncate font-medium mt-0.5" title={mcpUrl}>{mcpUrl}</dd>
+                    </div>
+                    <CopyButton value={mcpUrl} label="MCP URL" onNotify={onNotify} />
                   </div>
-                  <CopyButton value={mcpUrl} label="MCP URL" onNotify={onNotify} />
+                </dl>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="section-eyebrow">Connect an MCP client</h3>
+                  <SegmentedControl<"json" | "claude" | "curl">
+                    ariaLabel="Client snippet format"
+                    value={clientTab}
+                    onChange={setClientTab}
+                    options={[
+                      { value: "json", label: "JSON" },
+                      { value: "claude", label: "Claude CLI" },
+                      { value: "curl", label: "curl" },
+                    ]}
+                  />
                 </div>
-              </dl>
+                {(() => {
+                  const snippetLabel =
+                    clientTab === "json"
+                      ? "mcp-servers.json"
+                      : clientTab === "claude"
+                        ? "bash"
+                        : "shell";
+                  const snippet =
+                    clientTab === "json"
+                      ? JSON.stringify(
+                          { mcpServers: { "mcp-term": { url: mcpUrl } } },
+                          null,
+                          2,
+                        )
+                      : clientTab === "claude"
+                        ? `claude mcp add --transport http mcp-term ${mcpUrl}`
+                        : `curl -i ${effectiveBase}/.well-known/oauth-authorization-server`;
+                  return (
+                    <div
+                      className="rounded-lg border overflow-hidden"
+                      style={{ borderColor: "var(--border)", backgroundColor: "var(--code-bg)" }}
+                    >
+                      <div
+                        className="px-3 py-1.5 border-b flex items-center justify-between gap-2"
+                        style={{ borderColor: "var(--border)", backgroundColor: "var(--surface-2)" }}
+                      >
+                        <span className="mono text-[11px]" style={{ color: "var(--muted)" }}>
+                          {snippetLabel}
+                        </span>
+                        <CopyButton
+                          value={snippet}
+                          label="client snippet"
+                          text="Copy"
+                          className="min-h-6 h-6 px-2 text-[11px]"
+                          onNotify={onNotify}
+                        />
+                      </div>
+                      <pre
+                        className={`p-3 mono text-[11px] leading-relaxed ${
+                          clientTab === "json"
+                            ? "overflow-x-auto scroller whitespace-pre"
+                            : "whitespace-pre-wrap break-all"
+                        }`}
+                      >
+                        {snippet}
+                      </pre>
+                    </div>
+                  );
+                })()}
+              </div>
             </div>
           )}
         </section>
@@ -348,11 +416,10 @@ export function SetupView({ snapshot, onNotify, onRefresh, onNavigate }: SetupVi
           >
             <div>
               <h2 className="text-base font-semibold tracking-tight">
-                OAuth Credentials &amp; Secrets
+                OAuth credentials &amp; secrets
               </h2>
               <p className="text-xs mt-0.5" style={{ color: "var(--muted)" }}>
-                Existing credentials are write-only and never sent back to the browser.
-                Leave a credential input blank to preserve its saved value.
+                Write-only: existing secrets stay hidden. Leave blank to keep saved values.
               </p>
             </div>
 

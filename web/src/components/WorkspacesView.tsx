@@ -144,9 +144,13 @@ export function WorkspacesView({
       if (sortBy === "newest") {
         return (a.age_seconds ?? Number.MAX_SAFE_INTEGER) - (b.age_seconds ?? Number.MAX_SAFE_INTEGER);
       }
-      const aBusy = a.in_flight > 0 || a.sessions.some((s) => s.running) ? 1 : 0;
-      const bBusy = b.in_flight > 0 || b.sessions.some((s) => s.running) ? 1 : 0;
-      if (bBusy !== aBusy) return bBusy - aBusy;
+      const aActive = a.in_flight > 0 || a.sessions.some((s) => s.running) ? 1 : 0;
+      const bActive = b.in_flight > 0 || b.sessions.some((s) => s.running) ? 1 : 0;
+      if (bActive !== aActive) return bActive - aActive;
+      if (b.sessions.length !== a.sessions.length) return b.sessions.length - a.sessions.length;
+      const aIdle = a.age_seconds ?? Number.MAX_SAFE_INTEGER;
+      const bIdle = b.age_seconds ?? Number.MAX_SAFE_INTEGER;
+      if (aIdle !== bIdle) return aIdle - bIdle;
       return a.workspace_id.localeCompare(b.workspace_id);
     });
   }, [snapshot.workspaces, search, modeFilter, sortBy, commandStatsByWorkspace]);

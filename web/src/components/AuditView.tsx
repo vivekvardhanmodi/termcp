@@ -10,9 +10,7 @@ import {
 import {
   ChevronDown,
   ChevronRight,
-  Code2,
   Download,
-  FileCode2,
   Filter,
   Pause,
   Play,
@@ -464,11 +462,31 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
                 <div style={{ width: `${(summary.blocked / totalBar) * 100}%`, backgroundColor: "var(--danger)" }} />
               )}
             </div>
-            <span className="shrink-0 inline-flex items-center gap-3 mono tabular-nums" style={{ color: "var(--muted)" }}>
-              <span>{Math.round((okClean / totalBar) * 100)}% ok</span>
-              {warnCount > 0 && <span className="text-warning">{Math.round((warnCount / totalBar) * 100)}% warn</span>}
-              {summary.blocked > 0 && <span className="text-danger">{Math.round((summary.blocked / totalBar) * 100)}% blk</span>}
-            </span>
+            {(() => {
+              const rawSlices = [
+                { key: "ok", count: okClean },
+                { key: "warn", count: warnCount },
+                { key: "blk", count: summary.blocked },
+              ].filter((s) => s.count > 0);
+              const exact = rawSlices.map((s) => ({
+                ...s,
+                pct: Math.floor((s.count / totalBar) * 100),
+                rem: ((s.count / totalBar) * 100) % 1,
+              }));
+              let rem = 100 - exact.reduce((acc, s) => acc + s.pct, 0);
+              const order = [...exact].sort((a, b) => b.rem - a.rem);
+              for (let i = 0; i < rem && i < order.length; i += 1) {
+                order[i].pct += 1;
+              }
+              const pctByKey = Object.fromEntries(exact.map((s) => [s.key, s.pct]));
+              return (
+                <span className="shrink-0 inline-flex items-center gap-3 mono tabular-nums" style={{ color: "var(--muted)" }}>
+                  <span>{pctByKey.ok ?? 0}% ok</span>
+                  {warnCount > 0 && <span className="text-warning">{pctByKey.warn}% warn</span>}
+                  {summary.blocked > 0 && <span className="text-danger">{pctByKey.blk}% blk</span>}
+                </span>
+              );
+            })()}
           </div>
         )}
       </section>
@@ -915,29 +933,20 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
                                   </span>
                                   <div className="flex items-center gap-1.5">
                                     {hasDiff && (
-                                      <button
-                                        type="button"
-                                        aria-pressed={!showRawDiff}
-                                        className="btn-secondary min-h-7 h-7 px-2 py-0 text-xs"
-                                        onClick={() =>
+                                      <SegmentedControl<"diff" | "raw">
+                                        ariaLabel="Output display mode"
+                                        value={showRawDiff ? "raw" : "diff"}
+                                        onChange={(next) =>
                                           setRawDiffKeys((prev) => ({
                                             ...prev,
-                                            [rowKey]: !showRawDiff,
+                                            [rowKey]: next === "raw",
                                           }))
                                         }
-                                      >
-                                        {showRawDiff ? (
-                                          <>
-                                            <FileCode2 className="w-3 h-3" aria-hidden="true" />
-                                            Diff view
-                                          </>
-                                        ) : (
-                                          <>
-                                            <Code2 className="w-3 h-3" aria-hidden="true" />
-                                            Raw text
-                                          </>
-                                        )}
-                                      </button>
+                                        options={[
+                                          { value: "diff", label: "Diff" },
+                                          { value: "raw", label: "Raw" },
+                                        ]}
+                                      />
                                     )}
                                     <button
                                       type="button"
