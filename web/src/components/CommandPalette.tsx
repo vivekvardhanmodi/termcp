@@ -31,7 +31,7 @@ export interface NavOptions {
 
 interface CommandItem {
   id: string;
-  group: "Navigate" | "Actions" | "Workspaces";
+  group: "Navigate" | "Actions" | "Workspaces" | "Audit filters";
   label: string;
   description?: string;
   shortcut?: string[];
@@ -245,6 +245,52 @@ export function CommandPalette({
       });
     }
 
+    if (snapshot) {
+      const topTools = Object.entries(snapshot.audit_summary.tool_counts)
+        .filter(([, count]) => count > 0)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 4);
+      for (const [tool, count] of topTools) {
+        list.push({
+          id: `tool-${tool}`,
+          group: "Audit filters",
+          label: `Audit tool: ${tool}`,
+          description: `${count} recorded call${count === 1 ? "" : "s"}`,
+          keywords: `audit filter tool ${tool}`,
+          icon: <ScrollText className="w-4 h-4" aria-hidden="true" />,
+          onSelect: () =>
+            onNavigate("audit", {
+              auditAllowed: "all",
+              auditWorkspace: "all",
+              auditTool: tool,
+              auditQuery: "",
+            }),
+        });
+      }
+
+      const topBins = Object.entries(snapshot.audit_summary.command_counts ?? {})
+        .filter(([, count]) => count > 0)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 4);
+      for (const [cmd, count] of topBins) {
+        list.push({
+          id: `cmd-${cmd}`,
+          group: "Audit filters",
+          label: `Audit command: ${cmd}`,
+          description: `${count} exec_command call${count === 1 ? "" : "s"}`,
+          keywords: `audit filter command binary ${cmd}`,
+          icon: <Search className="w-4 h-4" aria-hidden="true" />,
+          onSelect: () =>
+            onNavigate("audit", {
+              auditAllowed: "all",
+              auditWorkspace: "all",
+              auditTool: "all",
+              auditQuery: cmd,
+            }),
+        });
+      }
+    }
+
     return list;
   }, [snapshot, onNavigate, onCycleTheme, onNotify, onQuickAction]);
 
@@ -277,7 +323,12 @@ export function CommandPalette({
   }
 
   let runningIdx = 0;
-  const groups: ("Navigate" | "Actions" | "Workspaces")[] = ["Navigate", "Actions", "Workspaces"];
+  const groups: ("Navigate" | "Actions" | "Workspaces" | "Audit filters")[] = [
+    "Navigate",
+    "Actions",
+    "Workspaces",
+    "Audit filters",
+  ];
 
   return (
     <dialog
@@ -432,14 +483,14 @@ export function ShortcutsDialog({ open, onClose }: { open: boolean; onClose: () 
   }, [open]);
 
   const rows: { keys: string[]; label: string }[] = [
-    { keys: ["⌘", "K"], label: "Open Command Palette (or Ctrl+K)" },
-    { keys: ["G", "O"], label: "Go to Overview" },
-    { keys: ["G", "W"], label: "Go to Workspaces" },
-    { keys: ["G", "A"], label: "Go to Audit Log" },
-    { keys: ["G", "P"], label: "Go to Policy & Rules" },
-    { keys: ["G", "S"], label: "Go to Setup & Secrets" },
-    { keys: ["⌘", "S"], label: "Save Policy & Rules changes (when dirty)" },
-    { keys: ["J", "K"], label: "Move between Audit Log rows" },
+    { keys: ["⌘", "K"], label: "Open command palette (or Ctrl+K)" },
+    { keys: ["G", "O"], label: "Go to overview" },
+    { keys: ["G", "W"], label: "Go to workspaces" },
+    { keys: ["G", "A"], label: "Go to audit log" },
+    { keys: ["G", "P"], label: "Go to policy & rules" },
+    { keys: ["G", "S"], label: "Go to setup & secrets" },
+    { keys: ["⌘", "S"], label: "Save policy changes (when dirty)" },
+    { keys: ["J", "K"], label: "Move between audit rows" },
     { keys: ["?"], label: "Show this keyboard shortcut guide" },
   ];
 
@@ -458,7 +509,7 @@ export function ShortcutsDialog({ open, onClose }: { open: boolean; onClose: () 
       <div className="p-5 space-y-4">
         <div className="flex items-center justify-between gap-3">
           <h1 id={titleId} className="text-base font-semibold tracking-tight">
-            Keyboard Shortcuts
+            Keyboard shortcuts
           </h1>
           <button
             type="button"

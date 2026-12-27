@@ -20,7 +20,12 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import type { AuditRecord, AuditSummary, OverviewSnapshot } from "../types";
-import { extractCompactTime, getAuditStatus } from "../utils/audit";
+import {
+  computeAuditSummary,
+  extractCompactTime,
+  filterAuditRecords,
+  getAuditStatus,
+} from "../utils/audit";
 import { formatAuditAsMarkdown, isUnifiedDiff } from "../utils/diff";
 import {
   auditRecordsToCsv,
@@ -80,6 +85,7 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
   const [timezonePref, setTimezonePref] = useState<string>(() => loadSavedTimeZonePref());
   const [loading, setLoading] = useState(false);
+  const [fallbackError, setFallbackError] = useState<string | null>(null);
   const [scrollIndicators, setScrollIndicators] = useState({
     overflows: false,
     canLeft: false,
@@ -179,15 +185,34 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
         setRecords(res.records);
         setSummary(res.summary);
         setTotalMatching(res.total_matching);
+        setFallbackError(null);
       }
     } catch (err) {
       if ((err as Error).name !== "AbortError" && seq === requestSeqRef.current) {
-        onNotify(err instanceof Error ? err.message : String(err), true);
+        const filtered = filterAuditRecords(snapshot.recent_audit, {
+          mode: modeFilter,
+          allowed: allowedFilter,
+          workspace_id: workspaceFilter,
+          tool: toolFilter,
+          q: debouncedQuery,
+        });
+        setRecords(filtered);
+        setSummary(computeAuditSummary(filtered));
+        setTotalMatching(filtered.length);
+        setFallbackError(err instanceof Error ? err.message : String(err));
       }
     } finally {
       if (seq === requestSeqRef.current) setLoading(false);
     }
-  }, [tail, modeFilter, allowedFilter, workspaceFilter, toolFilter, debouncedQuery, onNotify]);
+  }, [
+    tail,
+    modeFilter,
+    allowedFilter,
+    workspaceFilter,
+    toolFilter,
+    debouncedQuery,
+    snapshot.recent_audit,
+  ]);
 
   useEffect(() => {
     if (paused) return;
@@ -662,10 +687,27 @@ export function AuditView({ snapshot, onNotify, filterPreset }: AuditViewProps) 
 
       {/* Utility Row */}
       <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
-        <span className="tabular-nums" style={{ color: "var(--muted)" }}>
-          Showing {visibleRecords.length} of {totalMatching} record{totalMatching === 1 ? "" : "s"}
-          {paused ? " · Live paused" : loading ? " · Updating..." : ""}
-        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="tabular-nums" style={{ color: "var(--muted)" }}>
+            Showing {visibleRecords.length} of {totalMatching} record{totalMatching === 1 ? "" : "s"}
+            {paused ? " · Live paused" : loading ? " · Updating..." : ""}
+          </span>
+          {fallbackError && (
+            <span
+              className="inline-flex items-center gap-2 text-warning"
+              title={`Live /api/audit query failed: ${fallbackError}`}
+            >
+              <span>· Filtered cached recent audit</span>
+              <button
+                type="button"
+                onClick={fetchAudit}
+                className="underline hover:opacity-80 cursor-pointer"
+              >
+                Retry
+              </button>
+            </span>
+          )}
+        </div>
         <div className="flex flex-wrap items-center gap-3">
           <div className="flex items-center gap-1.5">
             <label htmlFor="audit-tail" style={{ color: "var(--muted)" }}>Limit</label>

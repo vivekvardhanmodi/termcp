@@ -621,7 +621,7 @@ export function App() {
               {loadError}
             </p>
             <button type="button" className="btn-primary" onClick={() => refresh()}>
-              Retry Connection
+              Retry connection
             </button>
           </div>
         ) : !snapshot ? (
@@ -685,7 +685,7 @@ export function App() {
           <div className="flex flex-wrap items-center gap-3">
             <span className="inline-flex items-center gap-1.5">
               <StatusDot tone={sseConnected ? "success" : "warning"} size="xs" />
-              <span>{sseConnected ? "SSE Connected" : "Reconnecting"}</span>
+              <span>{sseConnected ? "SSE connected" : "Reconnecting"}</span>
             </span>
             <span aria-hidden="true">·</span>
             <span>Loopback only</span>
@@ -704,7 +704,7 @@ export function App() {
               onClick={() => setPaletteOpen(true)}
               className="hover:underline cursor-pointer"
             >
-              Commands <Kbd>⌘K</Kbd>
+              Search <Kbd>⌘K</Kbd>
             </button>
             <button
               type="button"
@@ -739,9 +739,9 @@ export function App() {
 
       <ConfirmDialog
         open={pendingNav !== null}
-        title="Discard Unsaved Policy Changes?"
+        title="Discard unsaved policy changes?"
         description="You have unsaved changes in Policy & Rules. Leaving this tab will discard them."
-        confirmLabel="Discard & Switch"
+        confirmLabel="Discard & switch"
         danger={false}
         onCancel={() => setPendingNav(null)}
         onConfirm={() => {

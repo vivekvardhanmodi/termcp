@@ -1,8 +1,47 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { ArrowRight, Save, X } from "lucide-react";
+import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
+import { ArrowRight, Download, Save, X } from "lucide-react";
 import type { McpTermConfig } from "../types";
 import { computeConfigDiff, renderConfigTomlPreview } from "../utils/diff";
+import { triggerFileDownload } from "../utils/export";
 import { CopyButton, SegmentedControl } from "./ui";
+
+function renderTomlLine(line: string, idx: number): ReactNode {
+  const trimmed = line.trim();
+  if (!trimmed) return <span key={idx}>{"\n"}</span>;
+  if (trimmed.startsWith("[")) {
+    return (
+      <span key={idx} className="font-semibold" style={{ color: "var(--text)" }}>
+        {line}
+        {"\n"}
+      </span>
+    );
+  }
+  const eq = line.indexOf("=");
+  if (eq > 0 && !line.startsWith(" ")) {
+    const k = line.slice(0, eq);
+    const v = line.slice(eq + 1);
+    const valColor =
+      v.trim() === "true"
+        ? "var(--success)"
+        : v.trim() === "false"
+          ? "var(--warning)"
+          : "var(--muted)";
+    return (
+      <span key={idx}>
+        <span style={{ color: "var(--accent)" }}>{k}</span>
+        <span style={{ color: "var(--subtle)" }}>=</span>
+        <span style={{ color: valColor }}>{v}</span>
+        {"\n"}
+      </span>
+    );
+  }
+  return (
+    <span key={idx} style={{ color: "var(--muted)" }}>
+      {line}
+      {"\n"}
+    </span>
+  );
+}
 
 interface PolicyDiffDialogProps {
   open: boolean;
@@ -41,7 +80,19 @@ export function PolicyDiffDialog({
   }, [open]);
 
   const changes = useMemo(() => computeConfigDiff(before, after), [before, after]);
+  const counts = useMemo(() => {
+    let added = 0;
+    let changed = 0;
+    let removed = 0;
+    for (const c of changes) {
+      if (c.kind === "added") added += 1;
+      else if (c.kind === "removed") removed += 1;
+      else changed += 1;
+    }
+    return { added, changed, removed };
+  }, [changes]);
   const tomlPreview = useMemo(() => renderConfigTomlPreview(after), [after]);
+  const tomlLines = useMemo(() => tomlPreview.split("\n"), [tomlPreview]);
 
   return (
     <dialog
@@ -93,8 +144,27 @@ export function PolicyDiffDialog({
               { value: "toml", label: "config.toml preview" },
             ]}
           />
-          {view === "toml" && (
-            <CopyButton value={tomlPreview} label="config.toml preview" text="Copy TOML" onNotify={onNotify} />
+          {view === "toml" ? (
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                className="btn-secondary min-h-7 h-7 px-2 py-0 text-xs"
+                onClick={() => {
+                  triggerFileDownload("config.toml", tomlPreview, "text/plain;charset=utf-8");
+                  onNotify("Downloaded config.toml preview.");
+                }}
+              >
+                <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                Download
+              </button>
+              <CopyButton value={tomlPreview} label="config.toml preview" text="Copy TOML" onNotify={onNotify} />
+            </div>
+          ) : (
+            <span className="inline-flex items-center gap-2.5 text-[11px] mono tabular-nums" style={{ color: "var(--muted)" }}>
+              {counts.added > 0 && <span className="text-success">+{counts.added} added</span>}
+              {counts.changed > 0 && <span>{counts.changed} changed</span>}
+              {counts.removed > 0 && <span className="text-danger">−{counts.removed} removed</span>}
+            </span>
           )}
         </div>
 
@@ -146,7 +216,7 @@ export function PolicyDiffDialog({
               className="p-4 rounded-lg border mono text-xs leading-relaxed overflow-auto scroller max-h-[55vh] whitespace-pre"
               style={{ backgroundColor: "var(--code-bg)", borderColor: "var(--border)" }}
             >
-              {tomlPreview}
+              {tomlLines.map((line, idx) => renderTomlLine(line, idx))}
             </pre>
           )}
         </div>
@@ -160,7 +230,7 @@ export function PolicyDiffDialog({
           </button>
           <button type="button" className="btn-primary text-xs" disabled={saving} onClick={onConfirmSave}>
             <Save className="w-3.5 h-3.5" aria-hidden="true" />
-            {saving ? "Saving..." : "Confirm & Save"}
+            {saving ? "Saving..." : "Confirm & save"}
           </button>
         </div>
       </div>
